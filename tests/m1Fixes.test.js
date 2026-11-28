@@ -185,5 +185,22 @@ describe('safe Discord description truncation', () => {
     expect((out.match(/`/g) || []).length % 2).toBe(0);
     expect(out).toMatch(/\n\.\.\.and \d+ more$/);
   });
-});
 
+  it('accounts for separators after leading empty entries without exceeding maxChars', async () => {
+    const { joinLinesCapped } = await import('../src/commands/info.js');
+    const { formatGalleryList } = await import('../src/commands/catbench.js');
+
+    const singleEmpty = joinLinesCapped(['', 'a'.repeat(3886), 'b'.repeat(20)], 3900);
+    expect(singleEmpty.length).toBeLessThanOrEqual(3900);
+    expect(singleEmpty).toMatch(/\.\.\.and 2 more$/);
+
+    const manyEmpty = joinLinesCapped([...Array(20).fill(''), 'a'.repeat(3880), 'b'.repeat(20)], 3900);
+    expect(manyEmpty.length).toBeLessThanOrEqual(3900);
+    expect(manyEmpty).toMatch(/\.\.\.and 2 more$/);
+
+    const galleryEmpty = formatGalleryList(['', '`' + 'a'.repeat(3882) + '`', '`b`'.repeat(10)], 3900);
+    expect(galleryEmpty.length).toBeLessThanOrEqual(3900);
+    expect((galleryEmpty.match(/`/g) || []).length % 2).toBe(0);
+    expect(galleryEmpty).toMatch(/\.\.\.and 2 more$/);
+  });
+});

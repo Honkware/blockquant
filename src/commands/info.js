@@ -15,7 +15,7 @@ export function joinLinesCapped(lines, maxChars = 3900) {
   let len = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const next = len ? len + 1 + line.length : line.length;
+    const next = out.length ? len + 1 + line.length : line.length;
     const afterRemaining = lines.length - (i + 1);
     const reserve = afterRemaining > 0 ? 1 + `...and ${afterRemaining} more`.length : 0;
     if (next + reserve > maxChars) {

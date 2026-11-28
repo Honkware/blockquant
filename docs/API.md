@@ -1,28 +1,17 @@
 # HTTP API
 
-The FastAPI app fronts the local pipeline: it accepts a quant request, queues a Celery job, and exposes a polling endpoint. The Discord bot does not submit jobs through it; it runs them on RunPod itself.
+The FastAPI app runs standalone with `uvicorn` and exposes the `/health` check alongside request validation on `/api/v1/quant`. The Discord bot does not submit jobs through it; it runs them on RunPod via `backend/scripts/run_runpod_job.py`.
+
+The legacy Celery worker has been retired, so `/api/v1/quant` and `/api/v1/jobs/{job_id}` currently return HTTP `503` (`Background job queue not configured`).
 
 It has no built-in authentication. Bind it to localhost unless another service handles auth.
 
 ## Start
 
 ```bash
-# Redis
-redis-server
-```
-
-```bash
-# Worker
 cd backend
 set -a; source ../.env; set +a
-PYTHONPATH=src ./venv/bin/celery -A scheduler.tasks worker --loglevel=info -P solo
-```
-
-```bash
-# API
-cd backend
-set -a; source ../.env; set +a
-PYTHONPATH=src ./venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+PYTHONPATH=src .venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
 
 ## Health
@@ -36,11 +25,11 @@ Response:
 ```json
 {
   "status": "ok",
-  "celery": true
+  "celery": false
 }
 ```
 
-`celery: false` means the API process could not import the worker app. Check `PYTHONPATH`, dependencies, and the backend virtualenv.
+`/health` reports service liveness (`status: "ok"`). The `celery` flag remains `false` while the legacy worker is retired.
 
 ## Submit a job
 
@@ -78,17 +67,7 @@ RunPod request:
 }
 ```
 
-Response:
-
-```json
-{
-  "job_id": "f8e8a7b1-...",
-  "status": "queued",
-  "check_url": "/api/v1/jobs/f8e8a7b1-..."
-}
-```
-
-The API reads `HF_TOKEN` from the API process environment and injects it into the backend config. Do not send HF tokens from Discord clients.
+Invalid payloads fail validation with HTTP `422`. Valid requests currently return HTTP `503` (`{"detail": "Background job queue not configured"}`) while the legacy Celery worker is retired.
 
 ## Request fields
 
@@ -104,6 +83,7 @@ The API reads `HF_TOKEN` from the API process environment and injects it into th
 | `high_quality_bpws` | `[]` | EXL3 variants that should use the high-quality path. |
 | `head_bits_8_bpws` | `[]` | EXL3 variants that should use 8-bit heads. |
 | `verify_quality` | `true` | Enables the quality stage where supported. |
+| `codebook` | `mul1` | ExLlamaV3 codebook name. |
 | `runpod_gpu_type` | `NVIDIA H100 80GB HBM3` | Preferred RunPod GPU. |
 | `runpod_cloud_type` | `COMMUNITY` | `COMMUNITY` or `SECURE`. |
 | `runpod_container_disk_gb` | `150` | Must be positive. |
@@ -118,75 +98,10 @@ The API reads `HF_TOKEN` from the API process environment and injects it into th
 GET /api/v1/jobs/{job_id}
 ```
 
-Queued:
-
-```json
-{
-  "job_id": "f8e8a7b1-...",
-  "status": "queued"
-}
-```
-
-Running:
-
-```json
-{
-  "job_id": "f8e8a7b1-...",
-  "status": "running",
-  "progress": {
-    "stage": "quantize",
-    "percent": 42,
-    "message": "quantize (42%)"
-  }
-}
-```
-
-Complete:
-
-```json
-{
-  "job_id": "f8e8a7b1-...",
-  "status": "complete",
-  "result": {
-    "job_id": "9b6c1a2f",
-    "status": "complete",
-    "outputs": [],
-    "manifest_path": ".../blockquant-manifest.json"
-  }
-}
-```
-
-Failed:
-
-```json
-{
-  "job_id": "f8e8a7b1-...",
-  "status": "failed",
-  "error": "..."
-}
-```
-
-Status mapping comes from Celery:
-
-| Celery | API |
-|---|---|
-| `PENDING` | `queued` |
-| `STARTED` | `running` |
-| `SUCCESS` | `complete` |
-| `FAILURE` | `failed` |
-| `RETRY` | `retrying` |
+Currently returns HTTP `503` (`{"detail": "Background job queue not configured"}`) while the legacy Celery worker is retired.
 
 ## curl example
 
 ```bash
-curl -sS http://127.0.0.1:8000/api/v1/quant \
-  -H 'content-type: application/json' \
-  -d '{
-    "model_id":"Qwen/Qwen2.5-7B-Instruct",
-    "format":"exl3",
-    "variants":["4.5"],
-    "provider":"local"
-  }'
+curl -sS http://127.0.0.1:8000/health
 ```
-
-Then poll the returned `check_url`.

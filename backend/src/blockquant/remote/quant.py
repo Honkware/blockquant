@@ -1544,8 +1544,18 @@ def _backfill_sibling_kl(*, outputs, model_id, model_name, owner, hf_token,
             prov_v = _repo_prov(repo)
             q_v = prov_v.get("quant") or {}
             cb_v = str(qcfg_v.get("codebook") or q_v.get("codebook") or "mcg")
-            hb_v = qcfg_v.get("head_bits", parsed.get("head_bits") or q_v.get("head_bits") or head_bits)
-            vb_v = qcfg_v.get("vision_bits", parsed.get("vision_bits") if parsed.get("vision_bits") is not None else q_v.get("vision_bits"))
+            hb_fallback = (
+                parsed.get("head_bits")
+                if parsed.get("head_bits") is not None
+                else (q_v.get("head_bits") if q_v.get("head_bits") is not None else head_bits)
+            )
+            hb_v = qcfg_v.get("head_bits") if qcfg_v.get("head_bits") is not None else hb_fallback
+            vb_fallback = (
+                parsed.get("vision_bits")
+                if parsed.get("vision_bits") is not None
+                else q_v.get("vision_bits")
+            )
+            vb_v = qcfg_v.get("vision_bits") if qcfg_v.get("vision_bits") is not None else vb_fallback
             cr_v = (qcfg_v.get("calibration") or {}).get("rows") or q_v.get("cal_rows") or cal_rows
             cal_lbl = str(q_v.get("calibration") or "")
             sc_lite_v = bool(parsed.get("sc_lite") or cal_lbl == "self-sampled, trace only")

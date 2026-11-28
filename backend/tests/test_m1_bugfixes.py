@@ -490,3 +490,97 @@ def test_pricing_lookup_normalizes_cloud_type_case():
     assert lookup_live_price(sdk, "key", "NVIDIA H100 80GB HBM3", "community") is None
     assert lookup_live_price(sdk, "key", "NVIDIA H100 80GB HBM3", "all") == 2.22
 
+
+def test_backfill_sibling_kl_null_config_falls_back_to_provenance(tmp_path, monkeypatch):
+    from blockquant import cards as real_cards
+
+    rendered_calls = []
+
+    fake_cards = types.ModuleType("cards")
+    fake_cards.exl3_repo_id = real_cards.exl3_repo_id
+    fake_cards.parse_exl3_slug = real_cards.parse_exl3_slug
+    fake_cards.fetch_license = lambda model_id, token=None: "apache-2.0"
+    fake_cards.collection_url_for = lambda **kw: None
+    fake_cards.build_kl_svg = lambda rows: None
+
+    def _capture_card(**kw):
+        rendered_calls.append(kw)
+        return "# card"
+
+    fake_cards.render_exl3_card = _capture_card
+    monkeypatch.setitem(sys.modules, "cards", fake_cards)
+
+    class _FakeEntryNotFound(Exception):
+        pass
+
+    class _FakeApi:
+        def __init__(self, token=None):
+            self.uploads = []
+
+        def list_models(self, author=None, search=None):
+            return [types.SimpleNamespace(id="Honkware/M-exl3-4.0bpw")]
+
+        def model_info(self, repo_id, files_metadata=True):
+            return types.SimpleNamespace(
+                siblings=[types.SimpleNamespace(rfilename="model.safetensors", size=4_200_000_000)]
+            )
+
+        def upload_file(self, **kw):
+            self.uploads.append(kw)
+
+    qual_file = tmp_path / "bq_quality.json"
+    qual_file.write_text(json.dumps({"kl_div": 0.0123, "kl_method": "qbench"}), encoding="utf-8")
+    prov_file = tmp_path / "blockquant.json"
+    prov_file.write_text(
+        json.dumps({"quant": {"head_bits": 8, "vision_bits": 6, "codebook": "mul1"}}),
+        encoding="utf-8",
+    )
+    cfg_file = tmp_path / "sibling_config.json"
+    cfg_file.write_text(
+        json.dumps({"quantization_config": {"head_bits": None, "vision_bits": None, "codebook": "mul1"}}),
+        encoding="utf-8",
+    )
+
+    files_by_name = {
+        "bq_quality.json": str(qual_file),
+        "blockquant.json": str(prov_file),
+        "config.json": str(cfg_file),
+    }
+
+    fake_hf_utils = types.ModuleType("huggingface_hub.utils")
+    fake_hf_utils.EntryNotFoundError = _FakeEntryNotFound
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.HfApi = _FakeApi
+    fake_hf.hf_hub_download = lambda repo, filename, token=None: files_by_name[filename]
+    fake_hf.snapshot_download = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.utils", fake_hf_utils)
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    ns = _lift(QUANT, ("_repo_quant_config", "_backfill_sibling_kl"), {
+        "json": json,
+        "Path": Path,
+        "_kl_div_eval": lambda *a, **kw: (None, None),
+    })
+
+    ns["_backfill_sibling_kl"](
+        outputs=[{"variant": "3.0", "hf_repo_id": "Honkware/M-exl3-3.0bpw", "kl_div": 0.02, "_size_gb": 3.1}],
+        model_id="org/M",
+        model_name="M",
+        owner="Honkware",
+        hf_token="tok",
+        head_bits=6,
+        cal_rows=250,
+        codebook="mul1",
+        kl_rows=40,
+        model_dir=model_dir,
+        scratch_dir=tmp_path,
+    )
+
+    sibling_calls = [c for c in rendered_calls if c["repo_id"] == "Honkware/M-exl3-4.0bpw"]
+    assert len(sibling_calls) == 1
+    assert sibling_calls[0]["head_bits"] == 8
+    assert sibling_calls[0]["vision_bits"] == 6
