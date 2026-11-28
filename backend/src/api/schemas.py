@@ -1,0 +1,233 @@
+"""Pydantic v2 request schemas for the FastAPI control plane."""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from blockquant.models import CODEBOOKS, validate_hf_org, validate_model_id
+from blockquant.planner import MAX_VARIANTS, expand_variants
+
+_VALID_PROVIDERS = ("auto", "colab", "runpod")
+
+
+def _validate_bit_setting(value: int | None, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if value < 2 or value > 16 or (9 <= value <= 15):
+        raise ValueError(f"{field_name} must be 2..8 or 16, got {value}")
+    return value
+
+
+class PreflightRequest(BaseModel):
+    model_id: str
+    subfolder: str = ""
+    revision: str = ""
+    hf_org: str = ""
+    variants: list[str] | None = None
+    sc: bool = False
+
+    @field_validator("model_id")
+    @classmethod
+    def _v_model(cls, value: str) -> str:
+        raw = value.strip()
+        if raw.startswith(("http://", "https://")) or "@" in raw:
+            from blockquant.preflight import parse_model_ref
+
+            clean, _ = parse_model_ref(raw)
+            return clean
+        return validate_model_id(raw)
+
+    @field_validator("hf_org")
+    @classmethod
+    def _v_org(cls, value: str) -> str:
+        return validate_hf_org(value)
+
+
+class QuoteRequest(BaseModel):
+    model_id: str
+    variants: list[str] | str = Field(default_factory=lambda: ["4.0"])
+    provider: Literal["auto", "colab", "runpod"] = "auto"
+    size_gb: float | None = None
+    is_moe: bool | None = None
+    sc: bool = False
+    sc_lite: bool = False
+    head_bits: int | None = None
+    vision_bits: int | None = None
+    mtp_bits: float | None = None
+    ngram_bits: int | None = None
+    hq: int | None = None
+    gpu_count: int = Field(default=1, ge=1, le=8)
+    min_vram: int = Field(default=24, ge=8, le=192)
+    kl_eval: bool | None = None
+    kl_split: bool | None = None
+    subfolder: str = ""
+    hf_org: str = ""
+    check_existing: bool = False
+    needs_donor: bool = False
+    donor_bpw: str | None = None
+
+    @field_validator("model_id")
+    @classmethod
+    def _v_model(cls, value: str) -> str:
+        return validate_model_id(value)
+
+    @field_validator("hf_org")
+    @classmethod
+    def _v_org(cls, value: str) -> str:
+        return validate_hf_org(value)
+
+    @field_validator("head_bits")
+    @classmethod
+    def _v_head_bits(cls, value: int | None) -> int | None:
+        return _validate_bit_setting(value, "head_bits")
+
+    @field_validator("vision_bits")
+    @classmethod
+    def _v_vision_bits(cls, value: int | None) -> int | None:
+        return _validate_bit_setting(value, "vision_bits")
+
+    @model_validator(mode="after")
+    def _v_combo(self) -> QuoteRequest:
+        if self.sc_lite and not self.sc:
+            raise ValueError("sc_lite requires sc=True")
+        self.variants = expand_variants(self.variants, max_variants=MAX_VARIANTS)
+        return self
+
+
+class CreateJobRequest(BaseModel):
+    kind: Literal["quant", "catbench"] = "quant"
+    model_id: str
+    variants: list[str] | str = Field(default_factory=lambda: ["4.0"])
+    provider: Literal["auto", "colab", "runpod"] = "auto"
+    requester_id: str = ""
+    requester_name: str = ""
+    is_quanter: bool = False
+    is_admin: bool = False
+    auto_start: bool = False
+    ack_runpod_spend: bool = False
+    subfolder: str = ""
+    revision: str = ""
+    hf_org: str = ""
+    codebook: str = "auto"
+    sc: bool = False
+    sc_lite: bool = False
+    head_bits: int | None = None
+    vision_bits: int | None = None
+    mtp_bits: float | None = None
+    ngram_bits: int | None = None
+    hq: int | None = None
+    draft_model: str | None = None
+    donor_repo: str | None = None
+    donor_bpw: str | None = None
+    gpu_count: int = Field(default=1, ge=1, le=8)
+    min_vram: int = Field(default=24, ge=8, le=192)
+    size_gb: float = Field(default=0.0, ge=0.0)
+    is_moe: bool = False
+    kl_eval: bool | None = None
+    kl_rows: int = Field(default=40, ge=1, le=200)
+    backfill_kl: bool = False
+    test_prompt: str | None = None
+    cal_rows: int | None = Field(default=None, ge=1, le=2048)
+    cal_cols: int | None = Field(default=None, ge=256, le=8192)
+    already_uploaded: list[str] = Field(default_factory=list)
+    quote: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("model_id")
+    @classmethod
+    def _v_model(cls, value: str) -> str:
+        return validate_model_id(value)
+
+    @field_validator("hf_org")
+    @classmethod
+    def _v_org(cls, value: str) -> str:
+        return validate_hf_org(value)
+
+    @field_validator("codebook")
+    @classmethod
+    def _v_codebook(cls, value: str) -> str:
+        cb = value.strip().lower()
+        if cb != "auto" and cb not in CODEBOOKS:
+            raise ValueError(f"codebook must be 'auto' or one of {', '.join(CODEBOOKS)}")
+        return cb
+
+    @field_validator("head_bits")
+    @classmethod
+    def _v_head_bits(cls, value: int | None) -> int | None:
+        return _validate_bit_setting(value, "head_bits")
+
+    @field_validator("vision_bits")
+    @classmethod
+    def _v_vision_bits(cls, value: int | None) -> int | None:
+        return _validate_bit_setting(value, "vision_bits")
+
+    @field_validator("mtp_bits")
+    @classmethod
+    def _v_mtp_bits(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if value < 1.0 or value > 8.0:
+            raise ValueError("mtp_bits must be between 1.0 and 8.0")
+        return value
+
+    @model_validator(mode="after")
+    def _v_job(self) -> CreateJobRequest:
+        if self.sc_lite and not self.sc:
+            raise ValueError("sc_lite requires sc=True")
+        if self.sc and self.head_bits is None:
+            raise ValueError("sc requires head_bits to be specified")
+        if self.kind == "quant":
+            self.variants = expand_variants(self.variants, max_variants=MAX_VARIANTS)
+        elif isinstance(self.variants, str):
+            self.variants = [v.strip() for v in self.variants.split(",") if v.strip()] or ["4.0"]
+        return self
+
+
+class JobMetadataPatch(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    channel_id: str | None = None
+    card_message_id: str | None = None
+    thread_id: str | None = None
+    progress_message_id: str | None = None
+    result_message_id: str | None = None
+    reminded_at: float | None = None
+
+
+class ApproveJobRequest(BaseModel):
+    approved_by: str = ""
+    ack_runpod_spend: bool = False
+
+
+class DenyJobRequest(BaseModel):
+    rejected_by: str = ""
+    reason: str = ""
+
+
+class CancelJobRequest(BaseModel):
+    cancelled_by: str = ""
+    reason: str = ""
+
+
+class StopJobRequest(BaseModel):
+    stopped_by: str = ""
+    reason: str = ""
+
+
+class RetryJobRequest(BaseModel):
+    requester_id: str = ""
+    requester_name: str = ""
+
+
+class SettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paused: bool | None = None
+    quanter_role_id: str | None = None
+    default_provider: Literal["auto", "colab", "runpod"] | None = None
+    max_variants: int | None = Field(default=None, ge=1, le=24)
+    stale_pending_hours: int | None = Field(default=None, ge=1, le=168)
+    reminder_interval_hours: int | None = Field(default=None, ge=1, le=168)
+    kl_eval: bool | None = None
+    kl_split: bool | None = None
