@@ -558,12 +558,17 @@ def quote_job(
         assert colab_info is not None
         speed = float(colab_info.get("speed") or 1.1)
         conv = convert_hours_on(speed, size_gb=size_gb, is_moe=is_moe, gpu_count=1, kl=kl)
-        low_h = round(conv["low"] * n_run, 2)
-        high_h = round(conv["high"] * n_run, 2)
+        low_h = conv["low"] * n_run
+        high_h = conv["high"] * n_run
         if sc:
             cal = calibration_hours(size_gb, donor_bpw=float(donor_bpw or DEFAULT_DONOR_BPW), trace_only=sc_lite)
-            low_h = round(low_h + cal["low"], 2)
-            high_h = round(high_h + cal["high"], 2)
+            low_h += cal["low"]
+            high_h += cal["high"]
+        if needs_donor:
+            low_h += conv["low"]
+            high_h += conv["high"]
+        low_h = round(low_h, 2)
+        high_h = round(high_h, 2)
         return {
             "model_id": model_id,
             "eligible": True,

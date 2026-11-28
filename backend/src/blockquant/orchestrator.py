@@ -28,7 +28,8 @@ log = logging.getLogger(__name__)
 DEFAULT_MAX_RUNTIME_S = 8 * 3600
 DEFAULT_STALL_TIMEOUT_S = 60 * 60
 
-_TERMINAL_EVENT_KINDS = frozenset({"done", "complete", "failed", "error", "fatal"})
+_TERMINAL_SUCCESS_KINDS = frozenset({"done", "complete"})
+_TERMINAL_ERROR_KINDS = frozenset({"failed", "error", "fatal"})
 
 # Shell wrapper recording child exit status and container cgroup OOM counter.
 OOM_RUNNER_SCRIPT = r"""#!/bin/sh
@@ -351,11 +352,21 @@ class RemoteJobRunner:
             last_activity = t_start
             last_heartbeat = t_start
             last_lease = t_start
-            terminal_seen = False
+            terminal_success_seen = False
+            terminal_error_msg: str | None = None
             consecutive_stopped = 0
 
+            def _record_terminal(evt: dict[str, Any]) -> None:
+                nonlocal terminal_success_seen, terminal_error_msg
+                kind = evt.get("kind")
+                stage = evt.get("stage")
+                if kind in _TERMINAL_ERROR_KINDS or stage == "fatal":
+                    terminal_error_msg = str(evt.get("msg") or "Remote runner reported fatal error")
+                elif kind in _TERMINAL_SUCCESS_KINDS or stage == "done":
+                    terminal_success_seen = True
+
             def _drain_events(*, flush_partial: bool = False) -> None:
-                nonlocal events_offset, events_partial, events_seen, last_activity, terminal_seen
+                nonlocal events_offset, events_partial, events_seen, last_activity
                 try:
                     chunk = backend.tail_log(handle, events_path, offset_bytes=events_offset)
                 except Exception:
@@ -365,15 +376,12 @@ class RemoteJobRunner:
                     last_activity = self._now()
                 buf = events_partial + chunk.text
                 if buf:
-                    if buf.endswith("\n"):
-                        lines = buf.splitlines()
-                        events_partial = ""
-                    else:
-                        parts = buf.split("\n")
-                        lines = parts[:-1]
-                        events_partial = parts[-1]
+                    # Split strictly on LF so RFC-8259 JSON strings containing U+2028/U+2029 stay intact.
+                    parts = buf.split("\n")
+                    lines = parts[:-1]
+                    events_partial = parts[-1]
                     for line in lines:
-                        s = line.strip()
+                        s = line.rstrip("\r").strip()
                         if not s:
                             continue
                         try:
@@ -384,29 +392,21 @@ class RemoteJobRunner:
                             evt = {"ts": self._wall(), "kind": "log", "stage": "runner", "msg": s}
                         events_seen += 1
                         self._emit(evt)
-                        if (
-                            evt.get("kind") in _TERMINAL_EVENT_KINDS
-                            or evt.get("stage") == "done"
-                        ):
-                            terminal_seen = True
+                        _record_terminal(evt)
                 if flush_partial and events_partial.strip():
-                    s = events_partial.strip()
+                    s = events_partial.rstrip("\r").strip()
                     events_partial = ""
                     try:
                         evt = json.loads(s)
                         if isinstance(evt, dict):
                             events_seen += 1
                             self._emit(evt)
-                            if (
-                                evt.get("kind") in _TERMINAL_EVENT_KINDS
-                                or evt.get("stage") == "done"
-                            ):
-                                terminal_seen = True
+                            _record_terminal(evt)
                     except json.JSONDecodeError:
                         pass
 
             def _drain_raw_log() -> None:
-                nonlocal log_offset, last_activity, terminal_seen
+                nonlocal log_offset, last_activity, terminal_success_seen
                 try:
                     chunk = backend.tail_log(handle, log_path, offset_bytes=log_offset)
                 except Exception:
@@ -418,7 +418,7 @@ class RemoteJobRunner:
                     for line in chunk.text.splitlines():
                         recent_logs.append(line)
                         if "[done]" in line:
-                            terminal_seen = True
+                            terminal_success_seen = True
 
             def _process_alive() -> bool:
                 if pid is not None:
@@ -460,7 +460,7 @@ class RemoteJobRunner:
                     last_heartbeat = now
 
                 if not backend.is_alive(handle):
-                    if terminal_seen:
+                    if terminal_success_seen or terminal_error_msg is not None:
                         break
                     self._emit(
                         self._lifecycle_event(
@@ -476,7 +476,7 @@ class RemoteJobRunner:
                         last_offset=events_offset,
                     )
 
-                if terminal_seen:
+                if terminal_success_seen or terminal_error_msg is not None:
                     break
 
                 if _process_alive():
@@ -547,16 +547,24 @@ class RemoteJobRunner:
                     error=str(result_obj.get("error") or "Remote run reported failure"),
                 )
 
-            if not alive_at_end and terminal_seen:
-                return self._finalize_outcome(
-                    "complete",
-                    handle,
-                    t_provisioned,
-                    events_seen,
-                    recent_logs,
-                )
-
-            if not alive_at_end and not terminal_seen:
+            if not alive_at_end:
+                if terminal_error_msg is not None:
+                    return self._finalize_outcome(
+                        "failed",
+                        handle,
+                        t_provisioned,
+                        events_seen,
+                        recent_logs,
+                        error=terminal_error_msg,
+                    )
+                if terminal_success_seen:
+                    return self._finalize_outcome(
+                        "complete",
+                        handle,
+                        t_provisioned,
+                        events_seen,
+                        recent_logs,
+                    )
                 raise PreemptedRun(
                     f"Instance {handle.instance_id} terminated without result file",
                     handle=handle,
@@ -569,7 +577,7 @@ class RemoteJobRunner:
                 t_provisioned,
                 events_seen,
                 recent_logs,
-                error=_diagnose_failure(list(recent_logs)),
+                error=terminal_error_msg or _diagnose_failure(list(recent_logs)),
             )
         finally:
             if handle is not None:

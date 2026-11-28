@@ -1006,3 +1006,33 @@ def test_exec_closes_channel_and_returns_when_stdout_raises(mock_ssh_key):
         provider._exec(mock_client, "sleep 10", timeout=5)
     mock_channel.close.assert_called_once()
 
+
+@patch("blockquant.providers.runpod.provider._ensure_paramiko")
+@patch("blockquant.providers.runpod.provider._ensure_runpod")
+def test_run_pipeline_stages_blockquant_runner_package(mock_ensure_rp, mock_ensure_pk, mock_ssh_key):
+    provider, _ = _make_pipeline_provider_and_client(
+        mock_ensure_rp, mock_ensure_pk, mock_ssh_key
+    )
+    uploaded: dict[str, bytes] = {}
+    with patch.object(
+        provider,
+        "_upload_bytes",
+        side_effect=lambda i, d, path, mode=None: uploaded.__setitem__(path, d),
+    ):
+        provider.run_pipeline(
+            instance_id="pod-abc123",
+            model_id="qwen/Qwen3-8B",
+            format="exl3",
+            variants=["4.0"],
+            hf_token="tok",
+        )
+
+    assert "/root/quant.py" in uploaded
+    assert "/root/blockquant/__init__.py" in uploaded
+    assert "/root/blockquant/cards.py" in uploaded
+    assert "/root/blockquant/weights.py" in uploaded
+    assert "/root/blockquant/card_template.md" in uploaded
+    assert "/root/blockquant/runner/cli.py" in uploaded
+    assert "/root/blockquant/runner/config.py" in uploaded
+
+

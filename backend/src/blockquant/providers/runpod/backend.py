@@ -342,18 +342,33 @@ class RunPodBackend(ComputeBackend):
 
         reasons: list[str] = []
         for cloud in clouds_to_try:
-            rate, vram_gb = self.get_gpu_rate(primary_gpu, cloud, spec.gpu_count)
-            if spec.max_price_per_hour is not None and spec.max_price_per_hour > 0 and rate > spec.max_price_per_hour:
-                reasons.append(
-                    f"{cloud}: ${rate:.2f}/hr exceeds cap ${spec.max_price_per_hour:.2f}/hr"
-                )
+            eligible_gpu_ids: list[str] = []
+            rates_by_gpu: dict[str, tuple[float, int]] = {}
+            for gid in gpu_type_ids:
+                g_rate, g_vram = self.get_gpu_rate(gid, cloud, spec.gpu_count)
+                if (
+                    spec.max_price_per_hour is not None
+                    and spec.max_price_per_hour > 0
+                    and g_rate > spec.max_price_per_hour
+                ):
+                    reasons.append(
+                        f"{cloud}/{gid}: ${g_rate:.2f}/hr exceeds cap ${spec.max_price_per_hour:.2f}/hr"
+                    )
+                    continue
+                eligible_gpu_ids.append(gid)
+                rates_by_gpu[gid] = (g_rate, g_vram)
+
+            if not eligible_gpu_ids:
                 continue
+
+            cloud_primary_gpu = eligible_gpu_ids[0]
+            rate, vram_gb = rates_by_gpu[cloud_primary_gpu]
 
             env_map = {"PUBLIC_KEY": pubkey, **{str(k): str(v) for k, v in spec.env.items()}}
             payload: dict[str, Any] = {
                 "name": pod_name,
                 "imageName": image,
-                "gpuTypeIds": gpu_type_ids,
+                "gpuTypeIds": eligible_gpu_ids,
                 "gpuCount": int(spec.gpu_count),
                 "cloudType": cloud,
                 "containerDiskInGb": disk_gb,
@@ -382,18 +397,19 @@ class RunPodBackend(ComputeBackend):
                 pod_id = data.get("id")
                 if not pod_id:
                     raise BackendError(f"RunPod provision returned no pod id: {data!r}")
-                cost_hr = float(data.get("costPerHr") or rate or 0.0)
                 resolved_gpu = (
                     (data.get("machine") or {}).get("gpuDisplayName")
                     or data.get("gpuTypeId")
-                    or primary_gpu
+                    or cloud_primary_gpu
                 )
+                resolved_rate, resolved_vram = rates_by_gpu.get(str(resolved_gpu), (rate, vram_gb))
+                cost_hr = float(data.get("costPerHr") or resolved_rate or 0.0)
                 return InstanceHandle(
                     backend=self.name,
                     instance_id=str(pod_id),
                     gpu_type=str(resolved_gpu),
                     gpu_count=int(spec.gpu_count),
-                    vram_gb=vram_gb or int(spec.min_vram_gb),
+                    vram_gb=resolved_vram or int(spec.min_vram_gb),
                     cost_per_hour=cost_hr,
                     account_id=None,
                     metadata={
@@ -524,6 +540,9 @@ class RunPodBackend(ComputeBackend):
                 except Exception:
                     pass
                 slot.client = None
+                slot.endpoint = None
+                handle.metadata.pop("ssh_host", None)
+                handle.metadata.pop("ssh_port", None)
 
             last_exc: Exception | None = None
             for attempt in range(max(1, connect_retries)):
