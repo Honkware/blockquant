@@ -1,8 +1,23 @@
-"""Provider registry.
+"""Provider and ComputeBackend registries."""
+from __future__ import annotations
 
-Only providers that have a validated end-to-end path are registered here.
-"""
-from blockquant.providers.base import Provider
+from blockquant.providers.base import (
+    BackendCapabilities,
+    BackendError,
+    BackendTimeoutError,
+    BootstrapError,
+    CancelledRun,
+    CapacityError,
+    ComputeBackend,
+    ComputeSpec,
+    ExecResult,
+    InstanceHandle,
+    LogChunk,
+    PreemptedRun,
+    Provider,
+    QuotaExhaustedError,
+    QuotaStatus,
+)
 from blockquant.providers.local import LocalProvider
 
 PROVIDERS = {
@@ -11,24 +26,48 @@ PROVIDERS = {
 
 
 def get_provider(name: str, **kwargs) -> Provider:
-    """Instantiate a provider by name.
-
-    Args:
-        name: Provider name (currently "local" or "runpod").
-        **kwargs: Passed to the provider constructor.
-
-    Raises:
-        ValueError: If the provider name is unknown.
-    """
+    """Instantiate a legacy provider by name."""
     cls = PROVIDERS.get(name)
     if cls:
         return cls(**kwargs)
     if name == "runpod":
-        # Lazy-loaded: pulls in heavyweight SDK deps (paramiko, runpod) we
-        # avoid importing when only the local path is used.
         from blockquant.providers.runpod import RunPodProvider
+
         return RunPodProvider(**kwargs)
     raise ValueError(
         f"Unknown provider: {name!r}. "
         f"Available: {', '.join(list(PROVIDERS.keys()) + ['runpod'])}"
     )
+
+
+def get_backend(name: str, **kwargs) -> ComputeBackend:
+    """Instantiate a ComputeBackend by name."""
+    norm = (name or "").strip().lower()
+    if norm == "runpod":
+        from blockquant.providers.runpod.backend import RunPodBackend
+
+        return RunPodBackend(**kwargs)
+    raise ValueError(f"Unknown compute backend: {name!r}. Available: runpod")
+
+
+__all__ = [
+    "BackendCapabilities",
+    "BackendError",
+    "BackendTimeoutError",
+    "BootstrapError",
+    "CancelledRun",
+    "CapacityError",
+    "ComputeBackend",
+    "ComputeSpec",
+    "ExecResult",
+    "InstanceHandle",
+    "LocalProvider",
+    "LogChunk",
+    "PROVIDERS",
+    "PreemptedRun",
+    "Provider",
+    "QuotaExhaustedError",
+    "QuotaStatus",
+    "get_backend",
+    "get_provider",
+]
