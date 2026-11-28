@@ -31,7 +31,7 @@ from blockquant.planner import (
     quote_job,
     retry_min_vram,
 )
-from blockquant.preflight import inspect_existing_repo, preflight_model
+from blockquant.preflight import default_codebook_for_model, inspect_existing_repo, preflight_model
 
 router = APIRouter()
 
@@ -76,7 +76,7 @@ def _runpod_catalog_and_balance(request: Request, gpu_count: int) -> tuple[list[
 
 
 @router.post("/api/v1/preflight", dependencies=[Depends(require_api_token)])
-async def preflight_endpoint(payload: PreflightRequest, request: Request) -> dict[str, Any]:
+def preflight_endpoint(payload: PreflightRequest, request: Request) -> dict[str, Any]:
     fn = request.app.state.preflight_fn or preflight_model
     hf_token = os.environ.get("HF_TOKEN", "")
     hf_org = payload.hf_org or os.environ.get("HF_ORG", "")
@@ -92,7 +92,7 @@ async def preflight_endpoint(payload: PreflightRequest, request: Request) -> dic
 
 
 @router.post("/api/v1/quote", dependencies=[Depends(require_api_token)])
-async def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
+def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
     settings = request.app.state.db.get_settings()
     max_v = int(settings.get("max_variants", 12))
     if len(payload.variants) > max_v:
@@ -103,10 +103,12 @@ async def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, A
     has_vision = False
     default_vb = None
     vocab_size = None
-    if payload.size_gb is None and request.app.state.preflight_fn is not None:
-        pf = request.app.state.preflight_fn(
+    if payload.size_gb is None:
+        pf_fn = request.app.state.preflight_fn or preflight_model
+        pf = pf_fn(
             payload.model_id,
             subfolder=payload.subfolder,
+            hf_token=os.environ.get("HF_TOKEN", ""),
             hf_org=payload.hf_org or os.environ.get("HF_ORG", ""),
             variants=payload.variants,
             sc=payload.sc,
@@ -179,38 +181,46 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     if payload.kind == "quant" and len(payload.variants) > max_v:
         raise HTTPException(status_code=422, detail=f"Too many variants ({len(payload.variants)}); max is {max_v}")
 
-    # Compute or reuse quote so provider selection & fallback spend ack are authoritative.
-    quote = payload.quote
-    if quote is None:
-        gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
-        qfn = request.app.state.quote_fn or quote_job
-        kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
-        quote = qfn(
-            model_id=payload.model_id,
-            variants=list(payload.variants),
-            size_gb=payload.size_gb,
-            is_moe=payload.is_moe,
-            sc=payload.sc,
-            sc_lite=payload.sc_lite,
-            gpu_count=payload.gpu_count,
-            min_vram=payload.min_vram,
-            kl=bool(kl_eval),
-            kl_split_enabled=bool(settings.get("kl_split", True)),
-            provider=payload.provider,
-            runpod_gpus=gpus,
-            runpod_balance=balance,
-            colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-            already_uploaded=list(payload.already_uploaded),
-        )
+    # Always compute the authoritative quote server-side; never trust client routing or spend-ack fields.
+    size_gb = float(payload.size_gb or 0.0)
+    if size_gb <= 0.0 and isinstance(payload.quote, dict):
+        raw_hint = payload.quote.get("size_gb")
+        if isinstance(raw_hint, (int, float)) and raw_hint > 0:
+            size_gb = float(raw_hint)
 
-    if payload.provider == "colab" and not quote.get("eligible", False):
-        raise HTTPException(
-            status_code=503,
-            detail=quote.get("fallback_reason") or quote.get("error") or "Colab backend is unavailable",
-        )
+    gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
+    qfn = request.app.state.quote_fn or quote_job
+    kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
+    quote = qfn(
+        model_id=payload.model_id,
+        variants=list(payload.variants),
+        size_gb=size_gb,
+        is_moe=payload.is_moe,
+        sc=payload.sc,
+        sc_lite=payload.sc_lite,
+        gpu_count=payload.gpu_count,
+        min_vram=payload.min_vram,
+        kl=bool(kl_eval),
+        kl_split_enabled=bool(settings.get("kl_split", True)),
+        provider=payload.provider,
+        runpod_gpus=gpus,
+        runpod_balance=balance,
+        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+        already_uploaded=list(payload.already_uploaded),
+    )
+
+    if payload.provider == "colab":
+        if not quote.get("eligible", False) or quote.get("provider_selected") != "colab":
+            raise HTTPException(
+                status_code=503,
+                detail=quote.get("fallback_reason") or quote.get("error") or "Colab backend is unavailable",
+            )
 
     immediate_start = bool(payload.auto_start or payload.is_quanter or payload.kind == "catbench")
-    if immediate_start and quote.get("requires_runpod_spend_ack") and not payload.ack_runpod_spend:
+    needs_spend_ack = bool(quote.get("requires_runpod_spend_ack")) or (
+        payload.provider == "auto" and quote.get("provider_selected") == "runpod"
+    )
+    if immediate_start and needs_spend_ack and not payload.ack_runpod_spend:
         raise HTTPException(
             status_code=409,
             detail="Job fell back from Colab to RunPod; ack_runpod_spend=true is required to start",
@@ -240,6 +250,12 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         if not variants_to_run:
             variants_to_run = list(payload.variants)
 
+        resolved_codebook = (
+            default_codebook_for_model(bool(payload.is_moe))
+            if payload.codebook == "auto"
+            else payload.codebook
+        )
+
         job_cfg = {
             "model_id": payload.model_id,
             "variants": variants_to_run,
@@ -248,7 +264,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "subfolder": payload.subfolder,
             "revision": payload.revision,
             "hf_org": payload.hf_org,
-            "codebook": payload.codebook,
+            "codebook": resolved_codebook,
             "sc": payload.sc,
             "sc_lite": payload.sc_lite,
             "head_bits": payload.head_bits,
@@ -261,7 +277,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "donor_bpw": payload.donor_bpw,
             "gpu_count": payload.gpu_count,
             "min_vram": payload.min_vram,
-            "size_gb": payload.size_gb,
+            "size_gb": size_gb,
             "is_moe": payload.is_moe,
             "kl_eval": settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval,
             "kl_rows": payload.kl_rows,
@@ -299,12 +315,12 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
 
 
 @router.post("/api/v1/jobs", status_code=201, dependencies=[Depends(require_api_token)])
-async def create_job(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
+def create_job(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
     return _create_job_impl(payload, request)
 
 
 @router.get("/api/v1/jobs", dependencies=[Depends(require_api_token)])
-async def list_jobs(
+def list_jobs(
     request: Request,
     status: str | None = None,
     kind: str | None = None,
@@ -331,7 +347,7 @@ async def list_jobs(
 
 
 @router.get("/api/v1/jobs/{job_id}", dependencies=[Depends(require_api_token)])
-async def get_job(job_id: str, request: Request) -> dict[str, Any]:
+def get_job(job_id: str, request: Request) -> dict[str, Any]:
     job = request.app.state.db.get_job(job_id, include_runs=True)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
@@ -339,7 +355,7 @@ async def get_job(job_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.patch("/api/v1/jobs/{job_id}/metadata", dependencies=[Depends(require_api_token)])
-async def patch_metadata(job_id: str, payload: JobMetadataPatch, request: Request) -> dict[str, Any]:
+def patch_metadata(job_id: str, payload: JobMetadataPatch, request: Request) -> dict[str, Any]:
     patch = payload.model_dump(exclude_unset=True)
     updated = request.app.state.db.patch_job_metadata(job_id, patch)
     if updated is None:
@@ -348,7 +364,7 @@ async def patch_metadata(job_id: str, payload: JobMetadataPatch, request: Reques
 
 
 @router.post("/api/v1/jobs/{job_id}/approve", dependencies=[Depends(require_admin_token)])
-async def approve_job(
+def approve_job(
     job_id: str,
     request: Request,
     payload: ApproveJobRequest | None = None,
@@ -363,7 +379,18 @@ async def approve_job(
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
     quote = job.get("quote") or {}
-    if quote.get("requires_runpod_spend_ack") and not body.ack_runpod_spend:
+    provider_req = (job.get("provider_requested") or "auto").lower()
+    provider_sel = (job.get("provider_selected") or quote.get("provider_selected") or "").lower()
+    if provider_req == "colab":
+        if provider_sel != "colab" or not quote.get("eligible", False):
+            raise HTTPException(
+                status_code=503,
+                detail=quote.get("fallback_reason") or "Colab backend is unavailable; explicit provider=colab cannot run on RunPod",
+            )
+    needs_spend_ack = bool(quote.get("requires_runpod_spend_ack")) or (
+        provider_req == "auto" and provider_sel == "runpod"
+    )
+    if needs_spend_ack and not body.ack_runpod_spend:
         raise HTTPException(
             status_code=409,
             detail="Approval requires ack_runpod_spend=true because this job fell back to RunPod",
@@ -392,18 +419,20 @@ async def approve_job(
 
 
 @router.post("/api/v1/jobs/{job_id}/deny", dependencies=[Depends(require_admin_token)])
-async def deny_job(
+def deny_job(
     job_id: str,
     request: Request,
     payload: DenyJobRequest | None = None,
 ) -> dict[str, Any]:
     body = payload or DenyJobRequest()
     db = request.app.state.db
-    executor = request.app.state.executor
-    ok, updated = db.transition_job_status(
+    ok, updated, ev = db.transition_job_status_with_event(
         job_id,
         {"pending_approval"},
         "rejected",
+        event_kind="status",
+        event_payload={"status": "rejected", "rejected_by": body.rejected_by, "reason": body.reason},
+        stage="done",
         rejected_by=body.rejected_by or None,
         rejected_at=time.time(),
         error=body.reason or None,
@@ -412,29 +441,26 @@ async def deny_job(
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
     if not ok:
         raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be denied from status {updated['status']!r}")
-
-    executor.emit_and_persist(
-        job_id,
-        "status",
-        {"status": "rejected", "rejected_by": body.rejected_by, "reason": body.reason},
-        stage="done",
-    )
+    if ev is not None:
+        request.app.state.event_bus.publish_threadsafe(job_id, ev)
     return updated
 
 
 @router.post("/api/v1/jobs/{job_id}/cancel", dependencies=[Depends(require_api_token)])
-async def cancel_job(
+def cancel_job(
     job_id: str,
     request: Request,
     payload: CancelJobRequest | None = None,
 ) -> dict[str, Any]:
     body = payload or CancelJobRequest()
     db = request.app.state.db
-    executor = request.app.state.executor
-    ok, updated = db.transition_job_status(
+    ok, updated, ev = db.transition_job_status_with_event(
         job_id,
         {"pending_approval"},
         "cancelled",
+        event_kind="status",
+        event_payload={"status": "cancelled", "cancelled_by": body.cancelled_by, "reason": body.reason},
+        stage="done",
         stopped_by=body.cancelled_by or None,
         stopped_at=time.time(),
         error=body.reason or "Cancelled before approval",
@@ -443,18 +469,13 @@ async def cancel_job(
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
     if not ok:
         raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be cancelled from status {updated['status']!r}")
-
-    executor.emit_and_persist(
-        job_id,
-        "status",
-        {"status": "cancelled", "cancelled_by": body.cancelled_by, "reason": body.reason},
-        stage="done",
-    )
+    if ev is not None:
+        request.app.state.event_bus.publish_threadsafe(job_id, ev)
     return updated
 
 
 @router.post("/api/v1/jobs/{job_id}/stop", dependencies=[Depends(require_api_token)])
-async def stop_job(
+def stop_job(
     job_id: str,
     request: Request,
     payload: StopJobRequest | None = None,
@@ -479,7 +500,7 @@ async def stop_job(
 
 
 @router.post("/api/v1/jobs/{job_id}/retry", status_code=201, dependencies=[Depends(require_api_token)])
-async def retry_job(
+def retry_job(
     job_id: str,
     request: Request,
     payload: RetryJobRequest | None = None,
@@ -572,6 +593,10 @@ async def _stream_job_events(job_id: str, request: Request, after_id: int) -> St
 
             current = db.get_job(job_id)
             if current is None or current["status"] in TERMINAL_JOB_STATUSES:
+                for tail_ev in db.list_events(job_id, after_id=last_sent):
+                    if tail_ev["id"] > last_sent:
+                        last_sent = tail_ev["id"]
+                        yield _format_sse(tail_ev)
                 return
 
             while True:
@@ -620,7 +645,7 @@ async def job_events(
 
 
 @router.post("/api/v1/catbench", status_code=201, dependencies=[Depends(require_api_token)])
-async def create_catbench_job(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
+def create_catbench_job(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
     cb_payload = payload.model_copy(update={"kind": "catbench", "auto_start": True})
     return _create_job_impl(cb_payload, request)
 
@@ -639,7 +664,7 @@ async def catbench_events(
 
 
 @router.post("/api/v1/catbench/{job_id}/stop", dependencies=[Depends(require_api_token)])
-async def stop_catbench_job(
+def stop_catbench_job(
     job_id: str,
     request: Request,
     payload: StopJobRequest | None = None,
@@ -647,4 +672,4 @@ async def stop_catbench_job(
     job = request.app.state.db.get_job(job_id)
     if job is None or job.get("kind") != "catbench":
         raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
-    return await stop_job(job_id, request, payload)
+    return stop_job(job_id, request, payload)

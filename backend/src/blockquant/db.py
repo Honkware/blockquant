@@ -560,6 +560,49 @@ class Database:
             updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return True, (self._row_to_job(updated) if updated is not None else None)
 
+    def transition_job_status_with_event(
+        self,
+        job_id: str,
+        expected_statuses: Iterable[str],
+        new_status: str,
+        *,
+        event_kind: str = "status",
+        event_payload: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        stage: str | None = None,
+        **extra_fields: Any,
+    ) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
+        """Atomically transition job status if expected and insert a run_events record."""
+        expected = set(expected_statuses)
+        ev_ts = time.time()
+        body = dict(event_payload or {})
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return False, None, None
+            if row["status"] not in expected:
+                return False, self._row_to_job(row), None
+            fields = dict(extra_fields)
+            fields["status"] = new_status
+            sets, vals = self._build_job_updates(fields)
+            conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", tuple(vals + [job_id]))
+            ev_cur = conn.execute(
+                "INSERT INTO run_events (job_id, run_id, ts, kind, stage, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (job_id, run_id, ev_ts, event_kind, stage, _dumps(body)),
+            )
+            ev_id = int(ev_cur.lastrowid)
+            updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        ev = {
+            "id": ev_id,
+            "job_id": job_id,
+            "run_id": run_id,
+            "ts": ev_ts,
+            "kind": event_kind,
+            "stage": stage,
+            "payload": body,
+        }
+        return True, (self._row_to_job(updated) if updated is not None else None), ev
+
     def patch_job_metadata(self, job_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         with self.transaction() as conn:
             row = conn.execute("SELECT metadata_json, reminded_at FROM jobs WHERE id = ?", (job_id,)).fetchone()

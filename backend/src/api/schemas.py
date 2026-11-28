@@ -226,7 +226,7 @@ class SettingsPatch(BaseModel):
     paused: bool | None = None
     quanter_role_id: str | None = None
     default_provider: Literal["auto", "colab", "runpod"] | None = None
-    max_variants: int | None = Field(default=None, ge=1, le=24)
+    max_variants: int | None = Field(default=None, ge=1, le=MAX_VARIANTS)
     stale_pending_hours: int | None = Field(default=None, ge=1, le=168)
     reminder_interval_hours: int | None = Field(default=None, ge=1, le=168)
     kl_eval: bool | None = None

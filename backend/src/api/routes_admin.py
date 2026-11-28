@@ -22,7 +22,21 @@ def _provider_health(backend, provider: str, unit: str, *, include_financial: bo
             "rate_per_hour": None,
             "details": {"configured": False},
         }
-    q = backend.quota_status()
+    try:
+        q = backend.quota_status()
+    except Exception as exc:
+        details: dict[str, Any] = {"configured": True}
+        if include_financial:
+            details["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        else:
+            details["error"] = "Provider quota check failed"
+        return {
+            "available": False,
+            "unit": unit,
+            "balance": None,
+            "rate_per_hour": None,
+            "details": details,
+        }
     details = dict(q.details or {})
     if not include_financial:
         for key in ("current_spend_per_hr", "balance", "cu_balance", "cu_burn_rate"):
@@ -37,12 +51,12 @@ def _provider_health(backend, provider: str, unit: str, *, include_financial: bo
 
 
 @router.get("/health")
-async def liveness() -> dict[str, str]:
+def liveness() -> dict[str, str]:
     return {"status": "ok", "version": API_VERSION}
 
 
 @router.get("/api/v1/health")
-async def api_health(request: Request) -> dict[str, Any]:
+def api_health(request: Request) -> dict[str, Any]:
     db = request.app.state.db
     backends = request.app.state.backends
     show_balances = is_admin_token_present(request)
@@ -60,12 +74,12 @@ async def api_health(request: Request) -> dict[str, Any]:
 
 
 @router.get("/api/v1/settings", dependencies=[Depends(require_api_token)])
-async def get_settings(request: Request) -> dict[str, Any]:
+def get_settings(request: Request) -> dict[str, Any]:
     return request.app.state.db.get_settings()
 
 
 @router.patch("/api/v1/settings", dependencies=[Depends(require_admin_token)])
-async def patch_settings(payload: SettingsPatch, request: Request) -> dict[str, Any]:
+def patch_settings(payload: SettingsPatch, request: Request) -> dict[str, Any]:
     updates = {k: getattr(payload, k) for k in payload.model_fields_set}
     if not updates:
         return request.app.state.db.get_settings()

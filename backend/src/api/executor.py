@@ -12,6 +12,8 @@ from typing import Any
 from api.events import EventBus
 from blockquant.db import TERMINAL_JOB_STATUSES, Database
 from blockquant.orchestrator import JobRunSpec, RemoteJobRunner
+from blockquant.planner import pod_price_cap
+from blockquant.preflight import default_codebook_for_model
 from blockquant.providers.base import ComputeBackend, ComputeSpec, InstanceHandle, PreemptedRun
 
 log = logging.getLogger(__name__)
@@ -187,95 +189,148 @@ class JobExecutor:
         self._release_job_leases(updated)
         return updated, terminated, failed
 
+    def _finalize_run_if_active(
+        self,
+        run_id: str,
+        *,
+        status: str = "stopped",
+        ended_at: float | None = None,
+    ) -> None:
+        cur_run = self._db.update_run(run_id)
+        if cur_run and cur_run.get("status") in ("provisioning", "bootstrapping", "running"):
+            self._db.update_run(run_id, status=status, ended_at=ended_at or time.time())
+
     def _run_worker(self, job_id: str, cancel_ev: threading.Event) -> None:
-        job = self._db.get_job(job_id)
-        if job is None:
-            return
-        provider_name = (job.get("provider_selected") or job.get("provider_requested") or "runpod").lower()
-        if provider_name == "auto":
-            provider_name = "runpod"
-        backend = self._backends.get(provider_name)
-        if backend is None:
-            now = time.time()
-            err = f"Compute backend {provider_name!r} is not configured"
-            self.update_status_atomic(
-                job_id,
-                status="failed",
-                payload={"error": err},
-                stage="fatal",
-                error=err,
-                failed_at=now,
-            )
-            self._release_job_leases(job)
-            return
-
-        now = time.time()
-        self._db.transition_job_status(job_id, {"queued"}, "running", started_at=now)
-        self.emit_and_persist(job_id, "status", {"status": "running", "provider": provider_name}, stage="init")
-
-        existing_runs = self._db.list_runs(job_id)
-        run_id = uuid.uuid4().hex[:16]
-        quote = job.get("quote") or {}
-        cfg = job.get("config") or {}
-        run = self._db.create_run(
-            {
-                "id": run_id,
-                "job_id": job_id,
-                "attempt": len(existing_runs) + 1,
-                "provider": provider_name,
-                "gpu_type": quote.get("gpu_type"),
-                "gpu_count": int(cfg.get("gpu_count") or quote.get("gpu_count") or 1),
-                "vram_gb": quote.get("vram_gb"),
-                "cloud_type": quote.get("cloud_type") or "ALL",
-                "estimated_cost_usd": quote.get("high_usd"),
-                "status": "provisioning",
-            }
-        )
-
-        def _on_handle(handle: InstanceHandle) -> None:
-            with self._lock:
-                self._handles[job_id] = handle
-            self._db.update_run(
-                run_id,
-                instance_id=handle.instance_id,
-                gpu_type=handle.gpu_type,
-                gpu_count=handle.gpu_count,
-                vram_gb=handle.vram_gb,
-                cost_per_hour=handle.cost_per_hour,
-                account_id=handle.account_id,
-                cloud_type=handle.metadata.get("cloud_type"),
-                status="running",
-            )
-
-        def _on_event(evt: dict[str, Any]) -> None:
-            kind = str(evt.get("kind") or "log")
-            stage = evt.get("stage")
-            self.emit_and_persist(job_id, kind, evt, run_id=run_id, stage=stage)
-
-        runner_cfg = dict(cfg)
-        runner_cfg.setdefault("model_id", job["model_id"])
-        runner_cfg.setdefault("variants", cfg.get("variants") or ["4.0"])
-        if not runner_cfg.get("hf_token") and os.environ.get("HF_TOKEN"):
-            runner_cfg["hf_token"] = os.environ["HF_TOKEN"]
-
-        compute_spec = ComputeSpec(
-            job_id=job_id,
-            run_id=run_id,
-            gpu_type=quote.get("gpu_type"),
-            gpu_count=int(cfg.get("gpu_count") or 1),
-            min_vram_gb=int(cfg.get("min_vram") or 24),
-            min_disk_gb=int(quote.get("container_disk_gb") or 120),
-            cloud_type=str(quote.get("cloud_type") or "ALL"),
-        )
-        run_spec = JobRunSpec(
-            job_id=job_id,
-            run_id=run_id,
-            workload=job.get("kind") or "quant",
-            compute=compute_spec,
-            runner_config=runner_cfg,
-        )
-
+        job: dict[str, Any] | None = None
+        run_id: str | None = None
         try:
+            job = self._db.get_job(job_id)
+            if job is None:
+                return
+            provider_req = (job.get("provider_requested") or "").lower()
+            provider_name = (job.get("provider_selected") or provider_req or "runpod").lower()
+            if provider_req == "colab":
+                # Hard invariant: explicit provider=colab can never execute on another backend.
+                if provider_name != "colab":
+                    now = time.time()
+                    err = "Explicit provider='colab' cannot execute on RunPod"
+                    self.update_status_atomic(
+                        job_id,
+                        status="failed",
+                        payload={"error": err},
+                        stage="fatal",
+                        error=err,
+                        failed_at=now,
+                    )
+                    return
+            elif provider_name == "auto":
+                provider_name = "runpod"
+
+            backend = self._backends.get(provider_name)
+            if backend is None:
+                now = time.time()
+                err = f"Compute backend {provider_name!r} is not configured"
+                self.update_status_atomic(
+                    job_id,
+                    status="failed",
+                    payload={"error": err},
+                    stage="fatal",
+                    error=err,
+                    failed_at=now,
+                )
+                return
+
+            if cancel_ev.is_set():
+                return
+
+            now = time.time()
+            ok, _ = self._db.transition_job_status(job_id, {"queued"}, "running", started_at=now)
+            if not ok or cancel_ev.is_set():
+                return
+            self.emit_and_persist(job_id, "status", {"status": "running", "provider": provider_name}, stage="init")
+
+            existing_runs = self._db.list_runs(job_id)
+            run_id = uuid.uuid4().hex[:16]
+            quote = job.get("quote") or {}
+            cfg = job.get("config") or {}
+            gpu_count = int(cfg.get("gpu_count") or quote.get("gpu_count") or 1)
+            self._db.create_run(
+                {
+                    "id": run_id,
+                    "job_id": job_id,
+                    "attempt": len(existing_runs) + 1,
+                    "provider": provider_name,
+                    "gpu_type": quote.get("gpu_type"),
+                    "gpu_count": gpu_count,
+                    "vram_gb": quote.get("vram_gb"),
+                    "cloud_type": quote.get("cloud_type") or "ALL",
+                    "estimated_cost_usd": quote.get("high_usd"),
+                    "status": "provisioning",
+                }
+            )
+
+            def _on_handle(handle: InstanceHandle) -> None:
+                with self._lock:
+                    self._handles[job_id] = handle
+                cur = self._db.get_job(job_id)
+                is_terminal = cancel_ev.is_set() or (cur is not None and cur["status"] in TERMINAL_JOB_STATUSES)
+                run_updates: dict[str, Any] = {
+                    "instance_id": handle.instance_id,
+                    "gpu_type": handle.gpu_type,
+                    "gpu_count": handle.gpu_count,
+                    "vram_gb": handle.vram_gb,
+                    "cost_per_hour": handle.cost_per_hour,
+                    "account_id": handle.account_id,
+                    "cloud_type": handle.metadata.get("cloud_type"),
+                }
+                if not is_terminal:
+                    run_updates["status"] = "running"
+                self._db.update_run(run_id, **run_updates)
+
+            def _on_event(evt: dict[str, Any]) -> None:
+                kind = str(evt.get("kind") or "log")
+                stage = evt.get("stage")
+                self.emit_and_persist(job_id, kind, evt, run_id=run_id, stage=stage)
+
+            runner_cfg = dict(cfg)
+            runner_cfg.setdefault("model_id", job["model_id"])
+            runner_cfg.setdefault("variants", cfg.get("variants") or ["4.0"])
+            cb = str(runner_cfg.get("codebook") or "").strip().lower()
+            if not cb or cb == "auto":
+                runner_cfg["codebook"] = default_codebook_for_model(bool(runner_cfg.get("is_moe", False)))
+            if not runner_cfg.get("hf_token") and os.environ.get("HF_TOKEN"):
+                runner_cfg["hf_token"] = os.environ["HF_TOKEN"]
+
+            gpu_type_ids = list(dict.fromkeys(g for g in (quote.get("gpu_type"), quote.get("fallback_gpu_type")) if g))
+            spec_metadata: dict[str, Any] = {}
+            if gpu_type_ids:
+                spec_metadata["gpu_type_ids"] = gpu_type_ids
+            max_price = pod_price_cap(
+                cfg.get("max_price"),
+                cfg.get("size_gb"),
+                gpu_count=gpu_count,
+                sc=bool(cfg.get("sc")),
+            )
+
+            compute_spec = ComputeSpec(
+                job_id=job_id,
+                run_id=run_id,
+                gpu_type=quote.get("gpu_type"),
+                gpu_count=gpu_count,
+                min_vram_gb=int(cfg.get("min_vram") or 24),
+                min_disk_gb=int(quote.get("container_disk_gb") or 120),
+                cloud_type=str(quote.get("cloud_type") or "ALL"),
+                max_price_per_hour=max_price,
+                metadata=spec_metadata,
+            )
+            run_spec = JobRunSpec(
+                job_id=job_id,
+                run_id=run_id,
+                workload=job.get("kind") or "quant",
+                compute=compute_spec,
+                runner_config=runner_cfg,
+            )
+
             runner = self._runner_factory(
                 on_event=_on_event,
                 on_handle=_on_handle,
@@ -287,6 +342,7 @@ class JobExecutor:
             # Do not overwrite an explicit operator stop that already finalized the job.
             cur_job = self._db.get_job(job_id)
             if cur_job and cur_job["status"] in TERMINAL_JOB_STATUSES:
+                self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
                 return
 
             if outcome.status == "complete":
@@ -337,21 +393,31 @@ class JobExecutor:
                 )
         except PreemptedRun as exc:
             end_ts = time.time()
-            self._db.update_run(run_id, status="preempted", error=str(exc), ended_at=end_ts)
-            self.update_status_atomic(
-                job_id,
-                status="interrupted",
-                payload={"error": str(exc)},
-                run_id=run_id,
-                stage="preempted",
-                error=str(exc),
-            )
+            cur_job = self._db.get_job(job_id)
+            if cur_job and cur_job["status"] in TERMINAL_JOB_STATUSES:
+                if run_id is not None:
+                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
+            else:
+                if run_id is not None:
+                    self._db.update_run(run_id, status="preempted", error=str(exc), ended_at=end_ts)
+                self.update_status_atomic(
+                    job_id,
+                    status="interrupted",
+                    payload={"error": str(exc)},
+                    run_id=run_id,
+                    stage="preempted",
+                    error=str(exc),
+                )
         except Exception as exc:
             end_ts = time.time()
             cur_job = self._db.get_job(job_id)
-            if cur_job and cur_job["status"] not in TERMINAL_JOB_STATUSES:
+            if cur_job and cur_job["status"] in TERMINAL_JOB_STATUSES:
+                if run_id is not None:
+                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
+            elif cur_job:
                 err_msg = f"{type(exc).__name__}: {exc}"
-                self._db.update_run(run_id, status="failed", error=err_msg, ended_at=end_ts)
+                if run_id is not None:
+                    self._db.update_run(run_id, status="failed", error=err_msg, ended_at=end_ts)
                 self.update_status_atomic(
                     job_id,
                     status="failed",
@@ -362,7 +428,10 @@ class JobExecutor:
                     failed_at=end_ts,
                 )
         finally:
-            self._release_job_leases(job)
+            if run_id is not None:
+                self._finalize_run_if_active(run_id, status="stopped")
+            if job is not None:
+                self._release_job_leases(job)
             with self._lock:
                 self._handles.pop(job_id, None)
                 self._cancels.pop(job_id, None)
