@@ -173,7 +173,7 @@ export function podGroups(variants, sc) {
   return sc ? [variants.slice()] : variants.map((v) => [v]);
 }
 
-// ── What the request card says ──────────────────────────────────────────────
+// What the request card says
 
 /** "27.8B dense with vision, 55.6 GB". */
 export function modelLine({ paramsB = null, isMoe = false, hasVision = false, sizeGb = 0, subfolder = null }) {
@@ -315,7 +315,7 @@ export async function handleQuant(interaction) {
   const format = 'exl3';
   const provider = 'runpod';
 
-  // ── Parse & validate variant list ─────────────────────────────────────────
+  // Parse and validate variant list
   let variants = expandBpw(bpwInput);
   if (variants.length === 0) {
     return interaction.editReply({
@@ -401,7 +401,7 @@ export async function handleQuant(interaction) {
     });
   }
 
-  // ── Parse model URL ───────────────────────────────────────────────────────
+  // Parse model URL
   let modelId;
   try {
     modelId = hf.parseModelId(urlInput);
@@ -411,7 +411,7 @@ export async function handleQuant(interaction) {
     });
   }
 
-  // ── Pre-flight: validate HF token + model exists ──────────────────────────
+  // Pre-flight: validate HF token and model existence
   await interaction.editReply({
     embeds: [embeds.info('Running pre-flight checks...', 'Verifying HuggingFace credentials and model access...')],
   });

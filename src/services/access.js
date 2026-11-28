@@ -57,7 +57,7 @@ const claims = new Set();
  *
  * A quanter gets one running job at a time, because nothing else stands between
  * them and as many pods as they can type. An admin is never capped, and anyone
- * else is not capped here either — their request waits on the Approve button,
+ * else is not capped here either: their request waits on the Approve button,
  * which is the gate.
  *
  * Returns { admin, quanter, ok, running }. Call releaseRunSlot once the new job

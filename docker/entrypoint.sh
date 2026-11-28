@@ -22,7 +22,7 @@ fi
 
 echo "[blockquant] pod ready · python=$(python --version 2>&1) · torch=$(python -c 'import torch; print(torch.__version__)' 2>&1)"
 echo "[blockquant] quant.py is at /opt/blockquant/quant.py"
-echo "[blockquant] waiting for SSH-driven quant — sleeping forever"
+echo "[blockquant] waiting for SSH-driven quant; sleeping forever"
 
 # Keep the container alive for the local provider to SSH in.
 exec sleep infinity

@@ -121,7 +121,7 @@ async function runPython(args, options = {}) {
   throw lastError;
 }
 
-// ── Pre-flight Checks ───────────────────────────────────────────────────────
+// Pre-flight Checks
 
 /**
  * Validate the HF token has write access and (optionally) check a model exists.
@@ -226,7 +226,7 @@ export async function inspectUploadRepo(repoName, expected = {}) {
   }
 }
 
-// ── Utilities ───────────────────────────────────────────────────────────────
+// Utilities
 
 /** Extract "org/model" from various URL formats. */
 /**
