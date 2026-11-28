@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remote quantization entrypoint — runs inside the RunPod pod.
+"""Remote quantization entrypoint - runs inside the RunPod pod.
 
 Reads ``/root/bq-config.json``, downloads the source weights from
 HuggingFace, runs ExLlamaV3's ``convert.py`` against the requested
@@ -9,7 +9,7 @@ poller to pick up.
 
 This file is shipped two ways:
   1. Baked into the prebuilt Docker image at ``/opt/blockquant/quant.py``
-     (production path — see ``docker/Dockerfile.runpod``).
+     (production path, see ``docker/Dockerfile.runpod``).
   2. SFTP'd to ``/root/quant.py`` by ``RunPodProvider.run_pipeline`` for
      pods running a non-baked base image (fallback path).
 
@@ -342,7 +342,11 @@ def _measured_all(measure_path: Path, rfn_path: Path) -> bool:
         res = json.loads(measure_path.read_text(encoding="utf-8")).get("results") or []
     except Exception:
         return False
-    return len(res) >= exp
+    covered = sum(
+        len(r["members"]) if isinstance(r, dict) and r.get("members") else 1
+        for r in res
+    )
+    return covered >= exp
 
 
 def _heartbeat(proc, name: str, every: float = 30.0) -> list[str]:
@@ -464,7 +468,8 @@ def _sc_cache_key(model_id: str, model_rev: str, donor_repo: str,
     }
 
 
-def _sc_cache_restore(api, repo_id: str, key: dict, work_root: Path) -> bool:
+def _sc_cache_restore(api, repo_id: str, key: dict, work_root: Path,
+                      trace_only: bool = False) -> bool:
     """Pull a matching cache into work_root. True if every artifact landed.
 
     Nothing is changed in _run_sc_stages to use this: its stages already skip
@@ -483,9 +488,10 @@ def _sc_cache_restore(api, repo_id: str, key: dict, work_root: Path) -> bool:
         print(f"[sc] cache at {repo_id} does not match ({', '.join(diff)}); rebuilding",
               flush=True)
         return False
+    want = ("trace.json", "cal.safetensors") if trace_only else _SC_CACHE_FILES
     work_root.mkdir(parents=True, exist_ok=True)
     got = 0
-    for name in _SC_CACHE_FILES:
+    for name in want:
         try:
             src = hf_hub_download(repo_id=repo_id, filename=name,
                                   repo_type="dataset", token=api.token)
@@ -494,9 +500,9 @@ def _sc_cache_restore(api, repo_id: str, key: dict, work_root: Path) -> bool:
         except Exception as e:
             print(f"[sc] cache miss for {name}: {type(e).__name__}", flush=True)
     if got:
-        print(f"[sc] restored {got}/{len(_SC_CACHE_FILES)} artifacts from {repo_id}",
+        print(f"[sc] restored {got}/{len(want)} artifacts from {repo_id}",
               flush=True)
-    return got == len(_SC_CACHE_FILES)
+    return got == len(want)
 
 
 def _sc_cache_save(api, repo_id: str, key: dict, work_root: Path) -> None:
@@ -592,7 +598,7 @@ def _has_mtp(model_dir: Path) -> bool:
 
 
 def _run_sc_stages(model_dir: Path, donor_dir: Path, work_root: Path, bpw: float,
-                   head_bits: int, cal_rows: int, cal_cols: int,
+                   head_bits: int | None, cal_rows: int, cal_cols: int,
                    timings: dict | None = None,
                    on_built=None,
                    trace_only: bool = False) -> tuple[Path | None, Path]:
@@ -703,9 +709,13 @@ def _run_sc_stages(model_dir: Path, donor_dir: Path, work_root: Path, bpw: float
     else:
         stage("sc_trace", trace_argv, cal)
     if trace_only:
+        if donor_dir is not None and Path(donor_dir).exists():
+            shutil.rmtree(donor_dir, ignore_errors=True)
         return None, cal
     stage("sc_rfn_probe", ["-mq", str(donor_dir), "-mr", str(model_dir),
                            "-o", str(rfn)], rfn)
+    if donor_dir is not None and Path(donor_dir).exists():
+        shutil.rmtree(donor_dir, ignore_errors=True)
     # --load-mode auto, NOT --streaming. Streaming walks one module at a time
     # and keeps the cached states in system RAM, so it is bound by the CPU: a
     # 0.8B measured that way ran 12-16 minutes at ~13 cores with the GPU at 7%,
@@ -751,8 +761,10 @@ def _run_sc_stages(model_dir: Path, donor_dir: Path, work_root: Path, bpw: float
               flush=True)
     stage("sc_measure", measure_argv, measure,
           done=lambda p: _measured_all(p, rfn))
-    stage("sc_optimize", ["-m", str(measure), "-b", str(bpw), "-hb", str(head_bits),
-                          "-rr", str(rfn), "-o", str(recipe)], recipe)
+    opt_argv = ["-m", str(measure), "-b", str(bpw), "-rr", str(rfn), "-o", str(recipe)]
+    if head_bits is not None:
+        opt_argv += ["-hb", str(int(head_bits))]
+    stage("sc_optimize", opt_argv, recipe)
     return recipe, cal
 
 
@@ -885,7 +897,8 @@ def _trace_subset(trace_path, rows: int):
 
 def _kl_div_eval(quant_dir: Path, fp16_dir: Path, rows: int = 10,
                  seq_len: int = 2048,
-                 trace_path: Path | None = None) -> tuple[dict | None, str]:
+                 trace_path: Path | None = None,
+                 ref_state: dict | None = None) -> tuple[dict | None, str]:
     """KL(fp16 || quant) over held-out text, as qbench reports it.
 
     Returns (stats, method). stats carries kld, kld_median, the p10-p90 spread
@@ -903,6 +916,9 @@ def _kl_div_eval(quant_dir: Path, fp16_dir: Path, rows: int = 10,
     """
     import shutil
     import tempfile
+    if ref_state is not None and ref_state.get("fp16_oom"):
+        print("[kl] skipping eval: fp16 reference OOMed earlier in this job", flush=True)
+        return None, ""
     try:
         import torch
         from exllamav3 import Config, Model, Cache, Tokenizer
@@ -1004,19 +1020,52 @@ def _kl_div_eval(quant_dir: Path, fp16_dir: Path, rows: int = 10,
             except Exception:
                 pass
 
-    stage = Path(tempfile.mkdtemp(prefix="klstage-", dir=str(quant_dir.parent)))
+    ref_key = (str(fp16_dir), corpus, int(ids.shape[0]), int(ids.shape[-1]),
+               str(sub) if sub is not None else "")
+    reused_stage = (
+        ref_state is not None
+        and ref_state.get("key") == ref_key
+        and ref_state.get("stage")
+        and (Path(ref_state["stage"]) / "conf.safetensors").is_file()
+    )
+    if reused_stage:
+        stage = Path(ref_state["stage"])
+        keep_stage = True
+    else:
+        if ref_state is not None and ref_state.get("stage"):
+            shutil.rmtree(ref_state["stage"], ignore_errors=True)
+            ref_state.pop("stage", None)
+            ref_state.pop("key", None)
+        stage = Path(tempfile.mkdtemp(prefix="klstage-", dir=str(quant_dir.parent)))
+        keep_stage = False
     try:
-        conf_rows: list = []
-        _forward_rows(fp16_dir, lambda i, lg: save_reference_row(str(stage), i, lg, ranges[i], conf_rows))
-        save_tensors(str(stage / "conf.safetensors"), {"conf": torch.cat(conf_rows)})
+        if not reused_stage:
+            oom_types = (getattr(torch.cuda, "OutOfMemoryError", MemoryError),)
+            try:
+                conf_rows: list = []
+                _forward_rows(fp16_dir, lambda i, lg: save_reference_row(str(stage), i, lg, ranges[i], conf_rows))
+                save_tensors(str(stage / "conf.safetensors"), {"conf": torch.cat(conf_rows)})
+            except Exception as e:
+                is_oom = isinstance(e, oom_types) or "out of memory" in str(e).lower()
+                if is_oom and ref_state is not None:
+                    ref_state["fp16_oom"] = True
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                print(f"[kl] WARN fp16 reference failed: {type(e).__name__}: {e}", flush=True)
+                return None, ""
+            if ref_state is not None:
+                ref_state["stage"] = str(stage)
+                ref_state["key"] = ref_key
+                keep_stage = True
 
         stats = DiffStats(ids, ranges, vocab, str(stage))
         if _kl_kernel_usable():
             _forward_rows(quant_dir, lambda i, lg: stats(i, lg))
         else:
-            # Same quantity, plain torch: compute_kl_div documents itself as
-            # F.kl_div(log_softmax(input), softmax(target)).sum(-1), which is
-            # what this is. Fills the same accumulators so results() is identical.
+            # Same quantity, plain torch in 256-token slices to cap fp32 VRAM
+            # during softmax/log_softmax over large vocabularies.
             from eval.qbench.data import load_tensor
             from exllamav3.util.measures import compute_target_log_probs
 
@@ -1034,10 +1083,16 @@ def _kl_div_eval(quant_dir: Path, fp16_dir: Path, rows: int = 10,
                 ref = ref.to(lg.device).float()
                 kv = min(vocab, lg.shape[-1], ref.shape[-1])
                 qi, fi = lg.squeeze(0)[..., :kv], ref.squeeze(0)[..., :kv]
-                kl = (torch.softmax(fi, dim=-1)
-                      * (torch.log_softmax(fi, dim=-1) - torch.log_softmax(qi, dim=-1))
-                      ).sum(-1)
-                stats.kl_toks.append(kl.flatten().float().cpu())
+                n_tok = min(qi.shape[0], fi.shape[0])
+                chunks = []
+                for c0 in range(0, n_tok, 256):
+                    c1 = min(c0 + 256, n_tok)
+                    log_p = torch.log_softmax(fi[c0:c1], dim=-1)
+                    log_q = torch.log_softmax(qi[c0:c1], dim=-1)
+                    kl_c = (log_p.exp() * (log_p - log_q)).sum(-1)
+                    chunks.append(kl_c.flatten().float().cpu())
+                if chunks:
+                    stats.kl_toks.append(torch.cat(chunks))
                 del ref
 
             _forward_rows(quant_dir, _cmp)
@@ -1051,7 +1106,8 @@ def _kl_div_eval(quant_dir: Path, fp16_dir: Path, rows: int = 10,
         print(f"[kl] WARN eval failed: {type(e).__name__}: {e}", flush=True)
         return None, ""
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        if not keep_stage:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def _sample_generate(quant_dir: Path, prompt: str, max_new_tokens: int = 256) -> str | None:
@@ -1386,23 +1442,26 @@ def _finalize_cards(outputs, model_id, model_name, owner, hf_token,
 
 def _backfill_sibling_kl(*, outputs, model_id, model_name, owner, hf_token,
                          head_bits, cal_rows, codebook, kl_rows, model_dir,
-                         scratch_dir, max_eval=8) -> None:
+                         scratch_dir, max_eval=8, sc_work: Path | None = None,
+                         ref_state: dict | None = None, donor_repo: str = "",
+                         drafter_repo: str | None = None) -> None:
     """Retroactively fill KL for existing sibling quants of the same base.
 
-    The fp16 source is already on the pod, so any {owner}/{model_name}-exl3-Xbpw
+    The fp16 source is already on the pod, so any {owner}/{model_name}-exl3-*
     repo missing a KL number only needs its (small) quant downloaded to measure.
     Writes bq_quality.json into each, then re-renders every card in the
-    collection so the Quants table carries KL for all bpws. Fully best-effort:
-    the finished quant has already uploaded by the time this runs.
+    collection so the Quants table carries KL for all siblings. Fully
+    best-effort: the finished quant has already uploaded by the time this runs.
     """
     import shutil
-    import cards
+    try:
+        import cards
+    except ImportError:
+        from blockquant import cards
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
     from huggingface_hub.utils import EntryNotFoundError
 
     api = HfApi(token=hf_token)
-    rx = cards.exl3_slug_rx(model_name)
-    new_variants = {o["variant"] for o in outputs}
 
     def _repo_size_gb(repo_id: str):
         try:
@@ -1413,13 +1472,38 @@ def _backfill_sibling_kl(*, outputs, model_id, model_name, owner, hf_token,
         except Exception:
             return None
 
-    # variant -> {repo, kl, size_gb}. Seed with this run's new variants.
-    table = {}
+    def _repo_prov(repo_id: str) -> dict:
+        try:
+            p = hf_hub_download(repo_id, "blockquant.json", token=hf_token or None)
+            return json.loads(Path(p).read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    # Keyed by full repo_id so plain/SC/SCT/vision/HQ siblings at the same bpw
+    # never overwrite each other.
+    table: dict[str, dict] = {}
     for o in outputs:
-        repo = f"{owner}/{model_name}-exl3-{o['variant']}bpw"
-        table[o["variant"]] = {"repo": repo, "kl": o.get("kl_div"),
-                               "kl_method": o.get("kl_method"),
-                               "size_gb": o.get("_size_gb"), "codebook": codebook}
+        np_o = o.get("_name_parts") or {}
+        repo = o.get("hf_repo_id") or cards.exl3_repo_id(owner, model_name, o["variant"], **np_o)
+        table[repo] = {
+            "repo": repo,
+            "variant": o["variant"],
+            "kl": o.get("kl_div"),
+            "kl_method": o.get("kl_method"),
+            "size_gb": o.get("_size_gb"),
+            "codebook": o.get("_codebook", codebook),
+            "head_bits": o.get("_head_bits", head_bits),
+            "vision_bits": o.get("_vision_bits"),
+            "cal_rows": o.get("_cal_rows", cal_rows),
+            "sc": bool(np_o.get("sc")),
+            "sc_lite": bool(np_o.get("sc_lite")),
+            "mtp_bits": np_o.get("mtp_bits"),
+            "ngram_bits": np_o.get("ngram_bits"),
+            "hq": np_o.get("hq"),
+            "donor_repo": donor_repo or None,
+            "drafter_repo": drafter_repo,
+        }
+    new_repos = set(table)
 
     try:
         found = list(api.list_models(author=owner, search=f"{model_name}-exl3"))
@@ -1428,101 +1512,142 @@ def _backfill_sibling_kl(*, outputs, model_id, model_name, owner, hf_token,
         found = []
     siblings = []
     for m in found:
-        mm = rx.match(m.id.split("/")[-1])
-        if mm and mm.group("variant") not in new_variants:
-            siblings.append((mm.group("variant"), m.id))
+        slug = m.id.split("/")[-1]
+        parsed = cards.parse_exl3_slug(slug, model_name)
+        if parsed and m.id not in new_repos:
+            siblings.append((parsed, m.id))
 
     if not siblings:
         print("[backfill] no existing siblings to fill", flush=True)
         return
-    print(f"[backfill] siblings: {', '.join(v for v, _ in siblings)}", flush=True)
+    print(f"[backfill] siblings: {', '.join(r.split('/')[-1] for _, r in siblings)}", flush=True)
 
+    _trace = (Path(sc_work) / "trace.json") if sc_work else Path("__no_trace__")
+    own_ref_state = {} if ref_state is None else None
+    active_ref = own_ref_state if ref_state is None else ref_state
     evaled = 0
-    for v, repo in sorted(siblings, key=lambda x: float(x[0])):
-        size_gb = _repo_size_gb(repo)
-        # A sibling may well have been quantized with a different codebook than
-        # this run, so read each one's own rather than assuming ours.
-        qcfg_v = _repo_quant_config(repo, hf_token)
-        cb_v = str(qcfg_v.get("codebook") or "mcg")
-        hb_v = qcfg_v.get("head_bits", head_bits)
-        vb_v = qcfg_v.get("vision_bits")
-        # Already measured? read it back and skip the eval.
-        existing = None
-        try:
-            qp = hf_hub_download(repo, "bq_quality.json", token=hf_token)
-            existing = json.loads(Path(qp).read_text()).get("kl_div")
-        except EntryNotFoundError:
-            existing = None
-        except Exception:
-            existing = None
-        if existing is not None:
-            table[v] = {"repo": repo, "kl": float(existing), "size_gb": size_gb,
-                        "codebook": cb_v}
-            print(f"[backfill] {v} already has KL={float(existing):.6f}", flush=True)
-            continue
-        if evaled >= max_eval:
-            print(f"[backfill] eval cap {max_eval} hit, leaving {v} for later",
-                  flush=True)
-            table[v] = {"repo": repo, "kl": None, "size_gb": size_gb, "codebook": cb_v}
-            continue
-
-        bdir = scratch_dir / f"backfill-{v}bpw"
-        kl = None
-        try:
-            print(f"[backfill] {v} downloading quant ...", flush=True)
-            snapshot_download(
-                repo, local_dir=str(bdir), token=hf_token,
-                allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model",
-                                "tokenizer*"],
-            )
-            print(f"[backfill] {v} measuring KL vs fp16 ...", flush=True)
-            _stats, _kl_method = _kl_div_eval(bdir, model_dir, rows=kl_rows)
-            kl = _stats["kld_median"] if _stats else None
-        except Exception as e:
-            print(f"[backfill] {v} eval failed: {type(e).__name__}: {e}", flush=True)
-        finally:
-            shutil.rmtree(bdir, ignore_errors=True)
-        if kl is not None:
-            evaled += 1
-            try:
-                api.upload_file(
-                    path_or_fileobj=json.dumps(
-                        {"kl_div": kl, "kl_rows": kl_rows, "kl_method": _kl_method,
-                         "kl_stats": _stats,
-                         "metric": "KL(fp16||quant) median"}).encode(),
-                    path_in_repo="bq_quality.json", repo_id=repo,
-                )
-                print(f"[backfill] {v} KL={kl:.6f} -> bq_quality.json", flush=True)
-            except Exception as e:
-                print(f"[backfill] {v} quality upload failed: {e}", flush=True)
-        table[v] = {"repo": repo, "kl": kl, "size_gb": size_gb, "codebook": cb_v,
-                    "head_bits": hb_v, "vision_bits": vb_v}
-
-    # Re-render every card so the Quants table shows KL for all bpws.
     try:
-        model_config = json.loads((model_dir / "config.json").read_text())
+        for parsed, repo in sorted(siblings, key=lambda x: (float(x[0]["variant"]), x[1])):
+            v = parsed["variant"]
+            size_gb = _repo_size_gb(repo)
+            qcfg_v = _repo_quant_config(repo, hf_token)
+            prov_v = _repo_prov(repo)
+            q_v = prov_v.get("quant") or {}
+            cb_v = str(qcfg_v.get("codebook") or q_v.get("codebook") or "mcg")
+            hb_v = qcfg_v.get("head_bits", parsed.get("head_bits") or q_v.get("head_bits") or head_bits)
+            vb_v = qcfg_v.get("vision_bits", parsed.get("vision_bits") if parsed.get("vision_bits") is not None else q_v.get("vision_bits"))
+            cr_v = (qcfg_v.get("calibration") or {}).get("rows") or q_v.get("cal_rows") or cal_rows
+            cal_lbl = str(q_v.get("calibration") or "")
+            sc_lite_v = bool(parsed.get("sc_lite") or cal_lbl == "self-sampled, trace only")
+            sc_v = bool(parsed.get("sc") or cal_lbl == "self-sampled, measured") and not sc_lite_v
+            mtp_v = parsed.get("mtp_bits") if parsed.get("mtp_bits") is not None else q_v.get("mtp_bits")
+            ngram_v = parsed.get("ngram_bits") if parsed.get("ngram_bits") is not None else q_v.get("ngram_bits")
+            hq_v = parsed.get("hq") if parsed.get("hq") is not None else q_v.get("hq")
+            donor_v = q_v.get("donor_repo") or None
+            drafter_v = q_v.get("drafter_repo") or prov_v.get("drafter_repo") or drafter_repo
+
+            base_entry = {
+                "repo": repo, "variant": v, "size_gb": size_gb, "codebook": cb_v,
+                "head_bits": hb_v, "vision_bits": vb_v, "cal_rows": cr_v,
+                "sc": sc_v, "sc_lite": sc_lite_v, "mtp_bits": mtp_v,
+                "ngram_bits": ngram_v, "hq": hq_v,
+                "donor_repo": donor_v, "drafter_repo": drafter_v,
+            }
+
+            existing = None
+            existing_method = None
+            try:
+                qp = hf_hub_download(repo, "bq_quality.json", token=hf_token)
+                qdata = json.loads(Path(qp).read_text(encoding="utf-8"))
+                existing = qdata.get("kl_div")
+                existing_method = qdata.get("kl_method")
+            except EntryNotFoundError:
+                existing = None
+            except Exception:
+                existing = None
+            if existing is not None:
+                table[repo] = {**base_entry, "kl": float(existing), "kl_method": existing_method}
+                print(f"[backfill] {repo.split('/')[-1]} already has KL={float(existing):.6f}", flush=True)
+                continue
+            if evaled >= max_eval:
+                print(f"[backfill] eval cap {max_eval} hit, leaving {repo.split('/')[-1]} for later",
+                      flush=True)
+                table[repo] = {**base_entry, "kl": None, "kl_method": None}
+                continue
+
+            bdir = scratch_dir / f"backfill-{repo.split('/')[-1]}"
+            kl = None
+            _kl_method = None
+            _stats = None
+            try:
+                print(f"[backfill] {repo.split('/')[-1]} downloading quant ...", flush=True)
+                snapshot_download(
+                    repo, local_dir=str(bdir), token=hf_token,
+                    allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model",
+                                    "tokenizer*"],
+                )
+                print(f"[backfill] {repo.split('/')[-1]} measuring KL vs fp16 ...", flush=True)
+                _stats, _kl_method = _kl_div_eval(
+                    bdir, model_dir, rows=kl_rows,
+                    trace_path=_trace if _trace.is_file() else None,
+                    ref_state=active_ref,
+                )
+                kl = _stats["kld_median"] if _stats else None
+            except Exception as e:
+                print(f"[backfill] {repo.split('/')[-1]} eval failed: {type(e).__name__}: {e}", flush=True)
+            finally:
+                shutil.rmtree(bdir, ignore_errors=True)
+            if kl is not None:
+                evaled += 1
+                try:
+                    api.upload_file(
+                        path_or_fileobj=json.dumps(
+                            {"kl_div": kl, "kl_rows": kl_rows, "kl_method": _kl_method,
+                             "kl_stats": _stats,
+                             "metric": "KL(fp16||quant) median"}).encode(),
+                        path_in_repo="bq_quality.json", repo_id=repo,
+                    )
+                    print(f"[backfill] {repo.split('/')[-1]} KL={kl:.6f} -> bq_quality.json", flush=True)
+                except Exception as e:
+                    print(f"[backfill] {repo.split('/')[-1]} quality upload failed: {e}", flush=True)
+            table[repo] = {**base_entry, "kl": kl, "kl_method": _kl_method}
+    finally:
+        if own_ref_state and own_ref_state.get("stage"):
+            shutil.rmtree(own_ref_state["stage"], ignore_errors=True)
+
+    # Re-render every card so the Quants table shows KL for all siblings.
+    try:
+        model_config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     except Exception:
         model_config = {}
-    rows_cal = int(cal_rows) if cal_rows else 250
+    default_rows_cal = int(cal_rows) if cal_rows else 250
     license_id = cards.fetch_license(model_id, hf_token or None)
     collection_url = cards.collection_url_for(owner=owner, base_name=model_name,
                                               token=hf_token)
     quant_rows = [{
-        "variant": v, "head_bits": d.get("head_bits", head_bits), "cal_rows": rows_cal,
+        "variant": d["variant"], "head_bits": d.get("head_bits", head_bits),
+        "cal_rows": int(d["cal_rows"]) if d.get("cal_rows") else default_rows_cal,
         "vision_bits": d.get("vision_bits"), "repo_id": d["repo"],
+        "sc": bool(d.get("sc")), "sc_lite": bool(d.get("sc_lite")),
+        "mtp_bits": d.get("mtp_bits"), "ngram_bits": d.get("ngram_bits"),
+        "hq": d.get("hq"),
         "size_gb": d["size_gb"], "url": f"https://huggingface.co/{d['repo']}",
         "kl_div": d["kl"], "kl_method": d.get("kl_method"),
-    } for v, d in table.items()]
-    for v, d in sorted(table.items(), key=lambda x: float(x[0])):
+    } for d in sorted(table.values(), key=lambda x: (float(x["variant"]), x["repo"]))]
+    for d in sorted(table.values(), key=lambda x: (float(x["variant"]), x["repo"])):
         try:
             card = cards.render_exl3_card(
-                base_repo=model_id, repo_id=d["repo"], variant=v,
+                base_repo=model_id, repo_id=d["repo"], variant=d["variant"],
                 head_bits=d.get("head_bits", head_bits),
-                vision_bits=d.get("vision_bits"), cal_rows=rows_cal,
+                vision_bits=d.get("vision_bits"),
+                cal_rows=int(d["cal_rows"]) if d.get("cal_rows") else default_rows_cal,
                 size_gb=d["size_gb"],
                 model_config=model_config, quant_rows=quant_rows,
                 collection_url=collection_url, license_id=license_id,
                 quantized_by=owner, codebook=d["codebook"],
+                donor_repo=d.get("donor_repo"), drafter_repo=d.get("drafter_repo"),
+                **{k: d.get(k) for k in ("sc", "sc_lite", "mtp_bits", "ngram_bits", "hq")
+                   if d.get(k) is not None},
             )
             api.upload_file(path_or_fileobj=card.encode(),
                             path_in_repo="README.md", repo_id=d["repo"])
@@ -1530,9 +1655,9 @@ def _backfill_sibling_kl(*, outputs, model_id, model_name, owner, hf_token,
             if svg:
                 api.upload_file(path_or_fileobj=svg.encode(), path_in_repo="kl.svg",
                                 repo_id=d["repo"])
-            print(f"[backfill] re-rendered card for {v}", flush=True)
+            print(f"[backfill] re-rendered card for {d['repo'].split('/')[-1]}", flush=True)
         except Exception as e:
-            print(f"[backfill] {v} card re-render failed: {e}", flush=True)
+            print(f"[backfill] {d['repo'].split('/')[-1]} card re-render failed: {e}", flush=True)
 
 
 def _kl_only(repos, variants, *, model_dir, scratch, model_id, model_name, owner, hf_token,
@@ -1551,55 +1676,116 @@ def _kl_only(repos, variants, *, model_dir, scratch, model_id, model_name, owner
 
     api = HfApi(token=hf_token)
     outputs = []
-    for repo, variant in zip(repos, variants):
-        qdir = scratch / f"kl-{variant}bpw"
-        rec = {"variant": variant, "hf_repo_id": repo, "hf_url": f"https://huggingface.co/{repo}"}
+    donor_repo = ""
+    _trace = scratch / "sc-trace.json"
+    try:
+        from huggingface_hub import hf_hub_download
+        _cache_repo = (_sc_cache_repo(owner, model_name)
+                       if "_sc_cache_repo" in globals()
+                       else f"{owner}/{model_name}-exl3-selfcal")
+        _dl_trace = hf_hub_download(repo_id=_cache_repo, filename="trace.json",
+                                    repo_type="dataset", token=hf_token or None)
+        shutil.copyfile(_dl_trace, _trace)
+    except Exception:
+        pass
+
+    kl_ref_state: dict = {}
+    try:
+        for repo, variant in zip(repos, variants):
+            qdir = scratch / f"kl-{variant}bpw"
+            rec = {"variant": variant, "hf_repo_id": repo, "hf_url": f"https://huggingface.co/{repo}"}
+            try:
+                print(f"[kl] {variant} downloading {repo} ...", flush=True)
+                snapshot_download(repo, local_dir=str(qdir), token=hf_token,
+                                  allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model",
+                                                  "tokenizer*"])
+                prov_file = qdir / "blockquant.json"
+                prov = json.loads(prov_file.read_text(encoding="utf-8")) if prov_file.exists() else None
+                q = (prov or {}).get("quant") or {}
+                qc = _written_quant_config(qdir)
+                cal_label = str(q.get("calibration") or "")
+                is_sc_lite = cal_label == "self-sampled, trace only"
+                is_sc = cal_label == "self-sampled, measured"
+                np_dict = {k: q[k] for k in ("mtp_bits", "ngram_bits", "hq")
+                           if q.get(k) is not None}
+                if is_sc_lite:
+                    np_dict["sc_lite"] = True
+                elif is_sc:
+                    np_dict["sc"] = True
+                else:
+                    try:
+                        try:
+                            import cards as _cards
+                        except ImportError:
+                            from blockquant import cards as _cards
+                        _parsed = _cards.parse_exl3_slug(repo.split("/")[-1], model_name)
+                        if _parsed:
+                            if _parsed.get("sc_lite"):
+                                np_dict["sc_lite"] = True
+                            elif _parsed.get("sc"):
+                                np_dict["sc"] = True
+                            for _k in ("head_bits", "vision_bits", "mtp_bits", "ngram_bits", "hq"):
+                                if _parsed.get(_k) is not None and _k not in np_dict:
+                                    np_dict[_k] = _parsed[_k]
+                    except Exception:
+                        pass
+                hb_val = qc.get("head_bits", q.get("head_bits", head_bits))
+                vb_val = qc.get("vision_bits", q.get("vision_bits"))
+                if np_dict.get("sc") or np_dict.get("sc_lite"):
+                    if hb_val is not None:
+                        np_dict["head_bits"] = hb_val
+                if vb_val is not None:
+                    np_dict["vision_bits"] = vb_val
+                if q.get("donor_repo") and not donor_repo:
+                    donor_repo = q["donor_repo"]
+                # What the conversion pod rendered its card from, read back off the repo.
+                rec.update({
+                    "_size_gb": _dir_size_gb(qdir),
+                    "_head_bits": hb_val,
+                    "_codebook": qc.get("codebook", q.get("codebook", codebook)),
+                    "_cal_rows": (qc.get("calibration") or {}).get("rows", q.get("cal_rows", cal_rows)),
+                    "_vision_bits": vb_val,
+                    "_name_parts": np_dict,
+                })
+                print(f"[kl] {variant} measuring KL vs fp16 ...", flush=True)
+                stats, kl_method = _kl_div_eval(
+                    qdir, model_dir, rows=kl_rows,
+                    trace_path=_trace if _trace.is_file() else None,
+                    ref_state=kl_ref_state,
+                )
+                if stats is not None:
+                    kl = stats["kld_median"]
+                    rec.update(kl_div=kl, kl_stats=stats, kl_method=kl_method)
+                    print(f"[kl] {variant} KL(fp16||quant) median {kl:.6f} "
+                          f"mean {stats['kld']:.6f}", flush=True)
+                    ops = [CommitOperationAdd(path_in_repo="bq_quality.json", path_or_fileobj=json.dumps(
+                        {"kl_div": kl, "kl_rows": kl_rows, "kl_method": kl_method,
+                         "kl_stats": stats, "metric": "KL(fp16||quant) median"}).encode())]
+                    if prov is not None:
+                        prov["quality"] = {"kl_median": kl, "method": kl_method,
+                                           "file": "bq_quality.json"}
+                        ops.append(CommitOperationAdd(path_in_repo="blockquant.json",
+                                                      path_or_fileobj=json.dumps(prov, indent=2).encode()))
+                    api.create_commit(repo_id=repo, repo_type="model", operations=ops,
+                                      commit_message="Add the KL eval")
+            except Exception as e:
+                print(f"[kl] WARN {variant} KL failed: {type(e).__name__}: {e}", flush=True)
+            finally:
+                shutil.rmtree(qdir, ignore_errors=True)
+            outputs.append(rec)
+    finally:
+        if kl_ref_state.get("stage"):
+            shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
         try:
-            print(f"[kl] {variant} downloading {repo} ...", flush=True)
-            snapshot_download(repo, local_dir=str(qdir), token=hf_token,
-                              allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model",
-                                              "tokenizer*"])
-            prov_file = qdir / "blockquant.json"
-            prov = json.loads(prov_file.read_text(encoding="utf-8")) if prov_file.exists() else None
-            q = (prov or {}).get("quant") or {}
-            qc = _written_quant_config(qdir)
-            # What the conversion pod rendered its card from, read back off the repo.
-            rec.update({
-                "_size_gb": _dir_size_gb(qdir),
-                "_head_bits": qc.get("head_bits", head_bits),
-                "_codebook": qc.get("codebook", codebook),
-                "_cal_rows": (qc.get("calibration") or {}).get("rows", cal_rows),
-                "_vision_bits": qc.get("vision_bits"),
-                "_name_parts": {k: q[k] for k in ("mtp_bits", "ngram_bits", "hq")
-                                if q.get(k) is not None},
-            })
-            print(f"[kl] {variant} measuring KL vs fp16 ...", flush=True)
-            stats, kl_method = _kl_div_eval(qdir, model_dir, rows=kl_rows)
-            if stats is not None:
-                kl = stats["kld_median"]
-                rec.update(kl_div=kl, kl_stats=stats, kl_method=kl_method)
-                print(f"[kl] {variant} KL(fp16||quant) median {kl:.6f} "
-                      f"mean {stats['kld']:.6f}", flush=True)
-                ops = [CommitOperationAdd(path_in_repo="bq_quality.json", path_or_fileobj=json.dumps(
-                    {"kl_div": kl, "kl_rows": kl_rows, "kl_method": kl_method,
-                     "kl_stats": stats, "metric": "KL(fp16||quant) median"}).encode())]
-                if prov is not None:
-                    prov["quality"] = {"kl_median": kl, "method": kl_method,
-                                       "file": "bq_quality.json"}
-                    ops.append(CommitOperationAdd(path_in_repo="blockquant.json",
-                                                  path_or_fileobj=json.dumps(prov, indent=2).encode()))
-                api.create_commit(repo_id=repo, repo_type="model", operations=ops,
-                                  commit_message="Add the KL eval")
-        except Exception as e:
-            print(f"[kl] WARN {variant} KL failed: {type(e).__name__}: {e}", flush=True)
-        finally:
-            shutil.rmtree(qdir, ignore_errors=True)
-        outputs.append(rec)
+            _trace.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     if any(o.get("kl_div") is not None for o in outputs):
         try:
             _finalize_cards(outputs, model_id, model_name, owner, hf_token, head_bits,
-                            cal_rows, codebook, model_dir, drafter_repo=drafter_repo)
+                            cal_rows, codebook, model_dir, donor_repo=donor_repo,
+                            drafter_repo=drafter_repo)
         except Exception:
             print("[card] WARN skipped:\n" + traceback.format_exc(), flush=True)
     _pin_heads(api, outputs)
@@ -1703,8 +1889,8 @@ def main() -> int:
                       else ({"vision_bits": vision_bits} if vision_bits else {})) | _pinned
         sc_cal_rows: int = int(cfg.get("cal_rows") or 250)
         sc_cal_cols: int = int(cfg.get("cal_cols") or 2048)
-        # Calibration tunables — fewer rows trades quality for speed.
-        # ExLlamaV3 defaults are 250 rows × 2048 cols when unset.
+        # Calibration tunables: fewer rows trades quality for speed.
+        # ExLlamaV3 defaults are 250 rows x 2048 cols when unset.
         cal_rows: int | None = cfg.get("cal_rows")
         cal_cols: int | None = cfg.get("cal_cols")
         # Trellis codebook. ExLlamaV3's own default is mcg; ours is mul1. The
@@ -1747,7 +1933,7 @@ def main() -> int:
         if _n < gpu_count:
             print(f"[gpu] WARN rented {gpu_count} GPUs but torch sees {_n}", flush=True)
 
-        from huggingface_hub import HfApi, snapshot_download, login as hf_login
+        from huggingface_hub import HfApi, snapshot_download
 
         # Everything on the LOCAL container disk (/quant): model, HF cache, work
         # dir, and outputs. RunPod's /workspace volume is network-backed (mfs) in
@@ -1773,7 +1959,6 @@ def main() -> int:
 
         if hf_token:
             os.environ["HF_TOKEN"] = hf_token
-            hf_login(token=hf_token)
 
         # hf_transfer does parallel, Rust-backed chunked downloads, typically a
         # few times faster than the default single-stream path on big repos
@@ -1889,7 +2074,8 @@ def main() -> int:
             sc_cache_repo = _sc_cache_repo(owner, model_name)
             sc_cache_key = _sc_cache_key(model_id, base_revision or "",
                                          donor_repo, sc_cal_rows, sc_cal_cols)
-            sc_cached = _sc_cache_restore(api, sc_cache_repo, sc_cache_key, sc_work)
+            sc_cached = _sc_cache_restore(api, sc_cache_repo, sc_cache_key, sc_work,
+                                          trace_only=sc_lite)
 
         # The self-calibration donor: a quant of this model that generates the
         # in-domain trace everything downstream is built on. Small next to the
@@ -2012,6 +2198,7 @@ def main() -> int:
             shutil.rmtree(out_dir, ignore_errors=True)
             shutil.rmtree(work_dir, ignore_errors=True)
 
+        kl_ref_state: dict = {}
         outputs = []
         for variant in variants:
             bpw = float(variant)
@@ -2129,9 +2316,18 @@ def main() -> int:
                 except Exception:
                     return 0
 
+                for scope in (_cfg.get("text_config"), _cfg):
+                    if isinstance(scope, dict):
+                        for k in ("num_hidden_layers", "num_layers", "n_layer", "n_layers"):
+                            v = scope.get(k)
+                            if isinstance(v, int) and v > 0:
+                                return v
+
                 def _find(o):
                     if isinstance(o, dict):
                         for k, v in o.items():
+                            if k == "vision_config":
+                                continue
                             if k in ("num_hidden_layers", "num_layers") and isinstance(v, int):
                                 return v
                             r = _find(v)
@@ -2222,7 +2418,8 @@ def main() -> int:
                 _trace = sc_work / "trace.json"
                 stats, kl_method = _kl_div_eval(
                     out_dir, model_dir, rows=kl_rows,
-                    trace_path=_trace if _trace.is_file() else None)
+                    trace_path=_trace if _trace.is_file() else None,
+                    ref_state=kl_ref_state)
                 if stats is not None:
                     # The median is what the card quotes. The mean is kept
                     # because turboderp's charts plot it, but his own note is
@@ -2292,12 +2489,9 @@ def main() -> int:
                                         token=hf_token, item_repo_ids=repo_ids)
             except Exception as exc:
                 print(f"[collection] WARN skipped ({type(exc).__name__}: {exc})", flush=True)
-            _pin_heads(api, outputs)
-            print("[upload] complete", flush=True)
-
             # Retroactive KL for existing siblings, reusing the fp16 on disk.
-            # Best-effort and runs after the quant has uploaded, so a failure
-            # here can never cost the finished variant.
+            # Runs before _pin_heads so updated cards/charts are included in
+            # the pinned commit SHAs.
             if backfill_kl:
                 try:
                     _backfill_sibling_kl(
@@ -2305,11 +2499,18 @@ def main() -> int:
                         owner=owner, hf_token=hf_token, head_bits=head_bits,
                         cal_rows=cal_rows, codebook=codebook, kl_rows=kl_rows,
                         model_dir=model_dir, scratch_dir=workspace,
+                        sc_work=sc_work, ref_state=kl_ref_state,
+                        donor_repo=donor_repo, drafter_repo=drafter_repo,
                     )
                 except Exception:
                     print("[backfill] WARN skipped:\n" + traceback.format_exc(),
                           flush=True)
 
+            _pin_heads(api, outputs)
+            print("[upload] complete", flush=True)
+
+        if kl_ref_state.get("stage"):
+            shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
         return _finish(cfg, outputs, drafter_repo, t0)
 
     except Exception as e:

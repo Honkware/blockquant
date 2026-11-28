@@ -137,9 +137,29 @@ def _subfolder_models(model_id: str, token: str) -> list:
             "path": d,
             "architecture": archs[0] if archs else None,
             "quantized": bool(cfg.get("quantization_config")),
+            "_cfg": cfg,
             **model_facts(cfg),
         })
     return out
+
+
+def token_can_write(info: dict) -> tuple[bool, str | None]:
+    """Check whether HF whoami payload grants repo write access."""
+    auth = info.get("auth") or {}
+    access_token = auth.get("accessToken") or {}
+    role = access_token.get("role")
+    if role == "read":
+        return False, "Token has read-only access. A write token is required."
+    if role == "fineGrained":
+        fg = access_token.get("fineGrained") or {}
+        perms = set(fg.get("global") or [])
+        for scope in fg.get("scoped") or []:
+            if isinstance(scope, dict):
+                perms.update(scope.get("permissions") or [])
+        if "repo.write" not in perms:
+            return False, "Fine-grained token lacks repo.write permission."
+        return True, None
+    return True, None
 
 
 def main():
@@ -163,16 +183,10 @@ def main():
         info = api.whoami(token=token)
         result['username'] = info.get('name', info.get('fullname', 'unknown'))
 
-        # Check write access: whoami succeeds with a write token, but we can
-        # also check the auth section.  Fine-grained tokens expose 'auth'.
-        # For classic tokens, if whoami succeeds that's enough.
-        auth = info.get('auth', {})
-        access_token_role = auth.get('accessToken', {}).get('role', None)
-        if access_token_role and access_token_role == 'read':
-            result['canWrite'] = False
-            result['error'] = 'Token has read-only access. A write token is required.'
-        else:
-            result['canWrite'] = True
+        can_write, write_err = token_can_write(info)
+        result['canWrite'] = can_write
+        if write_err:
+            result['error'] = write_err
 
         # Check existence, gated access, and arch support in one pass: fetch
         # config.json (403s on a gated repo the token can't read) and inspect
@@ -218,7 +232,9 @@ def main():
                 # cannot tell a missing file from a network blip.
                 result['modelExists'] = True
                 subs = _subfolder_models(args.model, token)
-                result['subfolders'] = subs
+                result['subfolders'] = [
+                    {k: v for k, v in x.items() if k != "_cfg"} for x in subs
+                ]
                 usable = [x for x in subs
                           if not x["quantized"] and x["architecture"] in supported_archs()]
                 if len(usable) == 1:
@@ -230,7 +246,7 @@ def main():
                     result.update({k: pick[k] for k in ("hasVision", "isMoe", "numExperts")})
                     # Without it the quote priced an unknown-size model.
                     result["sizeGb"] = _weight_gb(args.model, token, pick["path"])
-                    result["paramsB"] = _params_b(pick.get("config") or {}, result["sizeGb"])
+                    result["paramsB"] = _params_b(pick.get("_cfg") or {}, result["sizeGb"])
                     if pick["hasVision"]:
                         result["visionBitsAuto"] = auto_vision_bits(pick["architecture"])
                 else:
