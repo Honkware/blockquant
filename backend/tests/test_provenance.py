@@ -145,7 +145,7 @@ def test_the_upload_already_has_the_config_fixup(tmp_path):
     qc = json.loads(once)["quantization_config"]
     assert qc["bits"] == 4 and qc["bits_per_weight"] == 4.5 and qc["head_bits"] == 6
 
-    # what fix_repo_card_and_config.py does to the file it downloads
+    # Matches what publish_quant._coerced_config_bytes writes on download
     fixed = json.loads(once)
     fixed["quantization_config"]["bits"] = int(float("4.5"))
     fixed["quantization_config"]["bits_per_weight"] = float("4.5")
