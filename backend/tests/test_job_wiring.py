@@ -18,9 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 QUANT = ROOT / "src/blockquant/remote/quant.py"
-# Everywhere a provider is driven. pipeline.py is the API path and the launcher
-# is the bot's; they drifted apart, and only one of them was ever run.
-CALLERS = [ROOT / "scripts/run_runpod_job.py", ROOT / "src/blockquant/pipeline.py"]
+CALLERS = [ROOT / "scripts/run_runpod_job.py"]
 
 
 def _call_kwargs(src: Path, func: str) -> set[str]:

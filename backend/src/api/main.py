@@ -1,18 +1,13 @@
-"""FastAPI server — the Discord bot calls this instead of running locally.
+"""FastAPI server: the Discord bot calls this instead of running locally.
 
-SECURITY: this service intentionally has no authentication. It is designed
-to bind to ``127.0.0.1`` (see docs/API.md) and be reached only
-from the local Discord bot or the local CLI. Exposing it on a public
-interface would let any caller submit quant jobs against the operator's
-RunPod credits. If you need a public surface, put it behind a reverse
-proxy that handles auth.
+SECURITY: this service intentionally has no authentication in this branch. It
+is designed to bind to ``127.0.0.1`` (see docs/API.md) and be reached only
+from the local Discord bot or the local CLI.
 """
-import os
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 from blockquant.models import (
     DEFAULT_CODEBOOK,
-    JobStatusResponse,
     ProviderName,
     QuantFormat,
     RunPodCloudType,
@@ -22,17 +17,9 @@ from blockquant.models import (
     validate_variants,
 )
 
-import api.dashboard as dashboard
-
-try:
-    from scheduler.tasks import run_quantization, app as celery_app
-
-    CELERY_OK = True
-except ImportError:
-    CELERY_OK = False
+CELERY_OK = False
 
 app = FastAPI(title="BlockQuant API", version="0.1.0")
-app.include_router(dashboard.router)
 
 
 class QuantRequest(BaseModel):
@@ -92,58 +79,11 @@ async def health():
 
 @app.post("/api/v1/quant")
 async def submit_job(request: QuantRequest):
-    """Submit a quantization job. Returns job_id for polling."""
-    if not CELERY_OK:
-        raise HTTPException(503, "Celery not configured")
-
-    config_dict = request.model_dump(mode="json", exclude={"workspace"})
-    config_dict["hf_token"] = os.environ.get("HF_TOKEN", "")
-    if request.workspace:
-        config_dict["workspace_dir"] = request.workspace
-
-    job = run_quantization.delay(config_dict)
-    return {
-        "job_id": job.id,
-        "status": "queued",
-        "check_url": f"/api/v1/jobs/{job.id}",
-    }
+    """Submit a quantization job."""
+    raise HTTPException(503, "Background job queue not configured")
 
 
 @app.get("/api/v1/jobs/{job_id}")
 async def get_job(job_id: str):
-    """Poll job status — Discord bot hits this every few seconds."""
-    if not CELERY_OK:
-        raise HTTPException(503, "Celery not configured")
-
-    from celery.result import AsyncResult
-
-    result = AsyncResult(job_id, app=celery_app)
-
-    status_map = {
-        "PENDING": "queued",
-        "STARTED": "running",
-        "SUCCESS": "complete",
-        "FAILURE": "failed",
-        "RETRY": "retrying",
-    }
-
-    response = {
-        "job_id": job_id,
-        "status": status_map.get(result.status, result.status.lower()),
-    }
-
-    # Include live progress metadata while running
-    if result.status == "STARTED" and result.info:
-        response["progress"] = {
-            "stage": result.info.get("stage", "running"),
-            "percent": result.info.get("percent", 0),
-            "message": result.info.get("message", "Running"),
-        }
-
-    if result.ready():
-        if result.successful():
-            response["result"] = result.result
-        else:
-            response["error"] = str(result.result)
-
-    return response
+    """Poll job status."""
+    raise HTTPException(503, "Background job queue not configured")
