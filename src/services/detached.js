@@ -33,8 +33,8 @@ export const RUN_DIR = process.env.BQ_RUN_DIR || path.join(ROOT, 'backend', 'log
 // Run the command in its own session/process group so stop.js can signal -pid
 // and terminate both the wrapper shell and its Python/child subprocess tree.
 const WRAPPER =
-  'setsid /bin/sh -c \'"$@"; printf %s "$?" > "$BQ_STATUS.part" && mv "$BQ_STATUS.part" "$BQ_STATUS"\' bq "$@" &\n' +
-  'printf %s "$!" > "$BQ_PID"';
+  'setsid /bin/sh -c \'"$@" & child=$!; printf %s "$$" > "$BQ_PID.part" && mv "$BQ_PID.part" "$BQ_PID"; wait "$child"; printf %s "$?" > "$BQ_STATUS.part" && mv "$BQ_STATUS.part" "$BQ_STATUS"\' bq "$@" &\n' +
+  'i=0; while [ ! -s "$BQ_PID" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done';
 
 const SIGNALS = Object.entries(os.constants.signals);
 
@@ -76,9 +76,9 @@ function matchesRecordedProcess(rec, btime) {
       return false;
     }
     return true;
-  } catch (err) {
+  } catch {
     // ENOENT means the process exited; EACCES means owned by another user.
-    return err.code === 'EACCES';
+    return false;
   }
 }
 

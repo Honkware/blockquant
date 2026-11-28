@@ -124,7 +124,9 @@ def _quant_rows(api, repos, cal_rows, head_bits, codebook, token: str | None = N
 
         row_vision_bits = r.get("vision_bits")
         if row_vision_bits is None:
-            row_vision_bits = qcfg.get("vision_bits", q.get("vision_bits"))
+            row_vision_bits = (
+                qcfg.get("vision_bits") if qcfg.get("vision_bits") is not None else q.get("vision_bits")
+            )
 
         row_codebook = str(qcfg.get("codebook") or q.get("codebook") or codebook)
         row_cal_rows = (qcfg.get("calibration") or {}).get("rows") or q.get("cal_rows") or cal_rows
@@ -165,7 +167,12 @@ def _coerced_config_bytes(repo_id: str, bpw: str, token: str | None) -> bytes | 
         return None
     want_bits = int(float(bpw))
     want_bpw = float(bpw)
-    if qc.get("bits") == want_bits and qc.get("bits_per_weight") == want_bpw:
+    if (
+        type(qc.get("bits")) is int
+        and qc.get("bits") == want_bits
+        and type(qc.get("bits_per_weight")) is float
+        and qc.get("bits_per_weight") == want_bpw
+    ):
         return None
     qc["bits"] = want_bits
     qc["bits_per_weight"] = want_bpw

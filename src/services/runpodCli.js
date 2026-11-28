@@ -11,7 +11,7 @@ const ROOT = config.ROOT_DIR;
 const SCRIPT = path.join(ROOT, 'backend', 'scripts', 'run_runpod_job.py');
 const PUBLISH = path.join(ROOT, 'backend', 'scripts', 'publish_quant.py');
 const PYTHON = config.PYTHON_BIN || path.join(ROOT, 'backend', 'venv', 'bin', 'python');
-const LOG_DIR = path.join(ROOT, 'backend', 'logs');
+const LOG_DIR = process.env.BQ_LOG_DIR || path.join(ROOT, 'backend', 'logs');
 
 const RE = {
   pod: /Pod ID:\s*(\S+)/,

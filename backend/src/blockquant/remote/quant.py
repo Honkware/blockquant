@@ -339,13 +339,22 @@ def _measured_all(measure_path: Path, rfn_path: Path) -> bool:
     if not exp:
         return False
     try:
-        res = json.loads(measure_path.read_text(encoding="utf-8")).get("results") or []
+        data = json.loads(measure_path.read_text(encoding="utf-8"))
+        res = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(res, list):
+            return False
     except Exception:
         return False
-    covered = sum(
-        len(r["members"]) if isinstance(r, dict) and r.get("members") else 1
-        for r in res
-    )
+    covered = 0
+    for r in res:
+        if not isinstance(r, dict):
+            continue
+        if "members" in r:
+            members = r["members"]
+            if isinstance(members, list):
+                covered += len(members)
+        else:
+            covered += 1
     return covered >= exp
 
 
@@ -1729,13 +1738,13 @@ def _kl_only(repos, variants, *, model_dir, scratch, model_id, model_name, owner
                                     np_dict[_k] = _parsed[_k]
                     except Exception:
                         pass
-                hb_val = qc.get("head_bits", q.get("head_bits", head_bits))
-                vb_val = qc.get("vision_bits", q.get("vision_bits"))
+                hb_val = qc.get("head_bits") if qc.get("head_bits") is not None else q.get("head_bits", head_bits)
+                vb_val = qc.get("vision_bits") if qc.get("vision_bits") is not None else q.get("vision_bits")
                 if np_dict.get("sc") or np_dict.get("sc_lite"):
                     if hb_val is not None:
                         np_dict["head_bits"] = hb_val
-                if vb_val is not None:
-                    np_dict["vision_bits"] = vb_val
+                    if vb_val is not None:
+                        np_dict["vision_bits"] = vb_val
                 if q.get("donor_repo") and not donor_repo:
                     donor_repo = q["donor_repo"]
                 # What the conversion pod rendered its card from, read back off the repo.
@@ -1832,6 +1841,7 @@ def _finish(cfg: dict, outputs: list, drafter_repo, t0: float) -> int:
 
 
 def main() -> int:
+    kl_ref_state: dict = {}
     try:
         cfg = json.loads(Path(CONFIG_PATH).read_text())
         # cfg holds the HF token + RunPod key -- shred it now that it's in memory
@@ -2198,7 +2208,6 @@ def main() -> int:
             shutil.rmtree(out_dir, ignore_errors=True)
             shutil.rmtree(work_dir, ignore_errors=True)
 
-        kl_ref_state: dict = {}
         outputs = []
         for variant in variants:
             bpw = float(variant)
@@ -2511,12 +2520,16 @@ def main() -> int:
 
         if kl_ref_state.get("stage"):
             shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
+            kl_ref_state["stage"] = None
         return _finish(cfg, outputs, drafter_repo, t0)
 
     except Exception as e:
         traceback.print_exc()
         emit_result({"status": "failed", "error": f"{type(e).__name__}: {e}"})
         return 1
+    finally:
+        if kl_ref_state.get("stage"):
+            shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
 
 
 if __name__ == "__main__":
