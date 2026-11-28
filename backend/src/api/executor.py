@@ -56,6 +56,30 @@ class JobExecutor:
         self._bus.publish_threadsafe(job_id, ev)
         return ev
 
+    def update_status_atomic(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        payload: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        stage: str | None = None,
+        **job_fields: Any,
+    ) -> dict[str, Any] | None:
+        ev_payload = {"status": status, **(payload or {})}
+        updated, ev = self._db.update_job_with_event(
+            job_id,
+            kind="status",
+            payload=ev_payload,
+            run_id=run_id,
+            stage=stage,
+            status=status,
+            **job_fields,
+        )
+        if ev is not None:
+            self._bus.publish_threadsafe(job_id, ev)
+        return updated
+
     def _release_job_leases(self, job: dict[str, Any]) -> None:
         job_id = job["id"]
         if job.get("kind") == "catbench":
@@ -150,21 +174,17 @@ class JobExecutor:
         for run in active_runs:
             self._db.update_run(run["id"], status="stopped", error=reason or "Stopped by operator", ended_at=now)
 
-        updated = self._db.update_job(
+        updated = self.update_status_atomic(
             job_id,
             status="stopped",
+            payload={"stopped_by": stopped_by, "reason": reason},
+            stage="done",
             stopped_by=stopped_by or None,
             stopped_at=now,
             error=reason or "Stopped by operator",
         )
         assert updated is not None
         self._release_job_leases(updated)
-        self.emit_and_persist(
-            job_id,
-            "status",
-            {"status": "stopped", "stopped_by": stopped_by, "reason": reason},
-            stage="done",
-        )
         return updated, terminated, failed
 
     def _run_worker(self, job_id: str, cancel_ev: threading.Event) -> None:
@@ -178,9 +198,15 @@ class JobExecutor:
         if backend is None:
             now = time.time()
             err = f"Compute backend {provider_name!r} is not configured"
-            self._db.update_job(job_id, status="failed", error=err, failed_at=now)
+            self.update_status_atomic(
+                job_id,
+                status="failed",
+                payload={"error": err},
+                stage="fatal",
+                error=err,
+                failed_at=now,
+            )
             self._release_job_leases(job)
-            self.emit_and_persist(job_id, "status", {"status": "failed", "error": err}, stage="fatal")
             return
 
         now = time.time()
@@ -271,23 +297,24 @@ class JobExecutor:
                     result=outcome.result,
                     ended_at=end_ts,
                 )
-                self._db.update_job(
+                self.update_status_atomic(
                     job_id,
                     status="completed",
+                    payload={"cost_usd": outcome.estimated_cost_usd},
+                    run_id=run_id,
+                    stage="done",
                     result=outcome.result,
                     completed_at=end_ts,
                 )
-                self.emit_and_persist(
-                    job_id,
-                    "status",
-                    {"status": "completed", "cost_usd": outcome.estimated_cost_usd},
-                    run_id=run_id,
-                    stage="done",
-                )
             elif outcome.status == "cancelled":
                 self._db.update_run(run_id, status="stopped", actual_cost_usd=outcome.estimated_cost_usd, ended_at=end_ts)
-                self._db.update_job(job_id, status="stopped", stopped_at=end_ts)
-                self.emit_and_persist(job_id, "status", {"status": "stopped"}, run_id=run_id, stage="done")
+                self.update_status_atomic(
+                    job_id,
+                    status="stopped",
+                    run_id=run_id,
+                    stage="done",
+                    stopped_at=end_ts,
+                )
             else:
                 err_msg = outcome.error or f"Run ended with status {outcome.status}"
                 self._db.update_run(
@@ -298,30 +325,26 @@ class JobExecutor:
                     result=outcome.result,
                     ended_at=end_ts,
                 )
-                self._db.update_job(
+                self.update_status_atomic(
                     job_id,
                     status="failed",
+                    payload={"error": err_msg},
+                    run_id=run_id,
+                    stage="fatal",
                     error=err_msg,
                     result=outcome.result,
                     failed_at=end_ts,
                 )
-                self.emit_and_persist(
-                    job_id,
-                    "status",
-                    {"status": "failed", "error": err_msg},
-                    run_id=run_id,
-                    stage="fatal",
-                )
         except PreemptedRun as exc:
             end_ts = time.time()
             self._db.update_run(run_id, status="preempted", error=str(exc), ended_at=end_ts)
-            self._db.update_job(job_id, status="interrupted", error=str(exc))
-            self.emit_and_persist(
+            self.update_status_atomic(
                 job_id,
-                "status",
-                {"status": "interrupted", "error": str(exc)},
+                status="interrupted",
+                payload={"error": str(exc)},
                 run_id=run_id,
                 stage="preempted",
+                error=str(exc),
             )
         except Exception as exc:
             end_ts = time.time()
@@ -329,13 +352,14 @@ class JobExecutor:
             if cur_job and cur_job["status"] not in TERMINAL_JOB_STATUSES:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 self._db.update_run(run_id, status="failed", error=err_msg, ended_at=end_ts)
-                self._db.update_job(job_id, status="failed", error=err_msg, failed_at=end_ts)
-                self.emit_and_persist(
+                self.update_status_atomic(
                     job_id,
-                    "status",
-                    {"status": "failed", "error": err_msg},
+                    status="failed",
+                    payload={"error": err_msg},
                     run_id=run_id,
                     stage="fatal",
+                    error=err_msg,
+                    failed_at=end_ts,
                 )
         finally:
             self._release_job_leases(job)
