@@ -305,3 +305,93 @@ def test_colab_quote_includes_donor_conversion_hours():
     assert with_donor["low_hours"] > base["low_hours"]
     assert with_donor["high_hours"] > base["high_hours"]
 
+
+def test_evaluate_colab_eligibility_and_auto_router_caps():
+    from blockquant.db import Database
+    from blockquant.planner import evaluate_colab_eligibility, recommend_min_ram_gb
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db = Database(":memory:")
+    try:
+        pool = ColabAccountPool(db, secret_key="planner-colab-secret")
+        # Empty pool -> ineligible with clear reason.
+        empty_res = evaluate_colab_eligibility(size_gb=14.0, params_b=7.0, colab_pool=pool)
+        assert empty_res["eligible"] is False
+        assert empty_res["reason"] == "No Colab accounts configured"
+
+        acc = pool.enroll_account(label="pro-plus-1", refresh_token="rt-1", tier="pro_plus", cu_balance=80.0)
+
+        # 7B fits L4 (<=14B, <=24GB VRAM, <=170GB disk, <=53GB RAM).
+        q_7b = quote_job(
+            model_id="Qwen/Qwen2.5-7B-Instruct",
+            variants=["4.0"],
+            size_gb=14.0,
+            params_b=7.0,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_7b["provider_selected"] == "colab"
+        assert q_7b["colab_tier"] == "L4"
+        assert q_7b["fallback_to_runpod"] is False
+        assert q_7b["requires_runpod_spend_ack"] is False
+        assert q_7b["container_disk_gb"] < 120
+        assert q_7b["min_ram_gb"] == recommend_min_ram_gb(14.0, sc=False)
+
+        # 20B (>14B) cannot pick L4 -> promotes to A100/H100 (never T4).
+        res_20b = evaluate_colab_eligibility(size_gb=40.0, params_b=20.0, min_vram=24, colab_pool=pool)
+        assert res_20b["eligible"] is True
+        assert res_20b["colab_tier"] in ("A100", "H100")
+        assert "T4" not in res_20b["gpu_type"]
+
+        # Multi-GPU request -> ineligible on Colab; provider=auto falls back to RunPod with spend ack.
+        q_multi = quote_job(
+            model_id="Qwen/Qwen2.5-7B-Instruct",
+            variants=["4.0"],
+            size_gb=14.0,
+            gpu_count=2,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_multi["provider_selected"] == "runpod"
+        assert q_multi["fallback_to_runpod"] is True
+        assert q_multi["requires_runpod_spend_ack"] is True
+        assert "single-GPU" in (q_multi["fallback_reason"] or "")
+
+        # Model exceeding RAM/disk/VRAM caps (70B = 140GB) -> falls back on auto, fails on explicit colab.
+        q_big_auto = quote_job(
+            model_id="meta-llama/Llama-3.1-70B-Instruct",
+            variants=["4.0"],
+            size_gb=140.0,
+            params_b=70.0,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_big_auto["provider_selected"] == "runpod"
+        assert q_big_auto["fallback_to_runpod"] is True
+        assert q_big_auto["requires_runpod_spend_ack"] is True
+
+        q_big_colab = quote_job(
+            model_id="meta-llama/Llama-3.1-70B-Instruct",
+            variants=["4.0"],
+            size_gb=140.0,
+            params_b=70.0,
+            provider="colab",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_big_colab["eligible"] is False
+        assert q_big_colab["provider_selected"] is None
+        assert q_big_colab["fallback_to_runpod"] is False
+
+        # Pool cooling down -> falls back on auto with concrete pool reason.
+        pool.set_cooldown(acc["id"], 600.0, error="preempted")
+        res_cd = evaluate_colab_eligibility(size_gb=14.0, params_b=7.0, colab_pool=pool)
+        assert res_cd["eligible"] is False
+        assert "cooling down" in res_cd["reason"]
+    finally:
+        db.close()
+
+

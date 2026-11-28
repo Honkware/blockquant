@@ -107,6 +107,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=f"Too many variants ({len(payload.variants)}); max is {max_v}")
 
     size_gb = float(payload.size_gb or 0.0)
+    params_b = payload.params_b
     is_moe = bool(payload.is_moe) if payload.is_moe is not None else False
     has_vision = False
     default_vb = None
@@ -122,6 +123,8 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
             sc=payload.sc,
         )
         size_gb = float(pf.get("size_gb") or 0.0)
+        if params_b is None and pf.get("params_b") is not None:
+            params_b = pf.get("params_b")
         is_moe = bool(pf.get("is_moe", is_moe))
         has_vision = bool(pf.get("has_vision", False))
         default_vb = pf.get("default_vision_bits")
@@ -158,6 +161,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
         model_id=payload.model_id,
         variants=payload.variants,
         size_gb=size_gb,
+        params_b=params_b,
         is_moe=is_moe,
         sc=payload.sc,
         sc_lite=payload.sc_lite,
@@ -201,6 +205,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         model_id=payload.model_id,
         variants=list(payload.variants),
         size_gb=size_gb,
+        params_b=payload.params_b,
         is_moe=payload.is_moe,
         sc=payload.sc,
         sc_lite=payload.sc_lite,
@@ -283,7 +288,9 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "donor_bpw": payload.donor_bpw,
             "gpu_count": payload.gpu_count,
             "min_vram": payload.min_vram,
+            "min_ram_gb": quote.get("min_ram_gb"),
             "size_gb": size_gb,
+            "params_b": payload.params_b,
             "is_moe": payload.is_moe,
             "kl_eval": settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval,
             "kl_rows": payload.kl_rows,
@@ -564,6 +571,7 @@ def retry_job(
         model_id=old["model_id"],
         variants=remaining,
         size_gb=size_gb,
+        params_b=old_cfg.get("params_b"),
         is_moe=bool(old_cfg.get("is_moe", False)),
         sc=bool(old_cfg.get("sc", False)),
         sc_lite=bool(old_cfg.get("sc_lite", False)),

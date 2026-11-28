@@ -1125,3 +1125,334 @@ def test_stop_job_does_not_overwrite_terminal_completed_status():
         assert app.state.db.acquire_lease("quanter:quanter-race", "other-job", "quanter", 60.0) is True
 
 
+def test_colab_oauth_start_callback_csrf_and_admin_accounts_crud():
+    def _oauth_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "oauth-at-secret-1",
+                "refresh_token": "oauth-rt-secret-1",
+                "expires_in": 3600,
+                "email": "colab-ops@example.com",
+            },
+        )
+
+    oauth_http = httpx.Client(transport=httpx.MockTransport(_oauth_handler))
+    try:
+        app = create_app(
+            db_path=":memory:",
+            api_token="api-tok",
+            admin_token="adm-tok",
+            secret_key="oauth-api-secret-key",
+            oauth_client=oauth_http,
+            colab_oauth_client_id="google-cid-123",
+            colab_oauth_client_secret="google-csec-456",
+            colab_oauth_token_url="https://oauth.test/token",
+            colab_oauth_state_ttl_s=60.0,
+            backends={},
+        )
+        with TestClient(app) as client:
+            # Non-admin token rejected on /auth/colab/start and /api/v1/colab/accounts.
+            assert client.get("/auth/colab/start", headers=_auth("api-tok")).status_code == 403
+            assert client.get("/api/v1/colab/accounts", headers=_auth("api-tok")).status_code == 403
+            assert client.post(
+                "/api/v1/colab/accounts",
+                headers=_auth("api-tok"),
+                json={"label": "nope", "refresh_token": "rt-x"},
+            ).status_code == 403
+
+            # Admin starts OAuth flow -> returns auth_url with offline/consent/state.
+            start = client.get(
+                "/auth/colab/start",
+                headers=_auth("adm-tok"),
+                params={"label": "oauth-acc", "tier": "pro_plus"},
+            )
+            assert start.status_code == 200
+            start_body = start.json()
+            state = start_body["state"]
+            assert "access_type=offline" in start_body["auth_url"]
+            assert "prompt=consent" in start_body["auth_url"]
+            assert f"state={state}" in start_body["auth_url"]
+
+            # Missing or forged state fails with HTTP 400.
+            assert client.get("/auth/colab/callback", params={"code": "abc"}).status_code == 400
+            assert client.get("/auth/colab/callback", params={"state": "forged", "code": "abc"}).status_code == 400
+
+            # Valid callback enrolls encrypted account and never echoes tokens or ciphertext.
+            cb = client.get("/auth/colab/callback", params={"state": state, "code": "auth-code-1"})
+            assert cb.status_code == 200
+            cb_text = cb.text
+            assert "oauth-rt-secret-1" not in cb_text
+            assert "oauth-at-secret-1" not in cb_text
+            assert "encrypted_credentials" not in cb_text
+            cb_acc = cb.json()["account"]
+            assert cb_acc["label"] == "oauth-acc"
+            assert cb_acc["tier"] == "pro_plus"
+
+            # Replaying the exact same state fails with HTTP 400 (single-use CSRF token).
+            replay = client.get("/auth/colab/callback", params={"state": state, "code": "auth-code-2"})
+            assert replay.status_code == 400
+
+            # Expired state fails with HTTP 400.
+            app.state.db.acquire_lease(
+                "colab:oauth_state:expired-state",
+                owner_id="oauth",
+                kind="colab_oauth_state",
+                ttl_s=1.0,
+                now=1.0,
+            )
+            assert client.get("/auth/colab/callback", params={"state": "expired-state", "code": "c"}).status_code == 400
+
+            # Admin account CRUD returns sanitized metadata only.
+            created = client.post(
+                "/api/v1/colab/accounts",
+                headers=_auth("adm-tok"),
+                json={"label": "manual-acc", "refresh_token": "manual-rt-secret", "tier": "enterprise", "cu_balance": 150.0},
+            )
+            assert created.status_code == 201
+            assert "manual-rt-secret" not in created.text
+            assert "encrypted_credentials" not in created.text
+            manual_id = created.json()["id"]
+
+            listed = client.get("/api/v1/colab/accounts", headers=_auth("adm-tok"))
+            assert listed.status_code == 200
+            assert "manual-rt-secret" not in listed.text
+            assert "oauth-rt-secret-1" not in listed.text
+            assert len(listed.json()["accounts"]) == 2
+
+            deleted = client.delete(f"/api/v1/colab/accounts/{manual_id}", headers=_auth("adm-tok"))
+            assert deleted.status_code == 200
+            assert deleted.json()["deleted"] is True
+            assert client.delete(f"/api/v1/colab/accounts/{manual_id}", headers=_auth("adm-tok")).status_code == 404
+    finally:
+        oauth_http.close()
+
+
+def test_cross_account_colab_preemption_resume_and_pool_exhaustion():
+    from blockquant.db import Database
+    from blockquant.providers.base import PreemptedRun
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db = Database(":memory:")
+    pool = ColabAccountPool(db, secret_key="resume-secret-key")
+    acc_a = pool.enroll_account(
+        label="acct-a",
+        refresh_token="rt-a",
+        access_token="at-a",
+        token_expiry=time.time() + 3600,
+        tier="pro_plus",
+        cu_balance=100.0,
+    )
+    acc_b = pool.enroll_account(
+        label="acct-b",
+        refresh_token="rt-b",
+        access_token="at-b",
+        token_expiry=time.time() + 3600,
+        tier="pro",
+        cu_balance=80.0,
+    )
+
+    class _FakeColabResumeBackend(ColabBackend):
+        def __init__(self, p: ColabAccountPool) -> None:
+            super().__init__(p)
+            self.seq = 0
+
+        def provision(self, spec: ComputeSpec) -> InstanceHandle:
+            self.seq += 1
+            account, lease_key = self._pool.acquire_account(owner_id=spec.run_id, ttl_s=120.0)
+            return InstanceHandle(
+                backend="colab",
+                instance_id=f"ep-{self.seq}",
+                gpu_type="NVIDIA A100-SXM4-40GB",
+                gpu_count=1,
+                vram_gb=40,
+                account_id=account["id"],
+                metadata={
+                    "cloud_type": "COLAB",
+                    "lease_owner": spec.run_id,
+                    "lease_key": lease_key,
+                    "proxy_token": "secret-proxy-tok-never-store",
+                },
+            )
+
+        def terminate(self, handle: InstanceHandle) -> bool:
+            owner = str((handle.metadata or {}).get("lease_owner") or "")
+            if handle.account_id and owner:
+                self._pool.release_account(handle.account_id, owner)
+            return True
+
+    backend = _FakeColabResumeBackend(pool)
+    seen_specs: list[Any] = []
+    attempt_counter = [0]
+
+    def _preempt_then_succeed(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                attempt_counter[0] += 1
+                seen_specs.append(spec)
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                try:
+                    if attempt_counter[0] == 1:
+                        raise PreemptedRun("Colab runtime reclaimed", handle=h)
+                    return RunOutcome(
+                        status="complete",
+                        handle=h,
+                        result={"status": "complete", "outputs": [{"variant": "4.0", "hf_repo_id": "honkware/m-4.0bpw"}]},
+                    )
+                finally:
+                    b.terminate(h)
+
+        return _Runner()
+
+    app = create_app(
+        db=db,
+        colab_pool=pool,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": backend, "runpod": _FakeControlBackend()},
+        runner_factory=_preempt_then_succeed,
+        preemption_backoff_s=0.0,
+        preemption_cooldown_s=600.0,
+        checkpoint_repo="honkware/bq-checkpoints",
+    )
+
+    with TestClient(app) as client:
+        # provider=auto selects Colab with zero RunPod spend ack required.
+        r = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "params_b": 7.0,
+                "provider": "auto",
+                "auto_start": True,
+            },
+        )
+        assert r.status_code == 201
+        job = r.json()
+        assert job["provider_selected"] == "colab"
+        assert job["quote"]["fallback_to_runpod"] is False
+
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        final = db.get_job(job["id"], include_runs=True)
+        assert final["status"] == "completed"
+        assert len(final["runs"]) == 2
+        assert final["runs"][0]["status"] == "preempted"
+        assert final["runs"][0]["account_id"] == acc_a["id"]
+        assert final["runs"][1]["status"] == "completed"
+        assert final["runs"][1]["account_id"] == acc_b["id"]
+
+        # Secret proxy_token must NEVER be persisted into job_runs.metadata.
+        for run in final["runs"]:
+            assert "secret-proxy-tok-never-store" not in json.dumps(run)
+            assert "proxy_token" not in (run.get("metadata") or {})
+
+        # Account A was cooled down after preemption.
+        assert pool.get_account(acc_a["id"])["cooldown_until"] is not None
+
+        # Checkpoint coordinates forwarded to both attempts.
+        assert len(seen_specs) == 2
+        assert seen_specs[0].extra_env["BQ_CHECKPOINT_REPO"] == "honkware/bq-checkpoints"
+        assert seen_specs[1].extra_env["BQ_CHECKPOINT_PREFIX"] == f"jobs/{job['id']}"
+
+        # SSE events contain both preempted and resuming lifecycle stages.
+        stages = [ev.get("stage") for ev in db.list_events(job["id"])]
+        assert "preempted" in stages
+        assert "resuming" in stages
+
+    # Exhausted pool after preemption transitions cleanly to interrupted (no tight loop).
+    db2 = Database(":memory:")
+    pool2 = ColabAccountPool(db2, secret_key="resume-exhaust-key")
+    pool2.enroll_account(
+        label="only-acct",
+        refresh_token="rt-only",
+        access_token="at-only",
+        token_expiry=time.time() + 3600,
+        tier="pro",
+        cu_balance=50.0,
+    )
+    be2 = _FakeColabResumeBackend(pool2)
+    always_preempt_calls = [0]
+
+    def _always_preempt(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                always_preempt_calls[0] += 1
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                try:
+                    raise PreemptedRun("Colab preempted", handle=h)
+                finally:
+                    b.terminate(h)
+
+        return _Runner()
+
+    app2 = create_app(
+        db=db2,
+        colab_pool=pool2,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": be2},
+        runner_factory=_always_preempt,
+        preemption_backoff_s=0.0,
+        preemption_cooldown_s=600.0,
+    )
+    with TestClient(app2) as client2:
+        r2 = client2.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "colab",
+                "auto_start": True,
+            },
+        )
+        assert r2.status_code == 201
+        app2.state.executor.wait_for_idle(timeout_s=5.0)
+        j2 = db2.get_job(r2.json()["id"], include_runs=True)
+        assert j2["status"] == "interrupted"
+        assert always_preempt_calls[0] == 1
+        assert j2["runs"][0]["status"] == "preempted"
+    db2.close()
+    db.close()
+
+
+def test_executor_pre_run_fast_fail_guard_does_not_clobber_stopped_job():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={},
+    )
+    db = app.state.db
+    executor = app.state.executor
+    try:
+        db.create_job(
+            {
+                "id": "job-already-stopped",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "status": "stopped",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+            }
+        )
+        # Missing backend fast-fail guard must be conditional on ('queued',) and leave 'stopped' intact.
+        executor._run_worker("job-already-stopped", threading.Event())
+        after = db.get_job("job-already-stopped")
+        assert after is not None
+        assert after["status"] == "stopped"
+        assert db.list_events("job-already-stopped") == []
+    finally:
+        db.close()
+
+
+

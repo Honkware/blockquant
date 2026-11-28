@@ -1226,7 +1226,7 @@ class RunPodProvider(Provider):
     _PROGRESS_MARKERS = (
         r"\[download\]|\[progress\]|\[quantize\]|\[upload\]|\[done\]|"
         r"\[sc\]|\[kl\]|\[backfill\]|\[card\]|\[fatal\]|\[drafter\]|"
-        r"\[sample\]|\[exit\]|\[joberror\]|"
+        r"\[sample\]|\[exit\]|\[joberror\]|\[checkpoint\]|"
         r"Bootstrap complete|Pod ID|ERROR|Traceback|self-terminate"
     )
 
