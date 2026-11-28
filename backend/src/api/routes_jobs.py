@@ -1,0 +1,650 @@
+"""Preflight, quoting, job lifecycle, CatBench wrappers, and SSE event stream routes."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+
+from api.auth import require_admin_token, require_api_token
+from api.executor import LEASE_TTL_S
+from api.schemas import (
+    ApproveJobRequest,
+    CancelJobRequest,
+    CreateJobRequest,
+    DenyJobRequest,
+    JobMetadataPatch,
+    PreflightRequest,
+    QuoteRequest,
+    RetryJobRequest,
+    StopJobRequest,
+)
+from blockquant.db import TERMINAL_JOB_STATUSES
+from blockquant.planner import (
+    expand_variants,
+    plan_exl3_targets,
+    quote_job,
+    retry_min_vram,
+)
+from blockquant.preflight import inspect_existing_repo, preflight_model
+
+router = APIRouter()
+
+
+def _parse_after_id(request: Request, after_id_param: int | None) -> int:
+    raw = request.headers.get("last-event-id")
+    if raw is not None and raw.strip():
+        try:
+            val = int(raw.strip())
+            return max(0, val)
+        except ValueError:
+            return 0
+    if after_id_param is not None:
+        return max(0, int(after_id_param))
+    return 0
+
+
+def _format_sse(ev: dict[str, Any]) -> str:
+    ev_id = ev["id"]
+    ev_kind = str(ev.get("kind") or "message").replace("\n", "").replace("\r", "")
+    data = json.dumps(ev, separators=(",", ":"), ensure_ascii=False)
+    return f"id: {ev_id}\nevent: {ev_kind}\ndata: {data}\n\n"
+
+
+def _runpod_catalog_and_balance(request: Request, gpu_count: int) -> tuple[list[dict[str, Any]], float | None]:
+    rp = request.app.state.backends.get("runpod")
+    if rp is None:
+        return [], None
+    gpus: list[dict[str, Any]] = []
+    balance: float | None = None
+    if hasattr(rp, "list_gpu_types"):
+        try:
+            gpus = rp.list_gpu_types(gpu_count=gpu_count)
+        except Exception:
+            gpus = []
+    try:
+        q = rp.quota_status()
+        balance = q.balance
+    except Exception:
+        balance = None
+    return gpus, balance
+
+
+@router.post("/api/v1/preflight", dependencies=[Depends(require_api_token)])
+async def preflight_endpoint(payload: PreflightRequest, request: Request) -> dict[str, Any]:
+    fn = request.app.state.preflight_fn or preflight_model
+    hf_token = os.environ.get("HF_TOKEN", "")
+    hf_org = payload.hf_org or os.environ.get("HF_ORG", "")
+    return fn(
+        payload.model_id,
+        subfolder=payload.subfolder,
+        revision=payload.revision,
+        hf_token=hf_token,
+        hf_org=hf_org,
+        variants=payload.variants,
+        sc=payload.sc,
+    )
+
+
+@router.post("/api/v1/quote", dependencies=[Depends(require_api_token)])
+async def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
+    settings = request.app.state.db.get_settings()
+    max_v = int(settings.get("max_variants", 12))
+    if len(payload.variants) > max_v:
+        raise HTTPException(status_code=422, detail=f"Too many variants ({len(payload.variants)}); max is {max_v}")
+
+    size_gb = float(payload.size_gb or 0.0)
+    is_moe = bool(payload.is_moe) if payload.is_moe is not None else False
+    has_vision = False
+    default_vb = None
+    vocab_size = None
+    if payload.size_gb is None and request.app.state.preflight_fn is not None:
+        pf = request.app.state.preflight_fn(
+            payload.model_id,
+            subfolder=payload.subfolder,
+            hf_org=payload.hf_org or os.environ.get("HF_ORG", ""),
+            variants=payload.variants,
+            sc=payload.sc,
+        )
+        size_gb = float(pf.get("size_gb") or 0.0)
+        is_moe = bool(pf.get("is_moe", is_moe))
+        has_vision = bool(pf.get("has_vision", False))
+        default_vb = pf.get("default_vision_bits")
+        vocab_size = pf.get("vocab_size")
+
+    variants_to_run = list(payload.variants)
+    already_uploaded: list[str] = []
+    if payload.check_existing:
+        owner = payload.hf_org or os.environ.get("HF_ORG", "")
+        plan = plan_exl3_targets(
+            payload.model_id,
+            payload.variants,
+            owner=owner,
+            sc=payload.sc,
+            sc_lite=payload.sc_lite,
+            head_bits=payload.head_bits,
+            vision_bits=payload.vision_bits,
+            default_vision_bits_val=default_vb,
+            has_vision=has_vision,
+            mtp_bits=payload.mtp_bits,
+            ngram_bits=payload.ngram_bits,
+            hq=payload.hq,
+            inspect_fn=inspect_existing_repo if owner else None,
+        )
+        variants_to_run = plan["variants_to_run"]
+        already_uploaded = plan["already_uploaded"]
+
+    gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
+    kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
+    kl_split = settings.get("kl_split", True) if payload.kl_split is None else payload.kl_split
+
+    qfn = request.app.state.quote_fn or quote_job
+    return qfn(
+        model_id=payload.model_id,
+        variants=payload.variants,
+        size_gb=size_gb,
+        is_moe=is_moe,
+        sc=payload.sc,
+        sc_lite=payload.sc_lite,
+        needs_donor=payload.needs_donor,
+        donor_bpw=payload.donor_bpw,
+        gpu_count=payload.gpu_count,
+        min_vram=payload.min_vram,
+        kl=bool(kl_eval),
+        kl_split_enabled=bool(kl_split),
+        provider=payload.provider,
+        runpod_gpus=gpus,
+        runpod_balance=balance,
+        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+        variants_to_run=variants_to_run,
+        already_uploaded=already_uploaded,
+        vocab_size=vocab_size,
+    )
+
+
+def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    executor = request.app.state.executor
+    settings = db.get_settings()
+
+    if settings.get("paused"):
+        raise HTTPException(status_code=409, detail="Job submissions are currently paused")
+
+    max_v = int(settings.get("max_variants", 12))
+    if payload.kind == "quant" and len(payload.variants) > max_v:
+        raise HTTPException(status_code=422, detail=f"Too many variants ({len(payload.variants)}); max is {max_v}")
+
+    # Compute or reuse quote so provider selection & fallback spend ack are authoritative.
+    quote = payload.quote
+    if quote is None:
+        gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
+        qfn = request.app.state.quote_fn or quote_job
+        kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
+        quote = qfn(
+            model_id=payload.model_id,
+            variants=list(payload.variants),
+            size_gb=payload.size_gb,
+            is_moe=payload.is_moe,
+            sc=payload.sc,
+            sc_lite=payload.sc_lite,
+            gpu_count=payload.gpu_count,
+            min_vram=payload.min_vram,
+            kl=bool(kl_eval),
+            kl_split_enabled=bool(settings.get("kl_split", True)),
+            provider=payload.provider,
+            runpod_gpus=gpus,
+            runpod_balance=balance,
+            colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+            already_uploaded=list(payload.already_uploaded),
+        )
+
+    if payload.provider == "colab" and not quote.get("eligible", False):
+        raise HTTPException(
+            status_code=503,
+            detail=quote.get("fallback_reason") or quote.get("error") or "Colab backend is unavailable",
+        )
+
+    immediate_start = bool(payload.auto_start or payload.is_quanter or payload.kind == "catbench")
+    if immediate_start and quote.get("requires_runpod_spend_ack") and not payload.ack_runpod_spend:
+        raise HTTPException(
+            status_code=409,
+            detail="Job fell back from Colab to RunPod; ack_runpod_spend=true is required to start",
+        )
+
+    job_id = uuid.uuid4().hex[:16]
+    acquired_leases: list[str] = []
+
+    try:
+        if payload.kind == "catbench":
+            if not db.acquire_lease("catbench:global", job_id, "catbench", LEASE_TTL_S):
+                raise HTTPException(status_code=409, detail="Another CatBench job is already active")
+            acquired_leases.append("catbench:global")
+
+        if payload.is_quanter and not payload.is_admin:
+            if not payload.requester_id:
+                raise HTTPException(status_code=422, detail="requester_id is required for quanter jobs")
+            lease_key = f"quanter:{payload.requester_id}"
+            if db.count_active_jobs_for_requester(payload.requester_id) > 0:
+                raise HTTPException(status_code=409, detail="Quanter already has an active job")
+            if not db.acquire_lease(lease_key, job_id, "quanter", LEASE_TTL_S):
+                raise HTTPException(status_code=409, detail="Quanter active job slot is already held")
+            acquired_leases.append(lease_key)
+
+        status = "queued" if immediate_start else "pending_approval"
+        variants_to_run = [v for v in payload.variants if v not in set(payload.already_uploaded)]
+        if not variants_to_run:
+            variants_to_run = list(payload.variants)
+
+        job_cfg = {
+            "model_id": payload.model_id,
+            "variants": variants_to_run,
+            "variants_requested": list(payload.variants),
+            "already_uploaded": list(payload.already_uploaded),
+            "subfolder": payload.subfolder,
+            "revision": payload.revision,
+            "hf_org": payload.hf_org,
+            "codebook": payload.codebook,
+            "sc": payload.sc,
+            "sc_lite": payload.sc_lite,
+            "head_bits": payload.head_bits,
+            "vision_bits": payload.vision_bits,
+            "mtp_bits": payload.mtp_bits,
+            "ngram_bits": payload.ngram_bits,
+            "hq": payload.hq,
+            "draft_model": payload.draft_model,
+            "donor_repo": payload.donor_repo,
+            "donor_bpw": payload.donor_bpw,
+            "gpu_count": payload.gpu_count,
+            "min_vram": payload.min_vram,
+            "size_gb": payload.size_gb,
+            "is_moe": payload.is_moe,
+            "kl_eval": settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval,
+            "kl_rows": payload.kl_rows,
+            "backfill_kl": payload.backfill_kl,
+            "test_prompt": payload.test_prompt,
+            "cal_rows": payload.cal_rows,
+            "cal_cols": payload.cal_cols,
+        }
+
+        job = db.create_job(
+            {
+                "id": job_id,
+                "kind": payload.kind,
+                "status": status,
+                "model_id": payload.model_id,
+                "subfolder": payload.subfolder,
+                "requester_id": payload.requester_id,
+                "requester_name": payload.requester_name,
+                "provider_requested": payload.provider,
+                "provider_selected": quote.get("provider_selected"),
+                "config": job_cfg,
+                "quote": quote,
+                "metadata": dict(payload.metadata),
+            }
+        )
+    except Exception:
+        for lk in acquired_leases:
+            db.release_lease(lk, owner_id=job_id)
+        raise
+
+    executor.emit_and_persist(job_id, "status", {"status": status, "kind": payload.kind}, stage="init")
+    if status == "queued":
+        executor.start_job(job_id)
+    return job
+
+
+@router.post("/api/v1/jobs", status_code=201, dependencies=[Depends(require_api_token)])
+async def create_job(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
+    return _create_job_impl(payload, request)
+
+
+@router.get("/api/v1/jobs", dependencies=[Depends(require_api_token)])
+async def list_jobs(
+    request: Request,
+    status: str | None = None,
+    kind: str | None = None,
+    model_id: str | None = None,
+    requester_id: str | None = None,
+    stale: bool = False,
+    stale_older_than_s: int = Query(default=21600, ge=0),
+    remind_every_s: int = Query(default=43200, ge=0),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    jobs, total = request.app.state.db.list_jobs(
+        status=status,
+        kind=kind,
+        model_id=model_id,
+        requester_id=requester_id,
+        stale=stale,
+        stale_older_than_s=float(stale_older_than_s),
+        remind_every_s=float(remind_every_s),
+        limit=limit,
+        offset=offset,
+    )
+    return {"jobs": jobs, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/api/v1/jobs/{job_id}", dependencies=[Depends(require_api_token)])
+async def get_job(job_id: str, request: Request) -> dict[str, Any]:
+    job = request.app.state.db.get_job(job_id, include_runs=True)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    return job
+
+
+@router.patch("/api/v1/jobs/{job_id}/metadata", dependencies=[Depends(require_api_token)])
+async def patch_metadata(job_id: str, payload: JobMetadataPatch, request: Request) -> dict[str, Any]:
+    patch = payload.model_dump(exclude_unset=True)
+    updated = request.app.state.db.patch_job_metadata(job_id, patch)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    return updated
+
+
+@router.post("/api/v1/jobs/{job_id}/approve", dependencies=[Depends(require_admin_token)])
+async def approve_job(
+    job_id: str,
+    request: Request,
+    payload: ApproveJobRequest | None = None,
+) -> dict[str, Any]:
+    body = payload or ApproveJobRequest()
+    db = request.app.state.db
+    executor = request.app.state.executor
+    if db.get_settings().get("paused"):
+        raise HTTPException(status_code=409, detail="Job execution is currently paused")
+
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    quote = job.get("quote") or {}
+    if quote.get("requires_runpod_spend_ack") and not body.ack_runpod_spend:
+        raise HTTPException(
+            status_code=409,
+            detail="Approval requires ack_runpod_spend=true because this job fell back to RunPod",
+        )
+
+    ok, updated = db.transition_job_status(
+        job_id,
+        {"pending_approval"},
+        "queued",
+        approved_by=body.approved_by or None,
+        approved_at=time.time(),
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if not ok:
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be approved from status {updated['status']!r}")
+
+    executor.emit_and_persist(
+        job_id,
+        "status",
+        {"status": "queued", "approved_by": body.approved_by},
+        stage="approved",
+    )
+    executor.start_job(job_id)
+    return updated
+
+
+@router.post("/api/v1/jobs/{job_id}/deny", dependencies=[Depends(require_admin_token)])
+async def deny_job(
+    job_id: str,
+    request: Request,
+    payload: DenyJobRequest | None = None,
+) -> dict[str, Any]:
+    body = payload or DenyJobRequest()
+    db = request.app.state.db
+    executor = request.app.state.executor
+    ok, updated = db.transition_job_status(
+        job_id,
+        {"pending_approval"},
+        "rejected",
+        rejected_by=body.rejected_by or None,
+        rejected_at=time.time(),
+        error=body.reason or None,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if not ok:
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be denied from status {updated['status']!r}")
+
+    executor.emit_and_persist(
+        job_id,
+        "status",
+        {"status": "rejected", "rejected_by": body.rejected_by, "reason": body.reason},
+        stage="done",
+    )
+    return updated
+
+
+@router.post("/api/v1/jobs/{job_id}/cancel", dependencies=[Depends(require_api_token)])
+async def cancel_job(
+    job_id: str,
+    request: Request,
+    payload: CancelJobRequest | None = None,
+) -> dict[str, Any]:
+    body = payload or CancelJobRequest()
+    db = request.app.state.db
+    executor = request.app.state.executor
+    ok, updated = db.transition_job_status(
+        job_id,
+        {"pending_approval"},
+        "cancelled",
+        stopped_by=body.cancelled_by or None,
+        stopped_at=time.time(),
+        error=body.reason or "Cancelled before approval",
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if not ok:
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be cancelled from status {updated['status']!r}")
+
+    executor.emit_and_persist(
+        job_id,
+        "status",
+        {"status": "cancelled", "cancelled_by": body.cancelled_by, "reason": body.reason},
+        stage="done",
+    )
+    return updated
+
+
+@router.post("/api/v1/jobs/{job_id}/stop", dependencies=[Depends(require_api_token)])
+async def stop_job(
+    job_id: str,
+    request: Request,
+    payload: StopJobRequest | None = None,
+) -> dict[str, Any]:
+    body = payload or StopJobRequest()
+    db = request.app.state.db
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if job["status"] not in ("queued", "running", "interrupted"):
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} is not active (status={job['status']!r})")
+    updated, terminated, failed = request.app.state.executor.stop_job(
+        job_id,
+        stopped_by=body.stopped_by,
+        reason=body.reason,
+    )
+    return {
+        "job": updated,
+        "terminated_instances": terminated,
+        "failed_instances": failed,
+    }
+
+
+@router.post("/api/v1/jobs/{job_id}/retry", status_code=201, dependencies=[Depends(require_api_token)])
+async def retry_job(
+    job_id: str,
+    request: Request,
+    payload: RetryJobRequest | None = None,
+) -> dict[str, Any]:
+    body = payload or RetryJobRequest()
+    db = request.app.state.db
+    executor = request.app.state.executor
+    new_id = uuid.uuid4().hex[:16]
+
+    with db.transaction() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+        old = db._row_to_job(row)
+        if old.get("retried_as"):
+            raise HTTPException(status_code=409, detail=f"Job {job_id!r} was already retried as {old['retried_as']!r}")
+        if old["status"] in ("pending_approval", "queued", "running"):
+            raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be retried while {old['status']!r}")
+
+        old_cfg = dict(old.get("config") or {})
+        all_variants = list(old_cfg.get("variants") or ["4.0"])
+        completed_outputs = (old.get("result") or {}).get("outputs") or []
+        succeeded = {
+            str(o.get("variant"))
+            for o in completed_outputs
+            if isinstance(o, dict) and o.get("hf_repo_id")
+        }
+        remaining = [v for v in all_variants if v not in succeeded] or all_variants
+
+        errors = [e for e in (old.get("error"),) if e]
+        bumped_vram = retry_min_vram(errors, prev=old_cfg.get("min_vram"))
+        new_cfg = dict(old_cfg)
+        new_cfg["variants"] = remaining
+        if bumped_vram is not None:
+            new_cfg["min_vram"] = bumped_vram
+
+        now = time.time()
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                id, kind, status, model_id, subfolder, requester_id, requester_name,
+                provider_requested, provider_selected, config_json, quote_json,
+                metadata_json, retry_of, created_at, updated_at
+            ) VALUES (?, ?, 'pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                new_id,
+                old["kind"],
+                old["model_id"],
+                old["subfolder"],
+                body.requester_id or old["requester_id"],
+                body.requester_name or old["requester_name"],
+                old["provider_requested"],
+                old["provider_selected"],
+                json.dumps(new_cfg, separators=(",", ":")),
+                json.dumps(old["quote"], separators=(",", ":")) if old.get("quote") is not None else None,
+                json.dumps({}, separators=(",", ":")),
+                job_id,
+                now,
+                now,
+            ),
+        )
+        conn.execute("UPDATE jobs SET retried_as = ?, updated_at = ? WHERE id = ?", (new_id, now, job_id))
+        created_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (new_id,)).fetchone()
+
+    assert created_row is not None
+    new_job = db._row_to_job(created_row)
+    executor.emit_and_persist(new_id, "status", {"status": "pending_approval", "retry_of": job_id}, stage="init")
+    return new_job
+
+
+async def _stream_job_events(job_id: str, request: Request, after_id: int) -> StreamingResponse:
+    db = request.app.state.db
+    bus = request.app.state.event_bus
+    keepalive_s = float(request.app.state.sse_keepalive_s)
+
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+
+    async def _gen():
+        # Subscribe BEFORE replaying DB history so no live event is missed across the handoff.
+        with bus.subscribe(job_id) as queue:
+            last_sent = after_id
+            history = db.list_events(job_id, after_id=after_id)
+            for ev in history:
+                if ev["id"] > last_sent:
+                    last_sent = ev["id"]
+                    yield _format_sse(ev)
+
+            current = db.get_job(job_id)
+            if current is None or current["status"] in TERMINAL_JOB_STATUSES:
+                return
+
+            while True:
+                if await request.is_disconnected():
+                    return
+                try:
+                    ev = await asyncio.wait_for(queue.get(), timeout=keepalive_s)
+                except asyncio.TimeoutError:
+                    current = db.get_job(job_id)
+                    if current is None or current["status"] in TERMINAL_JOB_STATUSES:
+                        # Drain any final persisted events before closing.
+                        for tail_ev in db.list_events(job_id, after_id=last_sent):
+                            if tail_ev["id"] > last_sent:
+                                last_sent = tail_ev["id"]
+                                yield _format_sse(tail_ev)
+                        return
+                    yield ": ping\n\n"
+                    continue
+
+                if ev["id"] <= last_sent:
+                    continue
+                last_sent = ev["id"]
+                yield _format_sse(ev)
+                if ev.get("kind") == "status" and (ev.get("payload") or {}).get("status") in TERMINAL_JOB_STATUSES:
+                    return
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/api/v1/jobs/{job_id}/events", dependencies=[Depends(require_api_token)])
+async def job_events(
+    job_id: str,
+    request: Request,
+    after_id: int | None = Query(default=None),
+) -> StreamingResponse:
+    cursor = _parse_after_id(request, after_id)
+    return await _stream_job_events(job_id, request, cursor)
+
+
+@router.post("/api/v1/catbench", status_code=201, dependencies=[Depends(require_api_token)])
+async def create_catbench_job(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
+    cb_payload = payload.model_copy(update={"kind": "catbench", "auto_start": True})
+    return _create_job_impl(cb_payload, request)
+
+
+@router.get("/api/v1/catbench/{job_id}/events", dependencies=[Depends(require_api_token)])
+async def catbench_events(
+    job_id: str,
+    request: Request,
+    after_id: int | None = Query(default=None),
+) -> StreamingResponse:
+    job = request.app.state.db.get_job(job_id)
+    if job is None or job.get("kind") != "catbench":
+        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
+    cursor = _parse_after_id(request, after_id)
+    return await _stream_job_events(job_id, request, cursor)
+
+
+@router.post("/api/v1/catbench/{job_id}/stop", dependencies=[Depends(require_api_token)])
+async def stop_catbench_job(
+    job_id: str,
+    request: Request,
+    payload: StopJobRequest | None = None,
+) -> dict[str, Any]:
+    job = request.app.state.db.get_job(job_id)
+    if job is None or job.get("kind") != "catbench":
+        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
+    return await stop_job(job_id, request, payload)
