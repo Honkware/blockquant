@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import inspect
 import json
 import sys
 import types
@@ -10,13 +11,13 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 ROOT = Path(__file__).resolve().parent.parent
 REPO = ROOT.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-QUANT = ROOT / "src/blockquant/remote/quant.py"
+from blockquant.runner import cli as runner_cli  # noqa: E402
+from blockquant.runner import eval_kl, selfcal_runner  # noqa: E402
+
 CATBENCH = ROOT / "src/blockquant/remote/catbench.py"
 
 
@@ -40,51 +41,35 @@ def _load_module(name: str, file_path: Path):
 
 
 def test_measured_all_counts_grouped_members(tmp_path):
-    ns = _lift(QUANT, ("_rfn_count", "_measured_all"), {"json": json, "Path": Path})
     rfn = tmp_path / "rfn.json"
     measure = tmp_path / "measure.json"
     rfn.write_text(json.dumps({"results": [{"key": f"layer.{i}"} for i in range(6)]}), encoding="utf-8")
 
-    # 2 grouped entries covering 6 members total satisfies exp=6 even though len(results)==2.
     measure.write_text(json.dumps({
         "results": [
             {"key": "group.0", "members": ["layer.0", "layer.1", "layer.2"]},
             {"key": "group.1", "members": ["layer.3", "layer.4", "layer.5"]},
         ]
     }), encoding="utf-8")
-    assert ns["_measured_all"](measure, rfn) is True
+    assert selfcal_runner._measured_all(measure, rfn) is True
 
-    # Under-covered grouped entries must still return False.
     measure.write_text(json.dumps({
         "results": [
             {"key": "group.0", "members": ["layer.0", "layer.1"]},
             {"key": "layer.2"},
         ]
     }), encoding="utf-8")
-    assert ns["_measured_all"](measure, rfn) is False
+    assert selfcal_runner._measured_all(measure, rfn) is False
 
 
-def test_sc_optimize_omits_head_bits_when_none(tmp_path):
-    called_argvs = []
-
-    def fake_stage(name, argv, out, done=None):
-        called_argvs.append((name, argv))
-
-    src = QUANT.read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_sc_stages")
-    segment = ast.unparse(fn_node)
+def test_sc_optimize_omits_head_bits_when_none():
+    segment = ast.unparse(ast.parse(inspect.getsource(selfcal_runner._run_sc_stages)))
     assert "if head_bits is not None:" in segment
     assert "'-hb', str(int(head_bits))" in segment or '"-hb", str(int(head_bits))' in segment
     assert "str(head_bits)" not in segment
 
 
 def test_sc_cache_restore_trace_only_succeeds_without_rfn_and_measure(monkeypatch, tmp_path):
-    ns = _lift(
-        QUANT,
-        ("_SC_CACHE_FILES", "_sc_cache_restore"),
-        {"json": json, "Path": Path, "shutil": __import__("shutil"), "print": lambda *a, **k: None},
-    )
     key = {"model_id": "qwen/Qwen3-8B", "schema": 1}
     remote = tmp_path / "remote"
     remote.mkdir()
@@ -104,17 +89,16 @@ def test_sc_cache_restore_trace_only_succeeds_without_rfn_and_measure(monkeypatc
 
     api = types.SimpleNamespace(token="t")
     work_lite = tmp_path / "lite"
-    assert ns["_sc_cache_restore"](api, "o/r", dict(key), work_lite, trace_only=True) is True
+    assert selfcal_runner._sc_cache_restore(api, "o/r", dict(key), work_lite, trace_only=True) is True
     assert (work_lite / "trace.json").exists()
     assert (work_lite / "cal.safetensors").exists()
 
     work_full = tmp_path / "full"
-    assert ns["_sc_cache_restore"](api, "o/r", dict(key), work_full, trace_only=False) is False
+    assert selfcal_runner._sc_cache_restore(api, "o/r", dict(key), work_full, trace_only=False) is False
 
 
 def test_kl_div_eval_short_circuits_after_fp16_oom(tmp_path):
-    ns = _lift(QUANT, ("_kl_div_eval",), {"Path": Path, "print": lambda *a, **k: None})
-    stats, method = ns["_kl_div_eval"](
+    stats, method = eval_kl._kl_div_eval(
         tmp_path / "q", tmp_path / "fp16", ref_state={"fp16_oom": True},
     )
     assert stats is None
@@ -126,6 +110,11 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
 
     rendered_cards = {}
     uploaded_quality = {}
+
+    class FakeOp:
+        def __init__(self, path_in_repo, path_or_fileobj):
+            self.path_in_repo = path_in_repo
+            self.path_or_fileobj = path_or_fileobj
 
     class FakeApi:
         def __init__(self, token=None):
@@ -143,10 +132,13 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
             )
 
         def upload_file(self, path_or_fileobj, path_in_repo, repo_id):
-            if path_in_repo == "README.md":
-                rendered_cards[repo_id] = path_or_fileobj.decode("utf-8")
-            elif path_in_repo == "bq_quality.json":
+            if path_in_repo == "bq_quality.json":
                 uploaded_quality[repo_id] = json.loads(path_or_fileobj.decode("utf-8"))
+
+        def create_commit(self, repo_id, repo_type, operations, commit_message):
+            for op in operations:
+                if op.path_in_repo == "README.md":
+                    rendered_cards[repo_id] = op.path_or_fileobj.decode("utf-8")
 
     class EntryNotFoundError(Exception):
         pass
@@ -172,6 +164,7 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
         raise EntryNotFoundError(filename)
 
     hub = types.ModuleType("huggingface_hub")
+    hub.CommitOperationAdd = FakeOp
     hub.HfApi = FakeApi
     hub.hf_hub_download = hf_hub_download
     hub.snapshot_download = lambda *a, **k: None
@@ -181,22 +174,15 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
     monkeypatch.setitem(sys.modules, "huggingface_hub.utils", hub_utils)
     monkeypatch.setattr(real_cards, "fetch_license", lambda *a, **k: "apache-2.0")
     monkeypatch.setattr(real_cards, "collection_url_for", lambda **k: None)
+    monkeypatch.setattr(
+        eval_kl, "_repo_quant_config", lambda repo, tok: {"codebook": "mul1", "head_bits": 6}
+    )
+    monkeypatch.setattr(eval_kl, "_kl_div_eval", lambda *a, **k: (None, ""))
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"], "num_hidden_layers": 32}))
 
-    ns = _lift(
-        QUANT,
-        ("_backfill_sibling_kl",),
-        {
-            "json": json,
-            "Path": Path,
-            "_repo_quant_config": lambda repo, tok: {"codebook": "mul1", "head_bits": 6},
-            "_kl_div_eval": lambda *a, **k: (None, ""),
-            "print": lambda *a, **k: None,
-        },
-    )
     outputs = [{
         "variant": "4.0",
         "hf_repo_id": "org/M-exl3-SC-4.0bpw-H6",
@@ -208,7 +194,7 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
         "_cal_rows": 250,
         "_name_parts": {"sc": True, "head_bits": 6},
     }]
-    ns["_backfill_sibling_kl"](
+    eval_kl._backfill_sibling_kl(
         outputs=outputs, model_id="base/M", model_name="M", owner="org",
         hf_token="tok", head_bits=6, cal_rows=250, codebook="mul1",
         kl_rows=40, model_dir=model_dir, scratch_dir=tmp_path,
@@ -220,10 +206,10 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
 
 
 def test_backfill_runs_before_pin_heads_in_quant_main():
-    src = QUANT.read_text(encoding="utf-8")
-    main = src[src.index("def main() -> int:"):]
-    assert main.index("_backfill_sibling_kl(") < main.index("_pin_heads(api, outputs)")
-    assert "hf_login" not in src
+    src = inspect.getsource(runner_cli.run_job)
+    assert src.index("_backfill_sibling_kl(") < src.index("_pin_heads(api, outputs)")
+    for py_file in (ROOT / "src/blockquant/runner").rglob("*.py"):
+        assert "hf_login" not in py_file.read_text(encoding="utf-8"), py_file.name
 
 
 def test_derive_model_facts_reads_nested_text_config():
@@ -369,21 +355,18 @@ def test_run_runpod_job_is_moe_reads_subfolder(monkeypatch, tmp_path):
 
 
 def test_measured_all_rejects_empty_members_and_malformed_results(tmp_path):
-    ns = _lift(QUANT, ("_rfn_count", "_measured_all"), {"json": json, "Path": Path})
     rfn = tmp_path / "rfn.json"
     measure = tmp_path / "measure.json"
     rfn.write_text(json.dumps({"results": [{"key": f"layer.{i}"} for i in range(6)]}), encoding="utf-8")
 
-    # Empty members must count as 0, not 1.
     measure.write_text(json.dumps({
         "results": [
             {"key": "group.0", "members": [f"layer.{i}" for i in range(5)]},
             {"key": "empty", "members": []},
         ]
     }), encoding="utf-8")
-    assert ns["_measured_all"](measure, rfn) is False
+    assert selfcal_runner._measured_all(measure, rfn) is False
 
-    # Non-list results and non-list members must return False without raising.
     for payload in (
         {"results": "123456"},
         {"results": 123},
@@ -391,7 +374,7 @@ def test_measured_all_rejects_empty_members_and_malformed_results(tmp_path):
         {"results": ["not-a-dict"] * 6},
     ):
         measure.write_text(json.dumps(payload), encoding="utf-8")
-        assert ns["_measured_all"](measure, rfn) is False
+        assert selfcal_runner._measured_all(measure, rfn) is False
 
 
 def test_publish_quant_coerces_float_bits_on_integer_bpw_and_null_vision_bits(monkeypatch, tmp_path):
@@ -401,7 +384,6 @@ def test_publish_quant_coerces_float_bits_on_integer_bpw_and_null_vision_bits(mo
     hub.hf_hub_download = lambda *a, **k: str(cfg_file)
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
 
-    # Float 4.0 on integer bitrate 4.0 must still be coerced to int 4.
     cfg_file.write_text(json.dumps({"quantization_config": {"bits": 4.0, "bits_per_weight": 4.0}}))
     raw = pub._coerced_config_bytes("org/M-exl3-4.0bpw", "4.0", "tok")
     assert raw is not None
@@ -409,17 +391,14 @@ def test_publish_quant_coerces_float_bits_on_integer_bpw_and_null_vision_bits(mo
     assert type(qc["bits"]) is int and qc["bits"] == 4
     assert type(qc["bits_per_weight"]) is float and qc["bits_per_weight"] == 4.0
 
-    # Int bits_per_weight must also be coerced to float.
     cfg_file.write_text(json.dumps({"quantization_config": {"bits": 4, "bits_per_weight": 4}}))
     raw_bpw = pub._coerced_config_bytes("org/M-exl3-4.0bpw", "4.0", "tok")
     assert raw_bpw is not None
     assert type(json.loads(raw_bpw)["quantization_config"]["bits_per_weight"]) is float
 
-    # Exact int + float matching returns None (no-op).
     cfg_file.write_text(json.dumps({"quantization_config": {"bits": 4, "bits_per_weight": 4.0}}))
     assert pub._coerced_config_bytes("org/M-exl3-4.0bpw", "4.0", "tok") is None
 
-    # Explicit null vision_bits in config.json must fall back to blockquant.json.
     monkeypatch.setattr(
         pub,
         "_repo_metadata",
@@ -453,28 +432,24 @@ def test_preflight_token_can_write_validates_scoped_entity_and_org():
             }
         }
 
-    # Single-repo scope cannot create new quant repos.
     ok, _ = preflight.token_can_write(
         _fg([{"entity": {"type": "model", "name": "other/one-repo"}, "permissions": ["repo.write"]}]),
         target_org="my-org",
     )
     assert ok is False
 
-    # Different org scope must fail for target_org.
     ok, _ = preflight.token_can_write(
         _fg([{"entity": {"type": "org", "name": "unrelated-org"}, "permissions": ["repo.write"]}]),
         target_org="my-org",
     )
     assert ok is False
 
-    # Matching org scope (case-insensitive) passes.
     ok, err = preflight.token_can_write(
         _fg([{"entity": {"type": "org", "name": "My-Org"}, "permissions": ["repo.write"]}]),
         target_org="my-org",
     )
     assert ok is True and err is None
 
-    # Global repo.write still passes regardless of target_org.
     ok, err = preflight.token_can_write(_fg([], global_perms=["repo.write"]), target_org="my-org")
     assert ok is True and err is None
 
@@ -496,26 +471,27 @@ def test_backfill_sibling_kl_null_config_falls_back_to_provenance(tmp_path, monk
 
     rendered_calls = []
 
-    fake_cards = types.ModuleType("cards")
-    fake_cards.exl3_repo_id = real_cards.exl3_repo_id
-    fake_cards.parse_exl3_slug = real_cards.parse_exl3_slug
-    fake_cards.fetch_license = lambda model_id, token=None: "apache-2.0"
-    fake_cards.collection_url_for = lambda **kw: None
-    fake_cards.build_kl_svg = lambda rows: None
+    monkeypatch.setattr(real_cards, "fetch_license", lambda model_id, token=None: "apache-2.0")
+    monkeypatch.setattr(real_cards, "collection_url_for", lambda **kw: None)
+    monkeypatch.setattr(real_cards, "build_kl_svg", lambda rows, current_repo_id=None: None)
 
     def _capture_card(**kw):
         rendered_calls.append(kw)
         return "# card"
 
-    fake_cards.render_exl3_card = _capture_card
-    monkeypatch.setitem(sys.modules, "cards", fake_cards)
+    monkeypatch.setattr(real_cards, "render_exl3_card", _capture_card)
 
     class _FakeEntryNotFound(Exception):
         pass
 
+    class _FakeOp:
+        def __init__(self, path_in_repo, path_or_fileobj):
+            self.path_in_repo = path_in_repo
+            self.path_or_fileobj = path_or_fileobj
+
     class _FakeApi:
         def __init__(self, token=None):
-            self.uploads = []
+            self.commits = []
 
         def list_models(self, author=None, search=None):
             return [types.SimpleNamespace(id="Honkware/M-exl3-4.0bpw")]
@@ -525,8 +501,8 @@ def test_backfill_sibling_kl_null_config_falls_back_to_provenance(tmp_path, monk
                 siblings=[types.SimpleNamespace(rfilename="model.safetensors", size=4_200_000_000)]
             )
 
-        def upload_file(self, **kw):
-            self.uploads.append(kw)
+        def create_commit(self, **kw):
+            self.commits.append(kw)
 
     qual_file = tmp_path / "bq_quality.json"
     qual_file.write_text(json.dumps({"kl_div": 0.0123, "kl_method": "qbench"}), encoding="utf-8")
@@ -550,23 +526,19 @@ def test_backfill_sibling_kl_null_config_falls_back_to_provenance(tmp_path, monk
     fake_hf_utils = types.ModuleType("huggingface_hub.utils")
     fake_hf_utils.EntryNotFoundError = _FakeEntryNotFound
     fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.CommitOperationAdd = _FakeOp
     fake_hf.HfApi = _FakeApi
     fake_hf.hf_hub_download = lambda repo, filename, token=None: files_by_name[filename]
     fake_hf.snapshot_download = lambda *a, **kw: None
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
     monkeypatch.setitem(sys.modules, "huggingface_hub.utils", fake_hf_utils)
+    monkeypatch.setattr(eval_kl, "_kl_div_eval", lambda *a, **kw: (None, None))
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text("{}", encoding="utf-8")
 
-    ns = _lift(QUANT, ("_repo_quant_config", "_backfill_sibling_kl"), {
-        "json": json,
-        "Path": Path,
-        "_kl_div_eval": lambda *a, **kw: (None, None),
-    })
-
-    ns["_backfill_sibling_kl"](
+    eval_kl._backfill_sibling_kl(
         outputs=[{"variant": "3.0", "hf_repo_id": "Honkware/M-exl3-3.0bpw", "kl_div": 0.02, "_size_gb": 3.1}],
         model_id="org/M",
         model_name="M",

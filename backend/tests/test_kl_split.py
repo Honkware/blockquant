@@ -1,16 +1,8 @@
-"""KL on a second, short pod, so the KL floor stops holding the whole job.
-
-The KL eval loads the fp16, so a plain job only went to cards that could hold
-it. NorthCUA-Mini, a 70 GB MoE, paid an RTX PRO 6000 at $2.59/h for 6925 s for
-an eval that took minutes; a 4090 converts it for well under half that. The
-launcher now converts on the cheapest card with KL off and rents a big card
-for the eval alone, when that saves enough to bother.
-"""
-import ast
+"""KL on a second, short pod, so the KL floor stops holding the whole job."""
 import importlib.util
+import inspect
 import json
 import sys
-import traceback
 import types
 from pathlib import Path
 
@@ -18,10 +10,13 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-QUANT = ROOT / "src/blockquant/remote/quant.py"
+
+from blockquant.runner import cli as runner_cli  # noqa: E402
+from blockquant.runner import eval_kl  # noqa: E402
+from blockquant.runner import hub as runner_hub  # noqa: E402
+
 TABLE = json.loads((ROOT / "gpu_table.json").read_text())
 
-# RunPod's listing, trimmed to the cards these jobs choose between.
 GPUS = [{"id": f"NVIDIA {n}", "memoryInGb": m} for n, m in (
     ("GeForce RTX 3090", 24), ("GeForce RTX 4090", 24), ("GeForce RTX 5090", 32),
     ("A40", 48), ("A100-SXM4-80GB", 80), ("H100 NVL", 94),
@@ -50,7 +45,6 @@ def test_the_big_moe_converts_on_the_cheapest_card(rj):
 
 @pytest.mark.parametrize("gb", [55.6, 66.0])
 def test_a_dense_27b_or_33b_keeps_one_pod(rj, gb):
-    # A second boot and download eats most of what the cheaper card saves.
     assert _saving(rj, gb, moe=False) < TABLE["kl_split_min_saving"]
 
 
@@ -77,7 +71,6 @@ def test_moe_is_read_off_the_config(rj, monkeypatch, tmp_path):
     assert rj._is_moe("m", "") is True
     config({"hidden_size": 5120})
     assert rj._is_moe("m", "") is False and rj._default_codebook("m", "") == "mul1"
-    # Unreadable: no split, and the codebook keeps its old answer.
     config(None)
     assert rj._is_moe("m", "") is None and rj._default_codebook("m", "") == "mcg"
 
@@ -111,7 +104,6 @@ def test_the_kl_pod_gets_its_keys_from_the_environment(rj, monkeypatch, capsys):
     assert not any("secret" in c for c in cmd)
     assert seen["env"]["HF_TOKEN"] == "hf_secret"
     assert seen["env"]["RUNPOD_API_KEY"] == "rpa_secret"
-    # A failed KL pod costs the number, never the job.
     assert "published without a KL number" in capsys.readouterr().out
 
 
@@ -152,20 +144,8 @@ def test_the_launcher_turns_kl_off_only_for_a_split_job():
     src = (ROOT / "scripts/run_runpod_job.py").read_text()
     assert "kl_eval=False if split_kl else None" in src
     main = src[src.index("def main():"):src.index("def _run_kl_pod(")]
-    # After the finally, so the conversion pod is already terminated.
     assert main.rindex("_run_kl_pod(args, result, split_kl)") > main.rindex("finally:")
-    # A stock-out that lands the conversion on a big card keeps KL there.
     assert main.index("holds the fp16; measuring KL on this pod") < main.index("provider.run_pipeline(")
-
-
-# --- the pod side -----------------------------------------------------------
-
-def _lift(name, ns):
-    for node in ast.parse(QUANT.read_text()).body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            exec(compile(ast.Module(body=[node], type_ignores=[]), str(QUANT), "exec"), ns)
-            return ns[name]
-    pytest.fail(f"{name} is gone from quant.py")
 
 
 PROV = {"schema": 1, "job_id": "j1", "quant": {"repo_id": "o/M-exl3-4.0bpw", "bits": 4.0,
@@ -195,8 +175,15 @@ def pod(monkeypatch, tmp_path):
         (d / "blockquant.json").write_text(json.dumps(PROV, indent=2))
         (d / "model.safetensors").write_bytes(b"x")
 
-    hub = types.SimpleNamespace(CommitOperationAdd=Op, HfApi=Api,
-                                snapshot_download=snapshot_download)
+    def hf_hub_download(*a, **k):
+        raise FileNotFoundError("no trace")
+
+    hub = types.SimpleNamespace(
+        CommitOperationAdd=Op,
+        HfApi=Api,
+        snapshot_download=snapshot_download,
+        hf_hub_download=hf_hub_download,
+    )
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     state = {"stats": {"kld_median": 0.0315, "kld": 0.0716}}
 
@@ -206,20 +193,32 @@ def pod(monkeypatch, tmp_path):
             raise state["stats"]
         return state["stats"], "qbench · wiki2 · 40×2048"
 
-    ns = {"json": json, "Path": Path, "traceback": traceback,
-          "_written_quant_config": lambda d: {"head_bits": 6, "codebook": "mcg",
-                                               "calibration": {"rows": 250}},
-          "_dir_size_gb": lambda d: 18.7,
-          "_kl_div_eval": kl_eval,
-          "_finalize_cards": lambda outputs, *a, drafter_repo=None, **k: calls.append(
-              ("cards", [o.get("kl_div") for o in outputs], drafter_repo)),
-          "_pin_heads": lambda api, outputs: calls.append(("pin", [o["hf_repo_id"] for o in outputs]))}
-    fn = _lift("_kl_only", ns)
+    monkeypatch.setattr(
+        eval_kl,
+        "_written_quant_config",
+        lambda d: {"head_bits": 6, "codebook": "mcg", "calibration": {"rows": 250}},
+    )
+    monkeypatch.setattr(eval_kl, "_dir_size_gb", lambda d: 18.7)
+    monkeypatch.setattr(eval_kl, "_kl_div_eval", kl_eval)
+    monkeypatch.setattr(
+        eval_kl,
+        "_finalize_cards",
+        lambda outputs, *a, drafter_repo=None, **k: calls.append(
+            ("cards", [o.get("kl_div") for o in outputs], drafter_repo)
+        ),
+    )
+    monkeypatch.setattr(
+        eval_kl,
+        "_pin_heads",
+        lambda api, outputs: calls.append(("pin", [o["hf_repo_id"] for o in outputs])),
+    )
 
     def run():
-        return fn(["o/M-exl3-4.0bpw"], ["4.0"], model_dir=tmp_path / "model", scratch=tmp_path,
-                  model_id="b/M", model_name="M", owner="o", hf_token="t", head_bits=None,
-                  cal_rows=None, codebook="mcg", kl_rows=40, drafter_repo="o/D")
+        return eval_kl._kl_only(
+            ["o/M-exl3-4.0bpw"], ["4.0"], model_dir=tmp_path / "model", scratch=tmp_path,
+            model_id="b/M", model_name="M", owner="o", hf_token="t", head_bits=None,
+            cal_rows=None, codebook="mcg", kl_rows=40, drafter_repo="o/D",
+        )
     return run, calls, state, tmp_path
 
 
@@ -258,21 +257,17 @@ def test_a_failed_eval_leaves_the_quant_alone(pod, stats):
 
 
 def test_a_kl_only_pod_never_reaches_the_converter():
-    src = QUANT.read_text()
-    main = src[src.index("def main() -> int:"):]
-    branch = main.index("if kl_only_repos:\n            drafter_repo")
-    # After the base is patched the way a conversion would see it ...
-    assert main.index("_ensure_fast_tokenizer(model_dir)") < branch
-    # ... and gone before the converter is imported.
-    assert branch < main.index("from exllamav3.conversion.convert_model import")
-    assert "return _finish(cfg, outputs, drafter_repo, t0)" in main[branch:branch + 900]
+    src = inspect.getsource(runner_cli.run_job)
+    branch = src.index("if cfg.kl_only_repos:")
+    assert src.index("sanitize_model_dir(model_dir)") < branch
+    assert branch < src.index("from exllamav3.conversion.convert_model import")
+    assert "return _finish(cfg, outputs, drafter_repo, t0, paths=paths)" in src[branch:branch + 900]
 
 
 def test_the_kl_pod_scores_against_the_base_the_quant_was_built_from():
-    main = QUANT.read_text()
-    main = main[main.index("def main() -> int:"):]
-    assert main.index('base_revision = (_bq.get("base_model") or {}).get("revision")') \
-        < main.index("revision=base_revision,")
+    src = inspect.getsource(runner_hub.download_base_model)
+    assert src.index('base_revision = (_bq.get("base_model") or {}).get("revision")') \
+        < src.index("revision=base_revision,")
 
 
 def test_kl_only_preserves_sc_metadata_and_restores_trace(monkeypatch, tmp_path):
@@ -329,18 +324,21 @@ def test_kl_only_preserves_sc_metadata_and_restores_trace(monkeypatch, tmp_path)
         seen["name_parts"] = outputs[0]["_name_parts"]
         seen["donor_repo"] = donor_repo
 
-    ns = {
-        "json": json, "Path": Path, "traceback": traceback,
-        "_written_quant_config": lambda d: {"head_bits": 6, "vision_bits": 6, "codebook": "mul1"},
-        "_dir_size_gb": lambda d: 18.0,
-        "_kl_div_eval": kl_eval,
-        "_finalize_cards": finalize,
-        "_pin_heads": lambda api, outputs: None,
-    }
-    fn = _lift("_kl_only", ns)
-    fn(["o/M-exl3-4.0bpw-H6-SC"], ["4.0"], model_dir=tmp_path / "model", scratch=tmp_path,
-       model_id="b/M", model_name="M", owner="o", hf_token="t", head_bits=None,
-       cal_rows=None, codebook="mul1", kl_rows=40)
+    monkeypatch.setattr(
+        eval_kl,
+        "_written_quant_config",
+        lambda d: {"head_bits": 6, "vision_bits": 6, "codebook": "mul1"},
+    )
+    monkeypatch.setattr(eval_kl, "_dir_size_gb", lambda d: 18.0)
+    monkeypatch.setattr(eval_kl, "_kl_div_eval", kl_eval)
+    monkeypatch.setattr(eval_kl, "_finalize_cards", finalize)
+    monkeypatch.setattr(eval_kl, "_pin_heads", lambda api, outputs: None)
+
+    eval_kl._kl_only(
+        ["o/M-exl3-4.0bpw-H6-SC"], ["4.0"], model_dir=tmp_path / "model", scratch=tmp_path,
+        model_id="b/M", model_name="M", owner="o", hf_token="t", head_bits=None,
+        cal_rows=None, codebook="mul1", kl_rows=40,
+    )
     assert seen["trace_exists"] is True
     assert seen["name_parts"]["sc"] is True
     assert seen["name_parts"]["head_bits"] == 6
