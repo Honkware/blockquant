@@ -66,14 +66,14 @@ def size_check(job):
     return job["size_check"], _P
 
 
-# ── Prompts are the benchmark; they must not drift ──────────────────────────
+# Prompts are the benchmark; they must not drift
 
 def test_prompts_are_verbatim():
     assert cb.PROMPT_SVG == "Create a detailed SVG image of a cute kitten."
     assert cb.PROMPT_PY == "Write a Python script that draws a cute kitten using matplotlib."
 
 
-# ── Pulling the answer out of a chatty reply ────────────────────────────────
+# Pulling the answer out of a chatty reply
 
 def test_extract_svg_ignores_the_prose_around_it():
     reply = "Sure! Here you go:\n```xml\n<svg viewBox='0 0 10 10'><circle r='3'/></svg>\n```\nCute, right?"
@@ -103,7 +103,7 @@ def test_extract_python_rejects_a_refusal():
     assert cb.extract_python("Sorry, I would rather not.") is None
 
 
-# ── Which loader the pod reaches for ────────────────────────────────────────
+# Which loader the pod reaches for
 
 def _config(tmp_path, monkeypatch, body):
     (tmp_path / "config.json").write_text(body, encoding="utf-8")
@@ -228,7 +228,7 @@ def test_an_empty_run_says_whether_it_reasoned_or_answered():
     assert cb._why_nothing("a cat is nice", False, False, 2048) == ""
 
 
-# ── The sandbox. This is the part that runs model-written code. ─────────────
+# The sandbox. This is the part that runs model-written code.
 
 # Everything below draws something, so it needs matplotlib. Pods install it;
 # neither the VPS nor a dev box has to. Skipped rather than left failing --
@@ -313,7 +313,7 @@ def test_sandbox_survives_a_script_that_crashes_after_drawing():
     assert "ValueError" in err
 
 
-# ── Would CatBench's own Action render this? ────────────────────────────────
+# Would CatBench's own Action render this?
 # The tails are what differ between us and upstream; the confinement above them
 # is shared and is what the tests above cover. Running a tail on its own also
 # means these pass off-pod, where dropping to `nobody` does not work.
@@ -415,7 +415,7 @@ def test_a_blank_trailing_figure_is_caught(tmp_path):
     assert ours
 
 
-# ── Loading a plain bf16 model ──────────────────────────────────────────────
+# Loading a plain bf16 model
 # Every bench until now was an EXL3 quant, so the transformers branch had never
 # actually run on the image. Its first outing died on a missing accelerate,
 # 14 minutes and one pod in.
@@ -474,7 +474,7 @@ def _fake_hf_load(monkeypatch, from_pretrained):
     return runner.model
 
 
-# ── The size cap, before any pod exists ─────────────────────────────────────
+# The size cap, before any pod exists
 
 def test_size_check_passes_a_small_model(size_check):
     check, provider = size_check
@@ -500,7 +500,7 @@ def test_size_check_rejects_an_unmeasurable_model(size_check):
     assert "could not read the size" in got["error"]
 
 
-# ── The format cap, also before any pod exists ──────────────────────────────
+# The format cap, also before any pod exists
 
 def _fmt(job, fmt, supported=True, arch="Qwen3ForCausalLM", weightless=False, branches=()):
     job["repo_format"] = lambda m, t, r="": fmt
@@ -556,7 +556,7 @@ def test_a_weightless_repo_with_no_branches_still_says_so(job):
     assert "branches" not in got["error"]
 
 
-# ── What a failed run actually says ─────────────────────────────────────────
+# What a failed run actually says
 
 class _Log:
     def __init__(self, text):
@@ -603,7 +603,7 @@ def test_an_unreadable_log_still_says_something(job):
     assert job["failure_reason"](_Dead(), "pod-1", "failed")
 
 
-# ── A pin that was never pushed, caught before the first card ───────────────
+# A pin that was never pushed, caught before the first card
 
 def _ghcr(monkeypatch, manifest):
     """Fake GHCR: the token call always works, the manifest call is `manifest`."""

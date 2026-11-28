@@ -241,6 +241,6 @@ export async function costPreflightLine(variantCount, opts = {}) {
   if (!bal) {
     return `**Est. RunPod cost:** ${costStr} (balance unavailable)`;
   }
-  const warn = bal.balance < est.high ? '  ⚠️ may exceed balance' : '';
+  const warn = bal.balance < est.high ? '  (may exceed balance)' : '';
   return `**RunPod:** $${bal.balance.toFixed(2)} balance  ·  est. cost ${costStr}${warn}`;
 }

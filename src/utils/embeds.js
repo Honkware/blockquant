@@ -9,7 +9,7 @@ const COLORS = {
   pending: 0xeb459e, // fuchsia
 };
 
-// ── Quant Job Embeds ────────────────────────────────────────────────────────
+// Quant Job Embeds
 
 export function jobProgress({
   url,
@@ -26,23 +26,23 @@ export function jobProgress({
   const bpwText =
     currentBPW != null
       ? `\`${currentBPW}\` bpw  (${(bpwIndex ?? 0) + 1}/${totalBPWs ?? '?'})`
-      : '—';
+      : '-';
 
   return new EmbedBuilder()
-    .setTitle('⚙️ Quantization In Progress')
+    .setTitle('Quantization In Progress')
     .setColor(COLORS.pending)
     .setDescription(`Requested by <@${userId}>`)
     .addFields(
       { name: 'Model', value: `[\`${truncate(url, 80)}\`](https://huggingface.co/${url})`, inline: false },
-      { name: 'Stage', value: stage ?? 'Working…', inline: true },
+      { name: 'Stage', value: stage ?? 'Working...', inline: true },
       { name: 'Current', value: bpwText, inline: true },
       { name: 'Progress', value: bar, inline: false },
-      { name: 'Status', value: truncate(message || 'Processing…', 200), inline: false }
+      { name: 'Status', value: truncate(message || 'Processing...', 200), inline: false }
     )
     .setTimestamp();
 }
 
-// ── Generic Embeds ──────────────────────────────────────────────────────────
+// Generic Embeds
 
 export function info(title, description) {
   return new EmbedBuilder().setTitle(title).setDescription(description).setColor(COLORS.info);

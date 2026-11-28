@@ -57,7 +57,7 @@ are optional with safe defaults (`wait_for_active`, `bootstrap`,
 `run_pipeline`, `get_progress`, `is_pipeline_running`, `sync_outputs`,
 `get_result`, `get_cost_per_hour`).
 
-Reference implementation: **[`providers/runpod/`](backend/src/blockquant/providers/runpod/)** —
+Reference implementation: **[`providers/runpod/`](backend/src/blockquant/providers/runpod/)** -
 the canonical example of the SSH + retry-on-transient-network-error
 pattern. Read it before writing a new provider.
 
@@ -87,7 +87,7 @@ Checklist for a new provider PR:
 
 - Python 3.10+ type hints (`X | None`, not `Optional[X]`).
 - No comments stating *what* the code does; only *why* when non-obvious.
-- Tests are mocked-only — no real network calls in `tests/`.
+- Tests are mocked-only (no real network calls in `tests/`).
 - Provider error messages should tell the user *what to do*, not just
   *what failed*.
 
@@ -95,7 +95,7 @@ Checklist for a new provider PR:
 
 - New providers without tests.
 - Code that hardcodes a model / org / token / pod ID.
-- Anything that re-introduces a `hasattr(provider, ...)` check —
+- Anything that re-introduces a `hasattr(provider, ...)` check;
   extend the ABC instead.
 - Adding back debug scripts with API keys baked in.
 - A `CLAUDE.md` written specifically for this repo (out of scope).
@@ -108,4 +108,4 @@ GPU choice, and the exact command you ran.
 
 For feature requests: especially welcome are new provider implementations
 (Vast.ai, Hyperstack, Crusoe), Hessian/calibration cache tooling, and
-provenance-receipt schema work — see the project notes for more.
+provenance-receipt schema work; see the project notes for more.

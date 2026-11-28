@@ -52,7 +52,7 @@ export function modelRef(modelId, revision = '') {
   return revision ? `${modelId}@${revision}` : String(modelId);
 }
 
-// ── Upstream gallery ────────────────────────────────────────────────────────
+// Upstream gallery
 
 let cache = { at: 0, entries: null };
 const TTL_MS = 10 * 60 * 1000;
@@ -72,8 +72,8 @@ async function getJson(url, timeoutMs = 8000) {
 /**
  * Upstream publishes `demos/CatBench/manifest.json`: one object per model with
  * `display_name` plus asset paths for `svg` (a rasterized jpg/gif), `python_render`
- * (jpg), and the `.svg` / `.py` sources. That is the index — one request, no
- * rate limit — so we read it rather than listing the directory.
+ * (jpg), and the `.svg` / `.py` sources. That is the index (one request, no
+ * rate limit), so we read it rather than listing the directory.
  *
  * The contents API is the fallback the demo page itself uses when the manifest
  * is missing or stale. Filenames there encode the model and the half:
@@ -134,7 +134,7 @@ async function upstream() {
   return cache.entries || new Map();
 }
 
-// ── Our own results ─────────────────────────────────────────────────────────
+// Our own results
 // Runs this bot did aren't in Katehuuh's repo, so they go in our own dataset,
 // `Honkware/catbench-results`, written by backend/scripts/catbench_store.py.
 // The dataset is the durable copy; data/catbench is a mirror of it on the VPS,
@@ -274,7 +274,7 @@ export async function lookup(modelId) {
   return hit && (hit.svg || hit.python) ? hit : null;
 }
 
-// ── Grading ─────────────────────────────────────────────────────────────────
+// Grading
 
 // A blank 640px canvas is a few hundred bytes of PNG; anything with a kitten
 // in it clears this by an order of magnitude.
@@ -304,7 +304,7 @@ export function gradeRun(result = {}, { svgPng, pythonPng } = {}) {
   return { ok: !why.length, why: why.join('; ') };
 }
 
-// ── Writing ─────────────────────────────────────────────────────────────────
+// Writing
 
 /**
  * Hand a graded run to catbench_store.py: mirror on disk, dataset on HF.

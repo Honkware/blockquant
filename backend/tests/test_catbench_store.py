@@ -45,7 +45,7 @@ def _payload(tmp_path, model_id="Qwen/Qwen3-8B"):
     }
 
 
-# ── Keys have to agree with upstream, and with the JS side ──────────────────
+# Keys have to agree with upstream, and with the JS side
 
 def test_norm_key_matches_the_upstream_rule(store):
     assert store.norm_key("North-Mini-Code-1.0_30B") == "north-mini-code-1.0-30b"
@@ -67,7 +67,7 @@ def test_a_fresh_key_is_just_the_stem(store):
     assert store.pick_key("Qwen/Qwen3-8B", {}) == "qwen3-8b"
 
 
-# ── Only whole runs get in ──────────────────────────────────────────────────
+# Only whole runs get in
 
 def test_a_complete_payload_is_storable(store, tmp_path):
     assert store.check_payload(_payload(tmp_path)) == ""
@@ -86,7 +86,7 @@ def test_an_empty_render_is_refused(store, tmp_path):
     assert "python_png" in store.check_payload(p)
 
 
-# ── What lands on disk ──────────────────────────────────────────────────────
+# What lands on disk
 
 def test_the_mirror_gets_both_rasters_and_both_sources(store, tmp_path):
     mirror = tmp_path / "mirror"
@@ -171,7 +171,7 @@ def test_an_oversized_source_is_truncated_not_stored_whole(store, tmp_path):
     assert sizes["assets/k.py"] == store.MAX_SOURCE_BYTES
 
 
-# ── Nothing reaches HuggingFace unless a repo is named ──────────────────────
+# Nothing reaches HuggingFace unless a repo is named
 
 def test_no_repo_means_no_upload(store, tmp_path, monkeypatch, capsys):
     payload = _payload(tmp_path)

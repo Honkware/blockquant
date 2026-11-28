@@ -59,7 +59,7 @@ export function upstreamStem(modelId, name = '') {
   return stem.replace(/[-_]bf16(?=[-_]|$)/i, '').replace(/^bf16[-_]/i, '');
 }
 
-// ── GitHub ──────────────────────────────────────────────────────────────────
+// GitHub
 
 async function gh(path, { method = 'GET', body, allow = [] } = {}) {
   const res = await fetch(path.startsWith('http') ? path : `${API}${path}`, {
@@ -166,7 +166,7 @@ export function compareUrl(base = 'main') {
     `${encodeURIComponent(base)}...${owner}:${encodeURIComponent(config.CATBENCH_BRANCH)}?expand=1`;
 }
 
-// ── The one entry point ─────────────────────────────────────────────────────
+// The one entry point
 
 /**
  * Stage one benched model onto the contribution branch of our fork.
@@ -190,7 +190,7 @@ export async function contribute(modelId, { svgSource, pythonSource, upstreamRen
     return { ok: false, why: 'the run has no stored sources to contribute' };
   }
   // Their Action renders the .py itself, and a script that fails there lands in
-  // the gallery as `⚠ render failed` with our name on it. The pod answers this
+  // the gallery as `render failed` with our name on it. The pod answers this
   // in its own sandbox, under their renderer's rules, before anything is staged.
   if (upstreamRenderOk !== true) {
     return {
@@ -198,7 +198,7 @@ export async function contribute(modelId, { svgSource, pythonSource, upstreamRen
       why:
         upstreamRenderOk === false
           ? "their renderer gets no picture from this script"
-          : 'no upstream render check on record for this run — re-run it with refresh',
+          : 'no upstream render check on record for this run; re-run it with refresh',
     };
   }
 

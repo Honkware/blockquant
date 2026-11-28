@@ -205,7 +205,7 @@ describe('sanitizeSvg', () => {
   });
 });
 
-// ── Repos that keep one quant per branch ────────────────────────────────────
+// Repos that keep one quant per branch
 // turboderp publishes every EXL3 this way: main holds a README, the weights
 // live on 2.00bpw..6.00bpw. The branch is part of which model this is, so it
 // has to survive naming, caching and lookup.
