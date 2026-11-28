@@ -1,4 +1,4 @@
-# BlockQuant backend — Python deps.
+# BlockQuant backend Python dependencies.
 #
 # Lower bounds only ("X>=Y") so users can pin tighter in their own projects.
 # The provider layer + remote quant scripts pick up the user's torch + CUDA;
@@ -8,8 +8,6 @@
 # Core service
 fastapi>=0.100
 uvicorn>=0.23
-celery>=5.3
-redis>=5.0
 pydantic>=2.0
 python-dotenv>=1.0
 
