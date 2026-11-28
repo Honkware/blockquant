@@ -698,3 +698,77 @@ def test_provision_enforces_price_cap_across_all_gpu_type_ids(tmp_path):
         )
     assert post_payloads == []
 
+
+def test_provision_filters_gpus_below_min_vram_gb(tmp_path):
+    key = _make_ssh_key(tmp_path)
+    post_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "gpuTypes": [
+                            {
+                                "id": "NVIDIA GeForce RTX 4090",
+                                "displayName": "RTX 4090",
+                                "memoryInGb": 24,
+                                "communityPrice": 0.59,
+                                "securePrice": 0.69,
+                            },
+                            {
+                                "id": "NVIDIA RTX A6000",
+                                "displayName": "RTX A6000",
+                                "memoryInGb": 48,
+                                "communityPrice": 0.79,
+                                "securePrice": 0.89,
+                            },
+                        ]
+                    }
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        post_payloads.append(body)
+        return httpx.Response(201, json={"id": "pod-vram-ok", "costPerHr": 0.79, "gpuTypeId": "NVIDIA RTX A6000"})
+
+    b = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    h = b.provision(
+        ComputeSpec(
+            job_id="job-vram",
+            run_id="run-vram",
+            gpu_type="NVIDIA GeForce RTX 4090",
+            gpu_count=1,
+            min_vram_gb=32,
+            cloud_type="ALL",
+            max_price_per_hour=1.50,
+            metadata={"gpu_type_ids": ["NVIDIA GeForce RTX 4090", "NVIDIA RTX A6000"]},
+        )
+    )
+    assert h.instance_id == "pod-vram-ok"
+    assert len(post_payloads) == 1
+    assert post_payloads[0]["gpuTypeIds"] == ["NVIDIA RTX A6000"]
+
+    # When every candidate has less VRAM than min_vram_gb, fail closed with CapacityError and 0 POST calls.
+    post_payloads.clear()
+    with pytest.raises(CapacityError, match="min_vram 64GB"):
+        b.provision(
+            ComputeSpec(
+                job_id="job-vram-fail",
+                run_id="run-vram-fail",
+                gpu_type="NVIDIA GeForce RTX 4090",
+                gpu_count=1,
+                min_vram_gb=64,
+                cloud_type="ALL",
+                max_price_per_hour=2.00,
+                metadata={"gpu_type_ids": ["NVIDIA GeForce RTX 4090", "NVIDIA RTX A6000"]},
+            )
+        )
+    assert post_payloads == []
+
+

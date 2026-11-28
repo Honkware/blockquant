@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 import uuid
@@ -26,6 +27,7 @@ from api.schemas import (
 )
 from blockquant.db import TERMINAL_JOB_STATUSES
 from blockquant.planner import (
+    MIN_VRAM_GB,
     expand_variants,
     plan_exl3_targets,
     quote_job,
@@ -54,6 +56,12 @@ def _format_sse(ev: dict[str, Any]) -> str:
     ev_kind = str(ev.get("kind") or "message").replace("\n", "").replace("\r", "")
     data = json.dumps(ev, separators=(",", ":"), ensure_ascii=False)
     return f"id: {ev_id}\nevent: {ev_kind}\ndata: {data}\n\n"
+
+
+def _safe_positive_float(value: Any) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+        return float(value)
+    return 0.0
 
 
 def _runpod_catalog_and_balance(request: Request, gpu_count: int) -> tuple[list[dict[str, Any]], float | None]:
@@ -182,11 +190,9 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         raise HTTPException(status_code=422, detail=f"Too many variants ({len(payload.variants)}); max is {max_v}")
 
     # Always compute the authoritative quote server-side; never trust client routing or spend-ack fields.
-    size_gb = float(payload.size_gb or 0.0)
+    size_gb = _safe_positive_float(payload.size_gb)
     if size_gb <= 0.0 and isinstance(payload.quote, dict):
-        raw_hint = payload.quote.get("size_gb")
-        if isinstance(raw_hint, (int, float)) and raw_hint > 0:
-            size_gb = float(raw_hint)
+        size_gb = _safe_positive_float(payload.quote.get("size_gb"))
 
     gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
     qfn = request.app.state.quote_fn or quote_job
@@ -510,32 +516,79 @@ def retry_job(
     executor = request.app.state.executor
     new_id = uuid.uuid4().hex[:16]
 
+    old = db.get_job(job_id)
+    if old is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if old.get("retried_as"):
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} was already retried as {old['retried_as']!r}")
+    if old["status"] in ("pending_approval", "queued", "running"):
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be retried while {old['status']!r}")
+
+    old_cfg = dict(old.get("config") or {})
+    old_quote = old.get("quote") if isinstance(old.get("quote"), dict) else {}
+    all_variants = list(old_cfg.get("variants") or ["4.0"])
+    completed_outputs = (old.get("result") or {}).get("outputs") or []
+    succeeded = {
+        str(o.get("variant"))
+        for o in completed_outputs
+        if isinstance(o, dict) and o.get("hf_repo_id")
+    }
+    remaining = [v for v in all_variants if v not in succeeded] or all_variants
+
+    errors = [e for e in (old.get("error"),) if e]
+    bumped_vram = retry_min_vram(errors, prev=old_cfg.get("min_vram"))
+    new_cfg = dict(old_cfg)
+    new_cfg["variants"] = remaining
+    if bumped_vram is not None:
+        new_cfg["min_vram"] = bumped_vram
+
+    prior_uploaded = list(old_cfg.get("already_uploaded") or [])
+    already_uploaded = list(dict.fromkeys([*prior_uploaded, *sorted(succeeded)]))
+    if already_uploaded:
+        new_cfg["already_uploaded"] = already_uploaded
+
+    # Recompute quote outside the SQLite write transaction so catalog/balance I/O never holds BEGIN IMMEDIATE.
+    settings = db.get_settings()
+    size_gb = _safe_positive_float(old_cfg.get("size_gb")) or _safe_positive_float(old_quote.get("size_gb"))
+    gpu_count = int(old_cfg.get("gpu_count") or old_quote.get("gpu_count") or 1)
+    min_vram = int(new_cfg.get("min_vram") or MIN_VRAM_GB)
+    kl_eval = settings.get("kl_eval", True) if old_cfg.get("kl_eval") is None else old_cfg.get("kl_eval")
+    kl_split = bool(settings.get("kl_split", True))
+    needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
+    donor_bpw = old_cfg.get("donor_bpw") or old_quote.get("donor_bpw")
+    provider_req = old.get("provider_requested") or "auto"
+
+    gpus, balance = _runpod_catalog_and_balance(request, gpu_count)
+    qfn = request.app.state.quote_fn or quote_job
+    new_quote = qfn(
+        model_id=old["model_id"],
+        variants=remaining,
+        size_gb=size_gb,
+        is_moe=bool(old_cfg.get("is_moe", False)),
+        sc=bool(old_cfg.get("sc", False)),
+        sc_lite=bool(old_cfg.get("sc_lite", False)),
+        needs_donor=needs_donor,
+        donor_bpw=donor_bpw,
+        gpu_count=gpu_count,
+        min_vram=min_vram,
+        kl=bool(kl_eval),
+        kl_split_enabled=kl_split,
+        provider=provider_req,
+        runpod_gpus=gpus,
+        runpod_balance=balance,
+        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+        already_uploaded=already_uploaded,
+    )
+
     with db.transaction() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
-        old = db._row_to_job(row)
-        if old.get("retried_as"):
-            raise HTTPException(status_code=409, detail=f"Job {job_id!r} was already retried as {old['retried_as']!r}")
-        if old["status"] in ("pending_approval", "queued", "running"):
-            raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be retried while {old['status']!r}")
-
-        old_cfg = dict(old.get("config") or {})
-        all_variants = list(old_cfg.get("variants") or ["4.0"])
-        completed_outputs = (old.get("result") or {}).get("outputs") or []
-        succeeded = {
-            str(o.get("variant"))
-            for o in completed_outputs
-            if isinstance(o, dict) and o.get("hf_repo_id")
-        }
-        remaining = [v for v in all_variants if v not in succeeded] or all_variants
-
-        errors = [e for e in (old.get("error"),) if e]
-        bumped_vram = retry_min_vram(errors, prev=old_cfg.get("min_vram"))
-        new_cfg = dict(old_cfg)
-        new_cfg["variants"] = remaining
-        if bumped_vram is not None:
-            new_cfg["min_vram"] = bumped_vram
+        cur = db._row_to_job(row)
+        if cur.get("retried_as"):
+            raise HTTPException(status_code=409, detail=f"Job {job_id!r} was already retried as {cur['retried_as']!r}")
+        if cur["status"] in ("pending_approval", "queued", "running"):
+            raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be retried while {cur['status']!r}")
 
         now = time.time()
         conn.execute(
@@ -548,15 +601,15 @@ def retry_job(
             """,
             (
                 new_id,
-                old["kind"],
-                old["model_id"],
-                old["subfolder"],
-                body.requester_id or old["requester_id"],
-                body.requester_name or old["requester_name"],
-                old["provider_requested"],
-                old["provider_selected"],
+                cur["kind"],
+                cur["model_id"],
+                cur["subfolder"],
+                body.requester_id or cur["requester_id"],
+                body.requester_name or cur["requester_name"],
+                cur["provider_requested"],
+                new_quote.get("provider_selected"),
                 json.dumps(new_cfg, separators=(",", ":")),
-                json.dumps(old["quote"], separators=(",", ":")) if old.get("quote") is not None else None,
+                json.dumps(new_quote, separators=(",", ":")),
                 json.dumps({}, separators=(",", ":")),
                 job_id,
                 now,
