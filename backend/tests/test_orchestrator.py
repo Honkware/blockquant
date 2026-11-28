@@ -339,3 +339,43 @@ def test_periodic_heartbeats_lease_renewals_and_bounds():
     )
     assert out_max.status == "max_runtime"
     assert b_max.terminated == ["inst-1"]
+
+
+def test_fatal_error_event_with_dead_instance_returns_failed():
+    backend = FakeBackend()
+    backend.event_chunks = [
+        '{"kind":"error","stage":"fatal","msg":"CUDA out of memory during convert"}\n'
+    ]
+    # Instance exits right after emitting the fatal event before result download can happen.
+    backend.on_poll_tick = lambda: setattr(backend, "alive", False)
+
+    out = RemoteJobRunner(_sleep=lambda _: None).run(backend, _spec())
+    assert out.status == "failed"
+    assert out.error is not None
+    assert "CUDA out of memory during convert" in out.error
+    assert backend.terminated == ["inst-1"]
+
+
+def test_jsonl_preserves_unicode_line_and_paragraph_separators():
+    backend = FakeBackend()
+    msg_with_seps = "step 1\u2028step 2\u2029done"
+    progress_line = json.dumps(
+        {"kind": "progress", "stage": "quantize", "variant": "4.0", "pct": 42, "msg": msg_with_seps},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    backend.event_chunks = [
+        progress_line + "\n",
+        '{"kind":"complete","stage":"done","pct":100}\n',
+    ]
+    backend.files["/quant/bq-result.json"] = b'{"status":"complete","outputs":[]}'
+
+    events: list[dict[str, Any]] = []
+    out = RemoteJobRunner(on_event=events.append, _sleep=lambda _: None).run(backend, _spec())
+
+    assert out.status == "complete"
+    progress_events = [e for e in events if e.get("kind") == "progress"]
+    assert len(progress_events) == 1
+    assert progress_events[0]["msg"] == msg_with_seps
+    assert not any(e.get("kind") == "log" for e in events)
+

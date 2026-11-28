@@ -571,3 +571,130 @@ def test_tail_log_utf8_multibyte_boundary_safety(tmp_path):
     assert c2.text == "€\n"
     assert c2.next_offset == len(full)
     assert c1.text + c2.text == "café€\n"
+
+
+def test_dead_ssh_transport_invalidates_endpoint_and_requeries_pod(tmp_path):
+    key = _make_ssh_key(tmp_path)
+    created: list[_FakeSSHClient] = []
+    pod_gets: list[str] = []
+
+    def _new_client():
+        c = _FakeSSHClient()
+        created.append(c)
+        return c
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pod_gets.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "id": "p1",
+                "desiredStatus": "RUNNING",
+                "publicIp": "198.51.100.99",
+                "portMappings": {"22": 33333},
+            },
+        )
+
+    b = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    b._paramiko = types.SimpleNamespace(
+        SSHClient=_new_client,
+        AutoAddPolicy=lambda: object(),
+        SSHException=RuntimeError,
+    )
+    h = InstanceHandle(
+        backend="runpod",
+        instance_id="p1",
+        gpu_type="NVIDIA A40",
+        metadata={"ssh_host": "203.0.113.5", "ssh_port": 2222},
+    )
+
+    assert b.exec(h, "echo one").code == 0
+    assert created[0].connected_to == ("203.0.113.5", 2222)
+    assert pod_gets == []
+
+    # Drop the pooled transport: reconnect must clear cached endpoint and query GET /v1/pods/p1.
+    created[0].transport._active = False
+    assert b.exec(h, "echo two").code == 0
+    assert len(created) == 2
+    assert pod_gets == ["https://rest.runpod.io/v1/pods/p1"]
+    assert created[1].connected_to == ("198.51.100.99", 33333)
+    assert h.metadata["ssh_host"] == "198.51.100.99"
+    assert h.metadata["ssh_port"] == 33333
+
+
+def test_provision_enforces_price_cap_across_all_gpu_type_ids(tmp_path):
+    key = _make_ssh_key(tmp_path)
+    post_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "gpuTypes": [
+                            {
+                                "id": "NVIDIA GeForce RTX 3090",
+                                "displayName": "RTX 3090",
+                                "memoryInGb": 24,
+                                "communityPrice": 0.44,
+                                "securePrice": 0.59,
+                            },
+                            {
+                                "id": "NVIDIA H200",
+                                "displayName": "H200",
+                                "memoryInGb": 141,
+                                "communityPrice": 3.99,
+                                "securePrice": 4.49,
+                            },
+                        ]
+                    }
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        post_payloads.append(body)
+        return httpx.Response(201, json={"id": "pod-capped", "costPerHr": 0.44, "gpuTypeId": "NVIDIA GeForce RTX 3090"})
+
+    b = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    h = b.provision(
+        ComputeSpec(
+            job_id="job-cap",
+            run_id="run-cap",
+            gpu_type="NVIDIA GeForce RTX 3090",
+            gpu_count=1,
+            cloud_type="ALL",
+            max_price_per_hour=1.0,
+            metadata={"gpu_type_ids": ["NVIDIA GeForce RTX 3090", "NVIDIA H200"]},
+        )
+    )
+    assert h.instance_id == "pod-capped"
+    assert len(post_payloads) == 1
+    assert post_payloads[0]["gpuTypeIds"] == ["NVIDIA GeForce RTX 3090"]
+    assert "NVIDIA H200" not in post_payloads[0]["gpuTypeIds"]
+
+    # If every candidate exceeds the cap, fail closed with CapacityError without calling POST /pods.
+    post_payloads.clear()
+    with pytest.raises(CapacityError):
+        b.provision(
+            ComputeSpec(
+                job_id="job-cap2",
+                run_id="run-cap2",
+                gpu_type="NVIDIA H200",
+                gpu_count=1,
+                cloud_type="ALL",
+                max_price_per_hour=0.20,
+                metadata={"gpu_type_ids": ["NVIDIA GeForce RTX 3090", "NVIDIA H200"]},
+            )
+        )
+    assert post_payloads == []
+

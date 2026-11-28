@@ -92,3 +92,21 @@ def test_cli_health_preflight_quote_jobs_settings_and_colab_stub(capsys):
     finally:
         client.close()
         app.state.db.close()
+
+
+def test_cli_handles_httpx_request_error_cleanly(capsys):
+    import httpx
+
+    def _fail_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    broken_client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(_fail_transport))
+    try:
+        rc = cli_main(["--json", "health"], client=broken_client)
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "Request failed" in err
+        assert "connection refused" in err
+    finally:
+        broken_client.close()
+

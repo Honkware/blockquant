@@ -257,3 +257,27 @@ def test_local_cli_dry_run_and_run_job_wiring(monkeypatch, tmp_path, capsys):
     assert seen["paths"].provider == "local"
     assert seen["paths"].work_root == tmp_path / "ws2"
     assert seen["paths"].events_path == tmp_path / "ev.jsonl"
+
+
+def test_runner_config_resolves_auto_codebook_and_hf_token_env_fallback(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_env_secret")
+
+    auto_cfg = RunnerConfig.from_dict(
+        {"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "codebook": "auto"}
+    )
+    assert auto_cfg.codebook == "mul1"
+    assert auto_cfg.hf_token == "hf_env_secret"
+
+    blank_cb_cfg = RunnerConfig.from_dict(
+        {"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "codebook": "", "hf_token": None}
+    )
+    assert blank_cb_cfg.codebook == "mul1"
+    assert blank_cb_cfg.hf_token == "hf_env_secret"
+
+    # Explicit empty string disables token instead of inheriting env (used by offline tests).
+    explicit_empty = RunnerConfig.from_dict(
+        {"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "codebook": "mcg", "hf_token": ""}
+    )
+    assert explicit_empty.codebook == "mcg"
+    assert explicit_empty.hf_token == ""
+

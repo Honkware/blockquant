@@ -117,6 +117,8 @@ class RunnerConfig:
         cal_rows = cfg.get("cal_rows")
         cal_cols = cfg.get("cal_cols")
         codebook = (cfg.get("codebook") or "mul1").strip().lower()
+        if not codebook or codebook == "auto":
+            codebook = "mul1"
         kl_eval = bool(cfg.get("kl_eval", True))
         kl_rows = int(cfg.get("kl_rows", 40))
         backfill_kl = bool(cfg.get("backfill_kl", False))
@@ -134,10 +136,12 @@ class RunnerConfig:
             grace = 300.0
         if grace < 0:
             grace = 300.0
+        raw_hf_token = cfg.get("hf_token")
+        hf_token = os.environ.get("HF_TOKEN", "") if raw_hf_token is None else str(raw_hf_token)
         return cls(
             model_id=cfg["model_id"],
             variants=[str(v) for v in cfg["variants"]],
-            hf_token=cfg.get("hf_token", ""),
+            hf_token=hf_token,
             hf_org=cfg.get("hf_org", ""),
             head_bits=head_bits,
             vision_bits=vision_bits,

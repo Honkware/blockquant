@@ -277,3 +277,31 @@ def test_planner_variants_kl_split_scaling_and_provider_routing():
     )
     assert plan["already_uploaded"] == ["4.0"]
     assert plan["variants_to_run"] == ["5.0"]
+
+
+def test_colab_quote_includes_donor_conversion_hours():
+    def _colab_ok(**kwargs):
+        return {"eligible": True, "gpu_type": "NVIDIA A100-SXM4-40GB", "vram_gb": 40, "speed": 1.1}
+
+    base = quote_job(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        variants=["4.0"],
+        size_gb=15.2,
+        sc=True,
+        needs_donor=False,
+        provider="colab",
+        colab_eligibility_fn=_colab_ok,
+    )
+    with_donor = quote_job(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        variants=["4.0"],
+        size_gb=15.2,
+        sc=True,
+        needs_donor=True,
+        provider="colab",
+        colab_eligibility_fn=_colab_ok,
+    )
+    assert base["provider_selected"] == "colab"
+    assert with_donor["low_hours"] > base["low_hours"]
+    assert with_donor["high_hours"] > base["high_hours"]
+

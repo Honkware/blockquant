@@ -263,6 +263,9 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             return 1
         _emit(resp.json(), as_json=args.as_json)
         return 0
+    except httpx.RequestError as exc:
+        print(f"Request failed: {exc}", file=sys.stderr)
+        return 1
     finally:
         if owns_client:
             http.close()
