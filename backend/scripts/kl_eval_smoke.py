@@ -43,10 +43,14 @@ try:
     p, pod = rent(container_disk_gb=60, volume_gb=0)
     print("[pod] ssh:", p._get_ssh_endpoint(pod, timeout=900), flush=True)
 
-    # The baked quant.py predates the 256 fix, so ship the current one.
-    local = Path(__file__).resolve().parents[1] / "src" / "blockquant" / "remote" / "quant.py"
-    p._upload_file(pod, local, "/opt/blockquant/quant.py")
-    print("[upload] current quant.py shipped", flush=True)
+    # Ship the current blockquant.runner package alongside cards/weights.
+    pkg_root = Path(__file__).resolve().parents[1] / "src" / "blockquant"
+    p.run(pod, "mkdir -p /opt/blockquant/blockquant/runner")
+    for fname in ("__init__.py", "cards.py", "weights.py"):
+        p._upload_file(pod, pkg_root / fname, f"/opt/blockquant/blockquant/{fname}")
+    for src_py in sorted((pkg_root / "runner").glob("*.py")):
+        p._upload_file(pod, src_py, f"/opt/blockquant/blockquant/runner/{src_py.name}")
+    print("[upload] current blockquant.runner shipped", flush=True)
 
     def sh(cmd, label, tail=25):
         r = p.run(pod, cmd)
@@ -61,12 +65,11 @@ try:
        f"d('{FP16}', local_dir='/quant/fp16');d('{QUANT}', local_dir='/quant/q')\" 2>&1 | tail -2",
        "download")
 
-    sh("cd /opt/blockquant && python -c \""
-       "import importlib.util,json,sys;"
-       "spec=importlib.util.spec_from_file_location('q','/opt/blockquant/quant.py');"
-       "m=importlib.util.module_from_spec(spec);sys.modules['q']=m;spec.loader.exec_module(m);"
+    sh("PYTHONPATH=/opt/blockquant python -c \""
+       "import json;"
        "from pathlib import Path;"
-       "stats,method=m._kl_div_eval(Path('/quant/q'),Path('/quant/fp16'),rows=4,seq_len=2048);"
+       "from blockquant.runner.eval_kl import _kl_div_eval;"
+       "stats,method=_kl_div_eval(Path('/quant/q'),Path('/quant/fp16'),rows=4,seq_len=2048);"
        "print('METHOD:',method);"
        "print('STATS:',json.dumps({k:v for k,v in (stats or {}).items() if not isinstance(v,list)},indent=1) if stats else 'NONE')"
        "\" 2>&1 | tail -30", "kl_eval")

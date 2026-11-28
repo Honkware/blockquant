@@ -181,13 +181,21 @@ PY
 RUN python -c "import importlib.util as u; assert u.find_spec('exllamav3_ext'), 'no precompiled exllamav3_ext'; \
                import exllamav3; print('exllamav3 import ok')"
 
-# ---- BlockQuant remote entrypoint ----------------------------------------
+# BlockQuant remote runner package and compatibility shim
+ENV PYTHONPATH=/opt/blockquant
+COPY backend/src/blockquant/__init__.py /opt/blockquant/blockquant/__init__.py
+COPY backend/src/blockquant/cards.py /opt/blockquant/blockquant/cards.py
+COPY backend/src/blockquant/weights.py /opt/blockquant/blockquant/weights.py
+COPY backend/src/blockquant/runner /opt/blockquant/blockquant/runner
+COPY backend/src/blockquant/remote /opt/blockquant/blockquant/remote
+COPY backend/templates/card_template.md /opt/blockquant/blockquant/card_template.md
 COPY backend/src/blockquant/remote/quant.py /opt/blockquant/quant.py
 COPY backend/src/blockquant/cards.py /opt/blockquant/cards.py
 COPY backend/src/blockquant/weights.py /opt/blockquant/weights.py
 COPY backend/templates/card_template.md /opt/blockquant/card_template.md
 COPY docker/entrypoint.sh /opt/blockquant/entrypoint.sh
-RUN chmod +x /opt/blockquant/entrypoint.sh /opt/blockquant/quant.py
+RUN chmod +x /opt/blockquant/entrypoint.sh /opt/blockquant/quant.py \
+    && python -m compileall -q /opt/blockquant/blockquant/runner
 
 # ---- Vendored self-calibration scripts -----------------------------------
 # turboderp's sc_*.py live at the root of the exllamav3 repo and are not part of
