@@ -73,7 +73,7 @@ beforeEach(() => {
 });
 
 describe('canStop', () => {
-  it('lets an admin stop someone else’s job', async () => {
+  it('lets an admin stop someone else\'s job', async () => {
     expect(await canStop({ userId: 'admin-1', member: member([]), job: job() })).toBe(true);
   });
 
@@ -83,7 +83,7 @@ describe('canStop', () => {
     ).toBe(true);
   });
 
-  it('refuses a quanter stopping somebody else’s job', async () => {
+  it('refuses a quanter stopping somebody else\'s job', async () => {
     expect(
       await canStop({ userId: 'quanter-2', member: member([ROLE]), job: job() })
     ).toBe(false);
@@ -140,7 +140,7 @@ describe('stopJob', () => {
     // Order is the point: a controller killed first leaves its pod renting a
     // GPU until the reaper's 15-minute floor, or RunPod's 8h max_runtime.
     expect(h.calls[0]).toBe('terminate:pod-abc');
-    expect(h.calls[1]).toBe('kill:4242:SIGTERM');
+    expect(h.calls[1]).toBe('kill:-4242:SIGTERM');
     expect(res.pods).toEqual(['pod-abc']);
     expect(h.jobs['job-1'].status).toBe('stopped');
     expect(h.jobs['job-1'].stoppedBy).toBe('admin-1');
@@ -155,6 +155,23 @@ describe('stopJob', () => {
 
     await stopJob(job(), { by: 'admin-1', kill, sleep: async () => {} });
 
+    expect(h.calls).toContain('kill:-4242:SIGKILL');
+  });
+
+  it('falls back to signaling +pid when process-group kill returns ESRCH', async () => {
+    const logPath = controllerLog('Pod ID: pod-abc\n');
+    h.controllers = [
+      { running: true, pid: 4242, startedAt: STARTED, meta: { modelId: 'org/model' }, logPath },
+    ];
+    const kill = (pid, sig) => {
+      h.calls.push(`kill:${pid}:${sig}`);
+      if (pid < 0) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    };
+
+    await stopJob(job(), { by: 'admin-1', kill, sleep: async () => {} });
+
+    expect(h.calls).toContain('kill:-4242:SIGTERM');
+    expect(h.calls).toContain('kill:4242:SIGTERM');
     expect(h.calls).toContain('kill:4242:SIGKILL');
   });
 
@@ -170,7 +187,7 @@ describe('stopJob', () => {
 
     await stopJob(job(), { by: 'admin-1', kill, sleep: async () => {} });
 
-    expect(h.calls).not.toContain('kill:4242:SIGKILL');
+    expect(h.calls).not.toContain('kill:-4242:SIGKILL');
   });
 
   it('still terminates pods recorded on the job when no controller matches', async () => {

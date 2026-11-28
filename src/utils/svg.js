@@ -33,8 +33,8 @@ export function extractSvg(text) {
 /**
  * Strip the active parts of an SVG: <script>, event handlers, <foreignObject>
  * (arbitrary HTML), and any href that isn't an in-document fragment or an
- * inline data: image. Resvg ignores all of this already — it has no script
- * engine and no network — but a model reply is untrusted input and the SVG may
+ * inline data: image. Resvg ignores all of this already (it has no script
+ * engine and no network), but a model reply is untrusted input and the SVG may
  * also be handed to something less careful later, so strip it at the door.
  */
 export function sanitizeSvg(svg) {
@@ -51,13 +51,19 @@ export function sanitizeSvg(svg) {
     );
 }
 
+export const MAX_SVG_BYTES = 512 * 1024;
+
 /**
- * Render an SVG string to a PNG buffer. Resvg is a static renderer — it does
- * not execute scripts or fetch remote resources — so it's safe on untrusted
- * model output. Throws on malformed SVG; callers should catch and skip.
+ * Render an SVG string to a PNG buffer. Resvg is a static renderer (it does
+ * not execute scripts or fetch remote resources), so it is safe on untrusted
+ * model output. Throws on oversized or malformed SVG; callers catch and skip.
  */
 export function renderSvgToPng(svg, width = 512) {
-  const resvg = new Resvg(svg, {
+  const input = String(svg ?? '');
+  if (Buffer.byteLength(input, 'utf8') > MAX_SVG_BYTES) {
+    throw new Error('SVG exceeds 512 KB limit');
+  }
+  const resvg = new Resvg(input, {
     fitTo: { mode: 'width', value: width },
     background: 'white',
   });
