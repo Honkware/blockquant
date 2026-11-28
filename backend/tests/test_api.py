@@ -442,8 +442,7 @@ async def test_sse_events_last_event_id_replay_live_push_and_terminal_close():
     def _push_later():
         time.sleep(0.15)
         executor.emit_and_persist("job-sse", "progress", {"pct": 90}, stage="quantize")
-        db.update_job("job-sse", status="completed")
-        executor.emit_and_persist("job-sse", "status", {"status": "completed"}, stage="done")
+        executor.update_status_atomic("job-sse", status="completed", stage="done")
 
     t = threading.Thread(target=_push_later, daemon=True)
     t.start()

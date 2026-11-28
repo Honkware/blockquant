@@ -501,6 +501,44 @@ class Database:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return self._row_to_job(row) if row is not None else None
 
+    def update_job_with_event(
+        self,
+        job_id: str,
+        *,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        stage: str | None = None,
+        **fields: Any,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Atomically update a job row and append a run_events record in one transaction."""
+        ev_ts = time.time()
+        body = payload or {}
+        sets, vals = self._build_job_updates(fields) if fields else ([], [])
+        with self.transaction() as conn:
+            if sets:
+                cur = conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", tuple(vals + [job_id]))
+                if cur.rowcount == 0:
+                    return None, None
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, None
+            ev_cur = conn.execute(
+                "INSERT INTO run_events (job_id, run_id, ts, kind, stage, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (job_id, run_id, ev_ts, kind, stage, _dumps(body)),
+            )
+            ev_id = int(ev_cur.lastrowid)
+        ev = {
+            "id": ev_id,
+            "job_id": job_id,
+            "run_id": run_id,
+            "ts": ev_ts,
+            "kind": kind,
+            "stage": stage,
+            "payload": body,
+        }
+        return self._row_to_job(row), ev
+
     def transition_job_status(
         self,
         job_id: str,
