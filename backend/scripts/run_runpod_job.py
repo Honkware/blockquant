@@ -925,15 +925,10 @@ def main():
         print()
         return
 
-    # Header line consumed by log_dashboard.py's parser. Skip the hf_org
-    # field entirely when unset so the dashboard doesn't render the literal
-    # placeholder "(personal)" as if it were a real account name.
-    # codebook goes last: the parser's hf_org group has to sit directly after
-    # head_bits, so anything new belongs past the end of what it reads.
+    # Header line emitted for controller log readers. Omit optional fields when
+    # unset rather than printing literal placeholders like "(personal)" or None.
+    # codebook goes last so existing log parsers keep matching head_bits/hf_org.
     header = f"[job] model={args.model} variants={args.variants} format=exl3"
-    # Both optional fields are omitted rather than printed empty; the parser's
-    # groups are optional, so a missing one reads as "not pinned" instead of
-    # the dashboard showing the word None as if it were a setting.
     if args.head_bits is not None:
         header += f" head_bits={args.head_bits}"
     if args.hf_org:

@@ -1349,10 +1349,11 @@ def _written_quant_config(out_dir) -> dict:
 
 
 def _coerce_quant_config(out_dir, variant) -> None:
-    """The int `bits` + `bits_per_weight` that fix_repo_card_and_config.py
-    writes after publish. Done here as well so the upload already holds it:
-    that fix-up was a commit after the pinned head, so the pin was never the
-    repo's final state. Same bytes as the fix-up, so its re-upload is a no-op.
+    """Write int `bits` and float `bits_per_weight` before uploading.
+
+    Doing this on the pod keeps the pinned upload commit identical to what
+    publish_quant.py expects so card updates do not need a follow-up config
+    commit.
     """
     p = Path(out_dir) / "config.json"
     cfg = json.loads(p.read_text(encoding="utf-8"))

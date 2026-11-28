@@ -16,8 +16,9 @@ FILES = (
     "c4.utf8", "code.utf8", "multilingual.utf8",
     "technical.utf8", "tiny.utf8", "wiki.utf8",
 )
-BASE = (
-    "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/"
+DEFAULT_REF = "bd1f519172406a9560bd5c90e61000691bb69a07"
+URL_TEMPLATE = (
+    "https://raw.githubusercontent.com/turboderp-org/exllamav3/{ref}/"
     "exllamav3/conversion/standard_cal_data/"
 )
 
@@ -31,6 +32,11 @@ def _target_dir() -> str:
     return os.path.join(os.path.dirname(spec.origin), "conversion", "standard_cal_data")
 
 
+def _base_url() -> str:
+    ref = (os.environ.get("EXLLAMAV3_REF") or DEFAULT_REF).strip()
+    return URL_TEMPLATE.format(ref=ref)
+
+
 def main() -> int:
     d = _target_dir()
     if not d:
@@ -39,13 +45,14 @@ def main() -> int:
     os.makedirs(d, exist_ok=True)
     open(os.path.join(d, "__init__.py"), "a").close()
 
+    base = _base_url()
     fetched = []
     for name in FILES:
         dst = os.path.join(d, name)
         if os.path.isfile(dst) and os.path.getsize(dst) > 0:
             continue
         try:
-            urllib.request.urlretrieve(BASE + name, dst)
+            urllib.request.urlretrieve(base + name, dst)
         except Exception as exc:
             print(f"failed to fetch {name}: {exc}", file=sys.stderr)
             return 1

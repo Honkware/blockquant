@@ -18,19 +18,19 @@ def _fake_hf(monkeypatch, **attrs):
 
 def test_create_model_collection_returns_slug(monkeypatch):
     class Coll:
-        slug = "owner/foo-exl3-abc123"
+        slug = "owner/qwen3-8b-exl3-abc123"
 
     _fake_hf(monkeypatch, create_collection=lambda **kw: Coll())
-    slug = cards.create_model_collection(owner="owner", base_name="Foo-7B", token="t")
-    assert slug == "owner/foo-exl3-abc123"
+    slug = cards.create_model_collection(owner="owner", base_name="Qwen3-8B", token="t")
+    assert slug == "owner/qwen3-8b-exl3-abc123"
 
 
 def test_add_to_collection_is_called(monkeypatch):
     calls = []
     _fake_hf(monkeypatch, add_collection_item=lambda **kw: calls.append(kw))
-    cards.add_to_collection("owner/foo-abc", "owner/Foo-7B-exl3-4.5bpw", "t")
-    assert calls and calls[0]["collection_slug"] == "owner/foo-abc"
-    assert calls[0]["item_id"] == "owner/Foo-7B-exl3-4.5bpw"
+    cards.add_to_collection("owner/qwen3-8b-abc", "owner/Qwen3-8B-exl3-4.5bpw", "t")
+    assert calls and calls[0]["collection_slug"] == "owner/qwen3-8b-abc"
+    assert calls[0]["item_id"] == "owner/Qwen3-8B-exl3-4.5bpw"
 
 
 def test_add_to_collection_noop_without_slug(monkeypatch):
@@ -46,7 +46,7 @@ def test_collection_url():
 
 
 def test_pretty_title_override_wins():
-    assert cards.pretty_title("foo-bar", "Custom · Title") == "Custom · Title"
+    assert cards.pretty_title("Qwen3-8B-Instruct", "Custom · Title") == "Custom · Title"
 
 
 def test_pretty_title_splits_on_separators():

@@ -1,7 +1,7 @@
 # BlockQuant pre-baked RunPod image.
 #
 # Bakes every gotcha we discovered the hard way so that a RunPod pod is
-# "quant-ready" the instant it boots — no apt-get, no pip during the run.
+# "quant-ready" the instant it boots (no apt-get, no pip during the run).
 #
 # One image for every architecture. exllamav3 1.6.6 covers every registered
 # archs from a single build: the linear-attention family (qwen3_5, qwen3_next,
@@ -135,7 +135,7 @@ RUN python -m pip install --no-cache-dir "flash-linear-attention>=0.5.0"
 # package_data, not in MANIFEST.in), which convert_model needs. Fetch it into
 # the installed package.
 COPY docker/fetch_cal_data.py /tmp/fetch_cal_data.py
-RUN python /tmp/fetch_cal_data.py && rm /tmp/fetch_cal_data.py
+RUN EXLLAMAV3_REF="${EXLLAMAV3_REF}" python /tmp/fetch_cal_data.py && rm /tmp/fetch_cal_data.py
 
 # The corpus the KL metric is measured on: wikitext-2 test, which is what
 # qbench's own example project uses and the only set sc_measure implements.
@@ -213,7 +213,7 @@ LABEL org.opencontainers.image.title="BlockQuant RunPod" \
 WORKDIR /workspace
 EXPOSE 22
 
-# Keep the pod alive — RunPod handles SSH key injection via env[PUBLIC_KEY]
+# Keep the pod alive: RunPod handles SSH key injection via env[PUBLIC_KEY]
 # and starts its own sshd. Our entrypoint just sets up the public key (if
 # present) and then sleeps forever; the local provider SSHes in to drive
 # the quant.
