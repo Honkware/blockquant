@@ -26,6 +26,8 @@ class RunnerPaths:
     result_path: Path
     events_path: Path | None = None
     provider: str = DEFAULT_PROVIDER
+    checkpoint_repo: str = ""
+    checkpoint_prefix: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> RunnerPaths:
@@ -36,12 +38,18 @@ class RunnerPaths:
         raw_events = (src.get("BQ_EVENTS_PATH") or "").strip()
         events_path = Path(raw_events) if raw_events else None
         provider = (src.get("BQ_PROVIDER") or DEFAULT_PROVIDER).strip().lower() or DEFAULT_PROVIDER
+        checkpoint_repo = (
+            src.get("BQ_CHECKPOINT_REPO") or src.get("BLOCKQUANT_CHECKPOINT_REPO") or ""
+        ).strip()
+        checkpoint_prefix = (src.get("BQ_CHECKPOINT_PREFIX") or "").strip().strip("/")
         return cls(
             work_root=work_root,
             config_path=config_path,
             result_path=result_path,
             events_path=events_path,
             provider=provider,
+            checkpoint_repo=checkpoint_repo,
+            checkpoint_prefix=checkpoint_prefix,
         )
 
     @property
@@ -96,6 +104,10 @@ class RunnerConfig:
     pod_id: str = ""
     runpod_api_key: str = ""
     self_terminate_grace_seconds: float = 300.0
+    checkpoint_repo: str = ""
+    checkpoint_prefix: str = ""
+    checkpoint_interval_s: float = 120.0
+    checkpoint_layer_interval: int = 4
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -138,6 +150,16 @@ class RunnerConfig:
             grace = 300.0
         raw_hf_token = cfg.get("hf_token")
         hf_token = os.environ.get("HF_TOKEN", "") if raw_hf_token is None else str(raw_hf_token)
+        checkpoint_repo = (cfg.get("checkpoint_repo") or "").strip()
+        checkpoint_prefix = (cfg.get("checkpoint_prefix") or "").strip().strip("/")
+        try:
+            ckpt_interval_s = max(0.0, float(cfg.get("checkpoint_interval_s", 120.0)))
+        except (TypeError, ValueError):
+            ckpt_interval_s = 120.0
+        try:
+            ckpt_layer_interval = max(1, int(cfg.get("checkpoint_layer_interval", 4)))
+        except (TypeError, ValueError):
+            ckpt_layer_interval = 4
         return cls(
             model_id=cfg["model_id"],
             variants=[str(v) for v in cfg["variants"]],
@@ -168,6 +190,10 @@ class RunnerConfig:
             pod_id=pod_id,
             runpod_api_key=runpod_api_key,
             self_terminate_grace_seconds=grace,
+            checkpoint_repo=checkpoint_repo,
+            checkpoint_prefix=checkpoint_prefix,
+            checkpoint_interval_s=ckpt_interval_s,
+            checkpoint_layer_interval=ckpt_layer_interval,
             raw=dict(cfg),
         )
 

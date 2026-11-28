@@ -8,10 +8,12 @@ import shutil
 import sys
 import time
 import traceback
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from typing import Any
 
 from blockquant import cards
+from blockquant.runner.checkpoint import CheckpointManager
 from blockquant.runner.config import (
     RunnerConfig,
     RunnerPaths,
@@ -40,12 +42,24 @@ from blockquant.runner.hub import (
 from blockquant.runner.provenance import _exllamav3_source
 from blockquant.runner.sanitize import sanitize_model_dir
 from blockquant.runner.selfcal_runner import (
+    _measured_all,
     _run_sc_stages,
     _sc_cache_key,
     _sc_cache_repo,
     _sc_cache_restore,
     _sc_cache_save,
 )
+
+
+def _all_variants_verified_published(variants: list[str], outputs: list[dict[str, Any]]) -> bool:
+    by_v = {str(o.get("variant")): o for o in outputs}
+    return bool(variants) and all(
+        str(v) in by_v
+        and bool(by_v[str(v)].get("hf_repo_id"))
+        and bool(by_v[str(v)].get("hf_pinned"))
+        for v in variants
+    )
+
 
 
 def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
@@ -112,6 +126,28 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
             model_name = cfg.model_id.split("/")[-1]
             owner = cfg.hf_org or api.whoami()["name"]
 
+        ckpt: CheckpointManager | None = None
+        completed_by_variant: dict[str, dict[str, Any]] = {}
+        ckpt_repo = (paths.checkpoint_repo or cfg.checkpoint_repo).strip()
+        ckpt_prefix = (
+            paths.checkpoint_prefix
+            or cfg.checkpoint_prefix
+            or (f"jobs/{cfg.job_id}" if cfg.job_id else "")
+        ).strip("/")
+        if ckpt_repo and ckpt_prefix and api is not None:
+            ckpt = CheckpointManager(
+                api=api,
+                repo_id=ckpt_repo,
+                prefix=ckpt_prefix,
+                token=cfg.hf_token,
+                min_interval_s=cfg.checkpoint_interval_s,
+                events_path=events_path,
+            )
+            completed_by_variant = ckpt.restore_job_state(
+                model_id=cfg.model_id,
+                base_revision=base_revision or "",
+            )
+
         sc_work = paths.sc_work
         sc_cached = False
         sc_cache_repo = None
@@ -132,18 +168,39 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                 sc_work,
                 trace_only=cfg.sc_lite,
             )
+        if cfg.sc and not sc_cached and ckpt is not None:
+            if ckpt.restore_selfcal(
+                sc_work,
+                model_id=cfg.model_id,
+                base_revision=base_revision or "",
+            ):
+                if cfg.sc_lite:
+                    sc_cached = (sc_work / "cal.safetensors").exists() and (sc_work / "trace.json").exists()
+                else:
+                    sc_cached = (
+                        (sc_work / "cal.safetensors").exists()
+                        and (sc_work / "rfn.json").exists()
+                        and _measured_all(sc_work / "measure.json", sc_work / "rfn.json")
+                    )
 
         donor_dir = workspace / "donor" if cfg.sc else None
         if cfg.sc and not sc_cached:
             if not cfg.donor_repo:
                 raise ValueError("self-calibration needs a donor quant; none was given")
-            print(f"[sc] donor {cfg.donor_repo} ...", flush=True)
-            snapshot_download(
-                repo_id=cfg.donor_repo,
-                local_dir=str(donor_dir),
-                token=cfg.hf_token or None,
+            need_donor = not (
+                (sc_work / "cal.safetensors").exists()
+                and (cfg.sc_lite or (sc_work / "rfn.json").exists())
             )
-            print(f"[sc] donor ready ({(_dir_size_gb(donor_dir) or 0.0):.1f} GB)", flush=True)
+            if need_donor:
+                print(f"[sc] donor {cfg.donor_repo} ...", flush=True)
+                snapshot_download(
+                    repo_id=cfg.donor_repo,
+                    local_dir=str(donor_dir),
+                    token=cfg.hf_token or None,
+                )
+                print(f"[sc] donor ready ({(_dir_size_gb(donor_dir) or 0.0):.1f} GB)", flush=True)
+            else:
+                print("[sc] trace and rfn restored from checkpoint; skipping donor download", flush=True)
         elif cfg.sc:
             print("[sc] calibration restored from cache; donor not needed", flush=True)
 
@@ -174,6 +231,17 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
         outputs: list[dict[str, Any]] = []
         variants = cfg.variants
         for variant in variants:
+            if variant in completed_by_variant:
+                rec = dict(completed_by_variant[variant])
+                if rec.get("hf_repo_id"):
+                    repo_ids.append(str(rec["hf_repo_id"]))
+                outputs.append(rec)
+                print(
+                    f"[checkpoint] skipping already-published variant {variant} ({rec.get('hf_repo_id')})",
+                    flush=True,
+                )
+                continue
+
             bpw = float(variant)
             out_dir = quant_root / f"output-{bpw}bpw"
             work_dir = quant_root / f"work-{bpw}"
@@ -202,6 +270,12 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                     repo_ids=repo_ids,
                     events_path=events_path,
                 )
+                if ckpt is not None:
+                    ckpt.record_published_variant(
+                        rec,
+                        model_id=cfg.model_id,
+                        base_revision=base_revision or "",
+                    )
                 outputs.append(rec)
                 continue
 
@@ -211,8 +285,35 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                 _cache_repo = sc_cache_repo if (api and owner) else None
                 _cache_key = sc_cache_key if (api and owner) else None
                 _save = (
-                    (lambda _name: _sc_cache_save(api, _cache_repo, _cache_key, sc_work))
-                    if _cache_repo
+                    (
+                        lambda _name: (
+                            _sc_cache_save(api, _cache_repo, _cache_key, sc_work)
+                            if _cache_repo
+                            else None,
+                            ckpt.sync_selfcal(
+                                sc_work,
+                                model_id=cfg.model_id,
+                                base_revision=base_revision or "",
+                                stage=_name,
+                                force=True,
+                            )
+                            if ckpt is not None
+                            else None,
+                        )
+                    )
+                    if (_cache_repo or ckpt is not None)
+                    else None
+                )
+                _sc_ckpt_cb = (
+                    (
+                        lambda _name: ckpt.sync_selfcal(
+                            sc_work,
+                            model_id=cfg.model_id,
+                            base_revision=base_revision or "",
+                            stage=_name,
+                        )
+                    )
+                    if ckpt is not None
                     else None
                 )
                 sc_recipe, sc_cal = _run_sc_stages(
@@ -225,8 +326,18 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                     cal_cols=cfg.sc_cal_cols,
                     timings=sc_timings,
                     on_built=_save,
+                    on_checkpoint=_sc_ckpt_cb,
                     trace_only=cfg.sc_lite,
                     events_path=events_path,
+                )
+
+            resumed_work = False
+            if ckpt is not None:
+                resumed_work = ckpt.restore_work_dir(
+                    variant,
+                    work_dir,
+                    model_id=cfg.model_id,
+                    base_revision=base_revision or "",
                 )
 
             argv = build_convert_argv(
@@ -248,6 +359,20 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                 sc_cal=sc_cal,
                 sc_cal_rows=cfg.sc_cal_rows,
                 sc_cal_cols=cfg.sc_cal_cols,
+                resume=resumed_work,
+            )
+            _work_ckpt_cb = (
+                (
+                    lambda _layer, _v=variant, _wd=work_dir: ckpt.sync_work_dir(
+                        _v,
+                        _wd,
+                        model_id=cfg.model_id,
+                        base_revision=base_revision or "",
+                        layer=_layer,
+                    )
+                )
+                if ckpt is not None
+                else None
             )
             quant_secs = run_convert_variant(
                 variant=variant,
@@ -257,6 +382,11 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                 prepare=prepare,
                 exl_main=exl_main,
                 events_path=events_path,
+                work_dir=work_dir,
+                resume=resumed_work,
+                on_checkpoint=_work_ckpt_cb,
+                checkpoint_layer_interval=cfg.checkpoint_layer_interval,
+                checkpoint_interval_s=cfg.checkpoint_interval_s,
             )
 
             rec = {"variant": variant, "path": str(out_dir)}
@@ -330,6 +460,12 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                 repo_ids=repo_ids,
                 events_path=events_path,
             )
+            if ckpt is not None:
+                ckpt.record_published_variant(
+                    rec,
+                    model_id=cfg.model_id,
+                    base_revision=base_revision or "",
+                )
             outputs.append(rec)
 
         drafter_repo = None
@@ -399,6 +535,14 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
 
             _pin_heads(api, outputs)
             print("[upload] complete", flush=True)
+            if ckpt is not None:
+                if _all_variants_verified_published(variants, outputs):
+                    ckpt.prune()
+                else:
+                    print(
+                        f"[checkpoint] retaining {ckpt.prefix} (publish not verified for all variants)",
+                        flush=True,
+                    )
 
         if kl_ref_state.get("stage"):
             shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
@@ -423,13 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     i = 0
     while i < len(args):
         if args[i] == "--config" and i + 1 < len(args):
-            paths = RunnerPaths(
-                work_root=paths.work_root,
-                config_path=Path(args[i + 1]),
-                result_path=paths.result_path,
-                events_path=paths.events_path,
-                provider=paths.provider,
-            )
+            paths = dc_replace(paths, config_path=Path(args[i + 1]))
             i += 2
         elif args[i] == "--keep-config":
             keep_config = True
