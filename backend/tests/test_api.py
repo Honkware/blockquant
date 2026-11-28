@@ -440,9 +440,12 @@ async def test_sse_events_last_event_id_replay_live_push_and_terminal_close():
     e1 = executor.emit_and_persist("job-sse", "progress", {"pct": 10}, stage="quantize")
     e2 = executor.emit_and_persist("job-sse", "progress", {"pct": 40}, stage="quantize")
 
-    # Schedule a live progress event and terminal status event after at least one keepalive ping.
+    # Wait until the SSE stream subscribes, then leave time for at least one keepalive ping.
     def _push_later():
-        time.sleep(0.15)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and app.state.event_bus.subscriber_count("job-sse") < 1:
+            time.sleep(0.005)
+        time.sleep(0.08)
         executor.emit_and_persist("job-sse", "progress", {"pct": 90}, stage="quantize")
         executor.update_status_atomic("job-sse", status="completed", stage="done")
 
@@ -468,7 +471,7 @@ async def test_sse_events_last_event_id_replay_live_push_and_terminal_close():
     assert e2["id"] in ids
     assert ids == sorted(set(ids))
     assert data_events[-1]["payload"]["status"] == "completed"
-    # Keepalive ping fired during the 80ms gap with 50ms keepalive.
+    # Keepalive ping fired during the 80ms gap with 30ms keepalive.
     assert any(line == ": ping" for line in raw_lines)
 
 
@@ -908,4 +911,217 @@ def test_settings_max_variants_rejects_above_12_and_quote_preflight_fallback(mon
         assert q.status_code == 200
         assert called == ["Qwen/Qwen2.5-7B-Instruct"]
         assert q.json()["gpu_type"] == "NVIDIA GeForce RTX 4090"
+
+
+def test_oom_retry_recomputes_quote_and_provisions_higher_vram_gpu():
+    class _MultiTierBackend(_FakeControlBackend):
+        def list_gpu_types(self, gpu_count: int = 1) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "NVIDIA GeForce RTX 4090",
+                    "displayName": "RTX 4090",
+                    "memoryInGb": 24,
+                    "communityPrice": 0.59,
+                    "securePrice": 0.69,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+                {
+                    "id": "NVIDIA RTX A6000",
+                    "displayName": "RTX A6000",
+                    "memoryInGb": 48,
+                    "communityPrice": 0.79,
+                    "securePrice": 0.89,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+            ]
+
+    backend = _MultiTierBackend()
+    attempts = {"count": 0}
+
+    def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                attempts["count"] += 1
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                if attempts["count"] == 1:
+                    return RunOutcome(
+                        status="failed",
+                        handle=h,
+                        error="CUDA out of memory",
+                        result={"status": "failed", "outputs": [{"variant": "4.0", "hf_repo_id": "Honkware/M-exl3-4.0bpw"}]},
+                    )
+                return RunOutcome(
+                    status="complete",
+                    handle=h,
+                    result={"status": "complete", "outputs": [{"variant": "5.0", "hf_repo_id": "Honkware/M-exl3-5.0bpw"}]},
+                    estimated_cost_usd=0.25,
+                )
+
+        return _Runner()
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_runner_factory,
+    )
+    with TestClient(app) as client:
+        # Boolean quote size_gb hint must be ignored (not coerced to 1.0).
+        bool_hint = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "quote": {"size_gb": True},
+            },
+        )
+        assert bool_hint.status_code == 201
+        assert bool_hint.json()["config"]["size_gb"] == 0.0
+
+        j = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0", "5.0"],
+                "size_gb": 15.0,
+                "provider": "runpod",
+                "auto_start": True,
+                "min_vram": 24,
+            },
+        )
+        assert j.status_code == 201
+        parent = j.json()
+        assert parent["quote"]["gpu_type"] == "NVIDIA GeForce RTX 4090"
+        assert parent["quote"]["vram_gb"] == 24
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+        assert len(backend.provisioned) == 1
+        assert backend.provisioned[0].min_vram_gb == 24
+
+        # Concurrent retries on the same failed job must still serialize to 1 winner + 9 HTTP 409s.
+        statuses: list[int] = []
+        winners: list[dict[str, Any]] = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(10)
+
+        def _call_retry():
+            barrier.wait()
+            resp = client.post(f"/api/v1/jobs/{parent['id']}/retry", headers=_auth("api-tok"))
+            with lock:
+                statuses.append(resp.status_code)
+                if resp.status_code == 201:
+                    winners.append(resp.json())
+
+        threads = [threading.Thread(target=_call_retry) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert statuses.count(201) == 1
+        assert statuses.count(409) == 9
+        new_job = winners[0]
+        assert new_job["config"]["min_vram"] == 32
+        assert new_job["config"]["variants"] == ["5.0"]
+        assert new_job["quote"]["vram_gb"] >= 32
+        assert new_job["quote"]["gpu_type"] != "NVIDIA GeForce RTX 4090"
+        assert new_job["quote"]["gpu_type"] == "NVIDIA RTX A6000"
+
+        approved = client.post(
+            f"/api/v1/jobs/{new_job['id']}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert approved.status_code == 200
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        assert len(backend.provisioned) == 2
+        retry_spec = backend.provisioned[1]
+        assert retry_spec.min_vram_gb == 32
+        assert retry_spec.gpu_type == "NVIDIA RTX A6000"
+        assert retry_spec.metadata["gpu_type_ids"] == ["NVIDIA RTX A6000"]
+        assert "NVIDIA GeForce RTX 4090" not in retry_spec.metadata["gpu_type_ids"]
+
+
+def test_stop_job_does_not_overwrite_terminal_completed_status():
+    hold = threading.Event()
+    executor_ref: dict[str, Any] = {}
+
+    class _RaceCompleteOnTerminateBackend(_FakeControlBackend):
+        def terminate(self, handle: InstanceHandle) -> bool:
+            super().terminate(handle)
+            # Simulate the worker completing the job just before stop_job commits its transition.
+            executor_ref["executor"].update_status_atomic(
+                executor_ref["job_id"],
+                status="completed",
+                stage="done",
+            )
+            return True
+
+    backend = _RaceCompleteOnTerminateBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(hold_event=hold),
+    )
+    executor_ref["executor"] = app.state.executor
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-race",
+                "is_quanter": True,
+            },
+        )
+        assert r.status_code == 201
+        job_id = r.json()["id"]
+        executor_ref["job_id"] = job_id
+
+        for _ in range(100):
+            cur = app.state.db.get_job(job_id, include_runs=True)
+            if cur and cur["status"] == "running" and cur["runs"] and cur["runs"][0].get("instance_id"):
+                break
+            time.sleep(0.01)
+
+        updated, terminated, failed = app.state.executor.stop_job(
+            job_id,
+            stopped_by="op-1",
+            reason="late stop",
+        )
+        hold.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        assert updated is not None
+        assert updated["status"] == "completed"
+        assert "pod-fake-1" in terminated
+        assert failed == []
+
+        final_job = app.state.db.get_job(job_id, include_runs=True)
+        assert final_job is not None
+        assert final_job["status"] == "completed"
+
+        events = app.state.db.list_events(job_id)
+        status_events = [
+            ev["payload"].get("status")
+            for ev in events
+            if ev["kind"] == "status"
+        ]
+        assert "completed" in status_events
+        assert "stopped" not in status_events
+
+        # Quanter lease must have been released even though stop_job did not overwrite completed.
+        assert app.state.db.acquire_lease("quanter:quanter-race", "other-job", "quanter", 60.0) is True
+
 

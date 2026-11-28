@@ -45,6 +45,10 @@ class EventBus:
         except asyncio.QueueFull:
             pass
 
+    def subscriber_count(self, job_id: str) -> int:
+        with self._lock:
+            return len(self._subs.get(job_id) or ())
+
     def publish_threadsafe(self, job_id: str, event: dict[str, Any]) -> None:
         with self._lock:
             listeners = list(self._subs.get(job_id) or ())

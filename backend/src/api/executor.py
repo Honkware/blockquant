@@ -173,21 +173,37 @@ class JobExecutor:
             except Exception:
                 failed.append(handle.instance_id)
 
-        for run in active_runs:
-            self._db.update_run(run["id"], status="stopped", error=reason or "Stopped by operator", ended_at=now)
-
-        updated = self.update_status_atomic(
+        ok, updated, ev = self._db.transition_job_status_with_event(
             job_id,
-            status="stopped",
-            payload={"stopped_by": stopped_by, "reason": reason},
+            ("queued", "running", "interrupted"),
+            "stopped",
+            event_kind="status",
+            event_payload={
+                "status": "stopped",
+                "stopped_by": stopped_by,
+                "reason": reason,
+            },
             stage="done",
             stopped_by=stopped_by or None,
             stopped_at=now,
             error=reason or "Stopped by operator",
         )
-        assert updated is not None
-        self._release_job_leases(updated)
-        return updated, terminated, failed
+        final_job = updated or self._db.get_job(job_id)
+        if ok or (final_job is not None and final_job.get("status") == "stopped"):
+            for run in active_runs:
+                cur_run = self._db.update_run(run["id"])
+                if cur_run and cur_run.get("status") in ("provisioning", "bootstrapping", "running"):
+                    self._db.update_run(
+                        run["id"],
+                        status="stopped",
+                        error=reason or "Stopped by operator",
+                        ended_at=now,
+                    )
+        if ok and ev is not None:
+            self._bus.publish_threadsafe(job_id, ev)
+        if final_job is not None:
+            self._release_job_leases(final_job)
+        return final_job, terminated, failed
 
     def _finalize_run_if_active(
         self,
@@ -346,87 +362,112 @@ class JobExecutor:
                 return
 
             if outcome.status == "complete":
-                self._db.update_run(
-                    run_id,
-                    status="completed",
-                    actual_cost_usd=outcome.estimated_cost_usd,
-                    result=outcome.result,
-                    ended_at=end_ts,
-                )
-                self.update_status_atomic(
+                ok, _, ev = self._db.transition_job_status_with_event(
                     job_id,
-                    status="completed",
-                    payload={"cost_usd": outcome.estimated_cost_usd},
+                    ("queued", "running", "interrupted"),
+                    "completed",
+                    event_kind="status",
+                    event_payload={"status": "completed", "cost_usd": outcome.estimated_cost_usd},
                     run_id=run_id,
                     stage="done",
                     result=outcome.result,
                     completed_at=end_ts,
                 )
+                if ok:
+                    self._db.update_run(
+                        run_id,
+                        status="completed",
+                        actual_cost_usd=outcome.estimated_cost_usd,
+                        result=outcome.result,
+                        ended_at=end_ts,
+                    )
+                    if ev is not None:
+                        self._bus.publish_threadsafe(job_id, ev)
+                else:
+                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
             elif outcome.status == "cancelled":
-                self._db.update_run(run_id, status="stopped", actual_cost_usd=outcome.estimated_cost_usd, ended_at=end_ts)
-                self.update_status_atomic(
+                ok, _, ev = self._db.transition_job_status_with_event(
                     job_id,
-                    status="stopped",
+                    ("queued", "running", "interrupted"),
+                    "stopped",
+                    event_kind="status",
+                    event_payload={"status": "stopped"},
                     run_id=run_id,
                     stage="done",
                     stopped_at=end_ts,
                 )
+                self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
+                if ok:
+                    self._db.update_run(run_id, actual_cost_usd=outcome.estimated_cost_usd)
+                    if ev is not None:
+                        self._bus.publish_threadsafe(job_id, ev)
             else:
                 err_msg = outcome.error or f"Run ended with status {outcome.status}"
-                self._db.update_run(
-                    run_id,
-                    status="failed",
-                    error=err_msg,
-                    actual_cost_usd=outcome.estimated_cost_usd,
-                    result=outcome.result,
-                    ended_at=end_ts,
-                )
-                self.update_status_atomic(
+                ok, _, ev = self._db.transition_job_status_with_event(
                     job_id,
-                    status="failed",
-                    payload={"error": err_msg},
+                    ("queued", "running", "interrupted"),
+                    "failed",
+                    event_kind="status",
+                    event_payload={"status": "failed", "error": err_msg},
                     run_id=run_id,
                     stage="fatal",
                     error=err_msg,
                     result=outcome.result,
                     failed_at=end_ts,
                 )
+                if ok:
+                    self._db.update_run(
+                        run_id,
+                        status="failed",
+                        error=err_msg,
+                        actual_cost_usd=outcome.estimated_cost_usd,
+                        result=outcome.result,
+                        ended_at=end_ts,
+                    )
+                    if ev is not None:
+                        self._bus.publish_threadsafe(job_id, ev)
+                else:
+                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
         except PreemptedRun as exc:
             end_ts = time.time()
-            cur_job = self._db.get_job(job_id)
-            if cur_job and cur_job["status"] in TERMINAL_JOB_STATUSES:
-                if run_id is not None:
-                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
-            else:
+            ok, _, ev = self._db.transition_job_status_with_event(
+                job_id,
+                ("queued", "running", "interrupted"),
+                "interrupted",
+                event_kind="status",
+                event_payload={"status": "interrupted", "error": str(exc)},
+                run_id=run_id,
+                stage="preempted",
+                error=str(exc),
+            )
+            if ok:
                 if run_id is not None:
                     self._db.update_run(run_id, status="preempted", error=str(exc), ended_at=end_ts)
-                self.update_status_atomic(
-                    job_id,
-                    status="interrupted",
-                    payload={"error": str(exc)},
-                    run_id=run_id,
-                    stage="preempted",
-                    error=str(exc),
-                )
+                if ev is not None:
+                    self._bus.publish_threadsafe(job_id, ev)
+            elif run_id is not None:
+                self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
         except Exception as exc:
             end_ts = time.time()
-            cur_job = self._db.get_job(job_id)
-            if cur_job and cur_job["status"] in TERMINAL_JOB_STATUSES:
-                if run_id is not None:
-                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
-            elif cur_job:
-                err_msg = f"{type(exc).__name__}: {exc}"
+            err_msg = f"{type(exc).__name__}: {exc}"
+            ok, _, ev = self._db.transition_job_status_with_event(
+                job_id,
+                ("queued", "running", "interrupted"),
+                "failed",
+                event_kind="status",
+                event_payload={"status": "failed", "error": err_msg},
+                run_id=run_id,
+                stage="fatal",
+                error=err_msg,
+                failed_at=end_ts,
+            )
+            if ok:
                 if run_id is not None:
                     self._db.update_run(run_id, status="failed", error=err_msg, ended_at=end_ts)
-                self.update_status_atomic(
-                    job_id,
-                    status="failed",
-                    payload={"error": err_msg},
-                    run_id=run_id,
-                    stage="fatal",
-                    error=err_msg,
-                    failed_at=end_ts,
-                )
+                if ev is not None:
+                    self._bus.publish_threadsafe(job_id, ev)
+            elif run_id is not None:
+                self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
         finally:
             if run_id is not None:
                 self._finalize_run_if_active(run_id, status="stopped")

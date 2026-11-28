@@ -346,6 +346,11 @@ class RunPodBackend(ComputeBackend):
             rates_by_gpu: dict[str, tuple[float, int]] = {}
             for gid in gpu_type_ids:
                 g_rate, g_vram = self.get_gpu_rate(gid, cloud, spec.gpu_count)
+                if spec.min_vram_gb > 0 and g_vram > 0 and g_vram < spec.min_vram_gb:
+                    reasons.append(
+                        f"{cloud}/{gid}: {g_vram}GB < min_vram {spec.min_vram_gb}GB"
+                    )
+                    continue
                 if (
                     spec.max_price_per_hour is not None
                     and spec.max_price_per_hour > 0
