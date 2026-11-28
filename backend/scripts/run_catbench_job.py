@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run CatBench for one model on RunPod and tear the pod down.
 
-Two prompts and two pictures — not a quantization. So this is deliberately
+Two prompts and two pictures, not a quantization. So this is deliberately
 leaner than run_runpod_job.py: cheapest card that fits, no calibration, no
 upload, and the pod dies the moment the result JSON is in hand.
 
@@ -16,6 +16,7 @@ loader here reads, instantly.
 import argparse
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from blockquant.providers.runpod import RunPodProvider
+from blockquant.providers.runpod.pricing import UNKNOWN_PRICE
 from blockquant.poll import poll_remote
 from blockquant.providers.runpod.constants import REMOTE_LOG, REMOTE_RESULT
 # Same GPU catalogue, orphan sweep, arch registry and failure-line parser /quant
@@ -263,6 +265,7 @@ def main():
     p.add_argument("--stall-timeout", type=int, default=1200)
     p.add_argument("--keep-pod", action="store_true")
     args = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
     # Format first: "we cannot read GGUF" is more use than "that is 300 GB".
     fmt = format_check(args.model, args.hf_token, args.revision)
@@ -307,64 +310,69 @@ def main():
     pairs = [(g, c) for c in cloud_order for g in gpu_candidates]
 
     provider = None
+    in_flight_provider = None
     instance_id = None
     hourly = 0.0
     price_cache: dict = {}
-    for sweep in range(1, max(1, args.launch_retries) + 1):
-        for gpu, cloud in pairs:
-            attempt = _CatBenchProvider(
-                api_key=args.runpod_api_key, gpu_type=gpu, cloud_type=cloud,
-                container_disk_gb=container_gb, volume_gb=10,
-                image=args.image, name_prefix=run_tag,
-            )
-            rate = price_cache.get((gpu, cloud))
-            if rate is None:
-                try:
-                    rate = attempt.get_cost_per_hour()
-                except Exception:
-                    rate = 0.0
-                price_cache[(gpu, cloud)] = rate
-            if args.max_price and rate and rate > args.max_price:
-                continue
-            print(f"[1/5] Trying {gpu} (~${rate:.2f}/hr {cloud})...", flush=True)
-            try:
-                instance_id = attempt.launch({})
-            except Exception as e:
-                print(f"      unavailable ({type(e).__name__}: {str(e)[:80]})", flush=True)
-                continue
-            print(f"      Pod ID: {instance_id}", flush=True)
-            print("[2/5] Waiting for SSH...", flush=True)
-            try:
-                active = attempt.wait_for_active(instance_id)
-            except Exception as e:
-                active = {"status": "error", "error": str(e)}
-            if active.get("status") != "active":
-                print(f"      pod never came up "
-                      f"({active.get('error') or active.get('status')}); next card", flush=True)
-                try:
-                    attempt.terminate(instance_id)
-                except Exception:
-                    pass
-                instance_id = None
-                continue
-            provider, hourly = attempt, rate
-            break
-        if provider is not None:
-            break
-        _terminate_stray_pods(args.runpod_api_key, run_tag)
-        if sweep < args.launch_retries:
-            print(f"[1/5] No GPU free (sweep {sweep}); retrying in "
-                  f"{args.launch_retry_delay}s...", flush=True)
-            time.sleep(args.launch_retry_delay)
 
-    if provider is None or instance_id is None:
-        _terminate_stray_pods(args.runpod_api_key, run_tag)
-        print("[joberror] no GPU could be secured for CatBench", flush=True)
-        sys.exit(1)
-    _terminate_stray_pods(args.runpod_api_key, run_tag, keep_id=instance_id)
-
-    t0 = time.time()
     try:
+        for sweep in range(1, max(1, args.launch_retries) + 1):
+            for gpu, cloud in pairs:
+                attempt = _CatBenchProvider(
+                    api_key=args.runpod_api_key, gpu_type=gpu, cloud_type=cloud,
+                    container_disk_gb=container_gb, volume_gb=10,
+                    image=args.image, name_prefix=run_tag,
+                )
+                rate = price_cache.get((gpu, cloud))
+                if rate is None:
+                    try:
+                        rate = attempt.get_cost_per_hour()
+                    except Exception:
+                        rate = UNKNOWN_PRICE
+                    price_cache[(gpu, cloud)] = rate
+                if args.max_price and rate and rate > args.max_price:
+                    continue
+                print(f"[1/5] Trying {gpu} (~${rate:.2f}/hr {cloud})...", flush=True)
+                try:
+                    instance_id = attempt.launch({})
+                    in_flight_provider = attempt
+                except Exception as e:
+                    print(f"      unavailable ({type(e).__name__}: {str(e)[:80]})", flush=True)
+                    continue
+                print(f"      Pod ID: {instance_id}", flush=True)
+                print("[2/5] Waiting for SSH...", flush=True)
+                try:
+                    active = attempt.wait_for_active(instance_id)
+                except Exception as e:
+                    active = {"status": "error", "error": str(e)}
+                if active.get("status") != "active":
+                    print(f"      pod never came up "
+                          f"({active.get('error') or active.get('status')}); next card", flush=True)
+                    try:
+                        attempt.terminate(instance_id)
+                    except Exception:
+                        pass
+                    in_flight_provider = None
+                    instance_id = None
+                    continue
+                provider, hourly = attempt, rate
+                in_flight_provider = None
+                break
+            if provider is not None:
+                break
+            _terminate_stray_pods(args.runpod_api_key, run_tag)
+            if sweep < args.launch_retries:
+                print(f"[1/5] No GPU free (sweep {sweep}); retrying in "
+                      f"{args.launch_retry_delay}s...", flush=True)
+                time.sleep(args.launch_retry_delay)
+
+        if provider is None or instance_id is None:
+            _terminate_stray_pods(args.runpod_api_key, run_tag)
+            print("[joberror] no GPU could be secured for CatBench", flush=True)
+            sys.exit(1)
+        _terminate_stray_pods(args.runpod_api_key, run_tag, keep_id=instance_id)
+
+        t0 = time.time()
         print("[3/5] Bootstrapping...", flush=True)
         if not provider.bootstrap(instance_id, exllamav3_local_dir=None):
             print("[joberror] bootstrap failed", flush=True)
@@ -376,12 +384,9 @@ def main():
             "revision": args.revision,
             "hf_token": args.hf_token,
             "pod_id": instance_id,
-            "runpod_api_key": args.runpod_api_key,
             "keep_pod": bool(args.keep_pod),
-            # Backstop only fires if THIS controller dies without terminating.
-            "backstop_seconds": args.max_runtime + 600,
         }
-        # 0600: it carries both secrets. catbench.py unlinks it after parsing.
+        # 0600: carries HF token. catbench.py unlinks it after parsing.
         provider._upload_bytes(instance_id, json.dumps(cfg).encode("utf-8"),
                                "/root/bq-catbench-config.json", mode=0o600)
         provider._upload_bytes(instance_id, CB_SOURCE.read_bytes(), REMOTE_CB)
@@ -443,12 +448,16 @@ def main():
         print(f"[catbench] done in {elapsed:.0f}s ~ ${cost:.2f}", flush=True)
 
     finally:
-        if not args.keep_pod:
-            print(f"Terminating pod {instance_id}...", flush=True)
-            if not provider.terminate(instance_id):
-                print(f"\n  !! POD {instance_id} MAY STILL BE BILLING !!\n"
-                      f"     https://www.runpod.io/console/pods\n",
-                      file=sys.stderr, flush=True)
+        term_provider = provider or in_flight_provider
+        if instance_id is not None and term_provider is not None:
+            if not args.keep_pod:
+                print(f"Terminating pod {instance_id}...", flush=True)
+                if not term_provider.terminate(instance_id):
+                    print(f"\n  !! POD {instance_id} MAY STILL BE BILLING !!\n"
+                          f"     https://www.runpod.io/console/pods\n",
+                          file=sys.stderr, flush=True)
+        elif provider is None:
+            _terminate_stray_pods(args.runpod_api_key, run_tag)
 
 
 if __name__ == "__main__":

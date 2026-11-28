@@ -1,13 +1,16 @@
 """Tests for the bounded remote poll loop."""
+import pytest
+
 from blockquant import poll
 
 
 class FakeProvider:
-    def __init__(self, running, progress, gone=None, ssh_error=False):
+    def __init__(self, running, progress, gone=None, ssh_error=False, final_tail=None):
         self._running = list(running)
         self._progress = list(progress)
         self._gone = list(gone) if gone is not None else []
         self._ssh_error = ssh_error
+        self._final_tail = final_tail
 
     def pod_is_gone(self, _id):
         # Defaults to "still here" so existing tests keep their old behavior.
@@ -18,9 +21,11 @@ class FakeProvider:
             raise ConnectionError("ssh reset")
         return self._running.pop(0) if self._running else False
 
-    def get_progress(self, _id, lines=30):
+    def get_progress(self, _id, lines=30, raw=False):
         if self._ssh_error:
             raise ConnectionError("ssh reset")
+        if raw and self._final_tail is not None:
+            return self._final_tail
         return self._progress.pop(0) if self._progress else ""
 
 
@@ -122,4 +127,33 @@ def test_done_marker_ends_run_while_process_lingers():
         prov, "pod", poll_interval=1, max_runtime=10_000, stall_timeout=10_000,
         _now=now, _sleep=sleep,
     )
+    assert outcome == "done"
+
+
+@pytest.mark.parametrize("tail", [
+    "[exit] code=137 oom_kills=1 mem_limit=max",
+    "[exit] code=139 oom_kills=0 mem_limit=max",
+    "[fatal] could not write result: disk full",
+    "[joberror] unsupported architecture",
+    "RuntimeError: CUDA out of memory",
+    "torch.cuda.OutOfMemoryError: tried to allocate",
+    "Segmentation fault (core dumped)",
+    "Fatal Python error: Segmentation fault",
+    "Traceback (most recent call last):\n  File 'quant.py'",
+])
+def test_final_outcome_classifies_crash_tails_as_failed(tail):
+    now, sleep = _clock(step=10)
+    prov = FakeProvider(running=[False, False], progress=[], final_tail=tail)
+    outcome = poll.poll_remote(prov, "pod", poll_interval=1, _now=now, _sleep=sleep)
+    assert outcome == "failed"
+
+
+@pytest.mark.parametrize("tail", [
+    "[upload] complete\n[done]\n[exit] code=0 oom_kills=0",
+    "[exit] code=0 oom_kills=0",
+])
+def test_final_outcome_classifies_clean_tails_as_done(tail):
+    now, sleep = _clock(step=10)
+    prov = FakeProvider(running=[False, False], progress=[], final_tail=tail)
+    outcome = poll.poll_remote(prov, "pod", poll_interval=1, _now=now, _sleep=sleep)
     assert outcome == "done"

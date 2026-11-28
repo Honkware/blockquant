@@ -1,9 +1,7 @@
 """Provider abstract base class.
 
-Defines the full surface area that ``blockquant.pipeline`` expects from
-any cloud provider. Methods that don't apply to a given backend (e.g. a
-LocalProvider doesn't need to bootstrap) default to sensible no-ops so
-the pipeline can call them unconditionally without ``hasattr`` checks.
+Defines the surface area that callers expect from any compute provider.
+Optional hooks default to no-ops so callers do not need ``hasattr`` checks.
 """
 from __future__ import annotations
 
@@ -14,9 +12,7 @@ from pathlib import Path
 class Provider(ABC):
     name: str = ""
 
-    # ------------------------------------------------------------------
-    # Lifecycle — every backend must implement these three.
-    # ------------------------------------------------------------------
+    # Lifecycle: every backend must implement these three.
 
     @abstractmethod
     def launch(self, config: dict) -> str:
@@ -36,10 +32,7 @@ class Provider(ABC):
         """
         ...
 
-    # ------------------------------------------------------------------
-    # Optional hooks — defaults are safe no-ops so the pipeline can call
-    # them unconditionally regardless of backend.
-    # ------------------------------------------------------------------
+    # Optional hooks: defaults are safe no-ops regardless of backend.
 
     def wait_for_active(self, instance_id: str) -> dict:
         """Block until the instance is reachable. Default: assume ready."""
@@ -66,9 +59,13 @@ class Provider(ABC):
             f"{self.__class__.__name__} does not support run_pipeline()"
         )
 
-    def get_progress(self, instance_id: str) -> str:
+    def get_progress(self, instance_id: str, lines: int = 15, raw: bool = False) -> str:
         """Return the tail of the remote progress log. Default: empty."""
         return ""
+
+    def pod_is_gone(self, instance_id: str) -> bool:
+        """True when the instance no longer exists or reached a terminal state."""
+        return False
 
     def is_pipeline_running(self, instance_id: str) -> bool:
         """True while the remote pipeline process is alive. Default: False."""
@@ -91,6 +88,5 @@ class Provider(ABC):
         return None
 
     def get_cost_per_hour(self) -> float:
-        """Hourly USD rate for the WHOLE instance — every GPU attached to it,
-        not one card's list price. Billing / cost estimates. Default: 0.0."""
+        """Hourly USD rate for the whole instance (all attached GPUs). Default: 0.0."""
         return 0.0

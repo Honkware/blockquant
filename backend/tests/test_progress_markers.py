@@ -27,7 +27,7 @@ QUANT = ROOT / "src/blockquant/remote/quant.py"
 # marker that does report.
 QUIET = {
     "gpu", "disk", "config", "tokenizer", "preprocess",  # setup, before polling
-    "skip", "sample", "collection",                      # brief, inside a reported phase
+    "skip", "collection",                                # brief, inside a reported phase
 }
 
 
