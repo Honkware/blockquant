@@ -49,6 +49,7 @@ class QuoteRequest(BaseModel):
     variants: list[str] | str = Field(default_factory=lambda: ["4.0"])
     provider: Literal["auto", "colab", "runpod"] = "auto"
     size_gb: float | None = None
+    params_b: float | None = Field(default=None, ge=0.0)
     is_moe: bool | None = None
     sc: bool = False
     sc_lite: bool = False
@@ -123,6 +124,7 @@ class CreateJobRequest(BaseModel):
     gpu_count: int = Field(default=1, ge=1, le=8)
     min_vram: int = Field(default=24, ge=8, le=192)
     size_gb: float = Field(default=0.0, ge=0.0)
+    params_b: float | None = Field(default=None, ge=0.0)
     is_moe: bool = False
     kl_eval: bool | None = None
     kl_rows: int = Field(default=40, ge=1, le=200)
@@ -231,3 +233,20 @@ class SettingsPatch(BaseModel):
     reminder_interval_hours: int | None = Field(default=None, ge=1, le=168)
     kl_eval: bool | None = None
     kl_split: bool | None = None
+
+
+class EnrollColabAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=120)
+    refresh_token: str = Field(min_length=1)
+    access_token: str | None = None
+    token_expiry: float | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
+    email: str | None = None
+    tier: Literal["pro", "pro_plus", "enterprise", "unknown"] = "pro"
+    cu_balance: float | None = Field(default=None, ge=0.0)
+    cu_burn_rate: float | None = Field(default=None, ge=0.0)
+    max_concurrency: int = Field(default=1, ge=1, le=8)
+

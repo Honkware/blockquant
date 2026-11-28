@@ -5,6 +5,8 @@ import argparse
 import json
 import os
 import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -32,6 +34,7 @@ def _build_parser() -> argparse.ArgumentParser:
     qt.add_argument("--variants", default="4.0")
     qt.add_argument("--provider", default="auto", choices=["auto", "colab", "runpod"])
     qt.add_argument("--size-gb", type=float, default=None)
+    qt.add_argument("--params-b", type=float, default=None)
     qt.add_argument("--sc", action="store_true")
     qt.add_argument("--sc-lite", action="store_true")
     qt.add_argument("--gpu-count", type=int, default=1)
@@ -96,11 +99,30 @@ def _build_parser() -> argparse.ArgumentParser:
     st_set.add_argument("--max-variants", type=int, default=None)
 
     colab = sub.add_parser("colab", help="Manage enrolled Google Colab OAuth accounts")
+    colab.add_argument("--local", action="store_true", help="Operate directly on local SQLite DB")
+    colab.add_argument("--db-path", default=None, help="Path to local SQLite DB (implies --local)")
+    colab.add_argument("--secret-key", default=None, help="Override BLOCKQUANT_SECRET_KEY in local mode")
     colab_sub = colab.add_subparsers(dest="colab_cmd", required=True)
-    colab_sub.add_parser("add-account")
-    colab_sub.add_parser("list-accounts")
-    cr = colab_sub.add_parser("remove-account")
-    cr.add_argument("account_id", nargs="?")
+
+    ca = colab_sub.add_parser("add-account", help="Enroll a Colab OAuth account or start OAuth flow")
+    ca.add_argument("--label", required=True)
+    ca.add_argument("--refresh-token", default=None)
+    ca.add_argument("--refresh-token-stdin", action="store_true")
+    ca.add_argument("--access-token", default=None)
+    ca.add_argument("--client-id", default=None)
+    ca.add_argument("--client-secret", default=None)
+    ca.add_argument("--email", default=None)
+    ca.add_argument("--tier", default="pro", choices=["pro", "pro_plus", "enterprise", "unknown"])
+    ca.add_argument("--cu-balance", type=float, default=None)
+    ca.add_argument("--max-concurrency", type=int, default=1)
+    ca.add_argument("--oauth-start", action="store_true", help="Request server OAuth start URL instead of sending a refresh token")
+
+    cl = colab_sub.add_parser("list-accounts", help="List enrolled Colab accounts (sanitized)")
+    cl.add_argument("--include-disabled", action="store_true", default=True)
+    cl.add_argument("--active-only", action="store_true")
+
+    cr = colab_sub.add_parser("remove-account", help="Remove an enrolled Colab account")
+    cr.add_argument("account_id")
     return parser
 
 
@@ -121,16 +143,74 @@ def _emit(data: Any, *, as_json: bool) -> None:
         print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
+def _resolve_refresh_token(args: argparse.Namespace) -> str:
+    if getattr(args, "refresh_token_stdin", False):
+        return sys.stdin.read().strip()
+    tok = (getattr(args, "refresh_token", None) or "").strip()
+    if tok:
+        return tok
+    return (os.environ.get("COLAB_REFRESH_TOKEN") or "").strip()
+
+
+def _run_colab_local(args: argparse.Namespace) -> int:
+    from blockquant.db import Database
+    from blockquant.providers.colab.pool import ColabAccountPool, SecretKeyError
+
+    resolved_db = (
+        args.db_path
+        or os.environ.get("BLOCKQUANT_DB_PATH")
+        or str(Path(tempfile.gettempdir()) / "blockquant-control-plane.db")
+    )
+    db = Database(resolved_db)
+    pool = ColabAccountPool(db=db, secret_key=args.secret_key)
+    try:
+        if args.colab_cmd == "list-accounts":
+            include_disabled = not bool(args.active_only)
+            _emit({"accounts": pool.list_accounts(include_disabled=include_disabled)}, as_json=args.as_json)
+            return 0
+        if args.colab_cmd == "add-account":
+            if args.oauth_start:
+                print("--oauth-start requires remote control-plane API mode", file=sys.stderr)
+                return 2
+            refresh_tok = _resolve_refresh_token(args)
+            if not refresh_tok:
+                print("Missing refresh token (pass --refresh-token, --refresh-token-stdin, or COLAB_REFRESH_TOKEN)", file=sys.stderr)
+                return 2
+            acc = pool.enroll_account(
+                label=args.label,
+                refresh_token=refresh_tok,
+                access_token=args.access_token,
+                client_id=args.client_id,
+                client_secret=args.client_secret,
+                email=args.email,
+                tier=args.tier,
+                cu_balance=args.cu_balance,
+                max_concurrency=args.max_concurrency,
+            )
+            _emit(acc, as_json=args.as_json)
+            return 0
+        if args.colab_cmd == "remove-account":
+            deleted = pool.remove_account(args.account_id)
+            if not deleted:
+                print(f"Colab account {args.account_id!r} not found", file=sys.stderr)
+                return 1
+            _emit({"deleted": True, "id": args.account_id}, as_json=args.as_json)
+            return 0
+        return 2
+    except (SecretKeyError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        pool.close()
+        db.close()
+
+
 def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "colab":
-        print(
-            "Colab account pool commands are implemented in the Colab backend milestone (PR 3).",
-            file=sys.stderr,
-        )
-        return 2
+    if args.command == "colab" and (args.local or args.db_path):
+        return _run_colab_local(args)
 
     owns_client = client is None
     http = client or httpx.Client(base_url=args.url.rstrip("/"), timeout=30.0)
@@ -163,7 +243,64 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             }
             if args.size_gb is not None:
                 body["size_gb"] = args.size_gb
+            if args.params_b is not None:
+                body["params_b"] = args.params_b
             resp = http.post("/api/v1/quote", headers=_auth_header(api_tok), json=body)
+        elif args.command == "colab":
+            if args.colab_cmd == "list-accounts":
+                include_disabled = "false" if args.active_only else "true"
+                resp = http.get(
+                    "/api/v1/colab/accounts",
+                    headers=_auth_header(admin_tok),
+                    params={"include_disabled": include_disabled},
+                )
+            elif args.colab_cmd == "add-account":
+                if args.oauth_start:
+                    resp = http.get(
+                        "/auth/colab/start",
+                        headers=_auth_header(admin_tok),
+                        params={
+                            "label": args.label,
+                            "tier": args.tier,
+                            "max_concurrency": args.max_concurrency,
+                        },
+                    )
+                else:
+                    refresh_tok = _resolve_refresh_token(args)
+                    if not refresh_tok:
+                        print(
+                            "Missing refresh token (pass --refresh-token, --refresh-token-stdin, COLAB_REFRESH_TOKEN, or --oauth-start)",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    payload: dict[str, Any] = {
+                        "label": args.label,
+                        "refresh_token": refresh_tok,
+                        "tier": args.tier,
+                        "max_concurrency": args.max_concurrency,
+                    }
+                    if args.access_token:
+                        payload["access_token"] = args.access_token
+                    if args.client_id:
+                        payload["client_id"] = args.client_id
+                    if args.client_secret:
+                        payload["client_secret"] = args.client_secret
+                    if args.email:
+                        payload["email"] = args.email
+                    if args.cu_balance is not None:
+                        payload["cu_balance"] = args.cu_balance
+                    resp = http.post(
+                        "/api/v1/colab/accounts",
+                        headers=_auth_header(admin_tok),
+                        json=payload,
+                    )
+            elif args.colab_cmd == "remove-account":
+                resp = http.delete(
+                    f"/api/v1/colab/accounts/{args.account_id}",
+                    headers=_auth_header(admin_tok),
+                )
+            else:
+                parser.error(f"Unknown colab subcommand: {args.colab_cmd}")
         elif args.command == "jobs":
             if args.jobs_cmd == "list":
                 params: dict[str, Any] = {"limit": args.limit}
