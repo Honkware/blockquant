@@ -1,0 +1,172 @@
+"""Unit tests for the SQLite WAL persistence layer (blockquant.db)."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+
+import pytest
+
+from blockquant.db import DEFAULT_SETTINGS, Database
+
+
+def test_file_backed_database_enables_wal_foreign_keys_and_busy_timeout(tmp_path):
+    db = Database(tmp_path / "state.db")
+    try:
+        assert str(db.pragma("journal_mode")).lower() == "wal"
+        assert db.pragma("foreign_keys") == 1
+        assert db.pragma("busy_timeout") == 5000
+
+        # Foreign-key enforcement rejects orphan job_runs.
+        with pytest.raises(sqlite3.IntegrityError):
+            db.create_run({"job_id": "nonexistent-job", "provider": "runpod"})
+    finally:
+        db.close()
+
+
+def test_job_crud_metadata_patch_and_stale_filter():
+    db = Database(":memory:")
+    try:
+        j1 = db.create_job(
+            {
+                "id": "job-old",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "status": "pending_approval",
+                "requester_id": "u1",
+                "created_at": 1000.0,
+            }
+        )
+        db.create_job(
+            {
+                "id": "job-fresh",
+                "model_id": "mistralai/Mistral-7B-Instruct-v0.3",
+                "status": "pending_approval",
+                "requester_id": "u2",
+                "created_at": 30_000.0,
+            }
+        )
+        assert j1["status"] == "pending_approval"
+
+        stale_jobs, total = db.list_jobs(stale=True, stale_older_than_s=21600.0, remind_every_s=43200.0, now=35_000.0)
+        assert total == 1
+        assert [j["id"] for j in stale_jobs] == ["job-old"]
+
+        # Patch metadata including reminded_at -> indexed reminded_at column updates and suppresses reminder.
+        patched = db.patch_job_metadata("job-old", {"channel_id": "ch-1", "reminded_at": 34_000.0})
+        assert patched["metadata"]["channel_id"] == "ch-1"
+        assert patched["reminded_at"] == 34_000.0
+
+        stale_after, _ = db.list_jobs(stale=True, stale_older_than_s=21600.0, remind_every_s=43200.0, now=35_000.0)
+        assert stale_after == []
+
+        # Once reminder interval passes, both old and now-aged fresh jobs appear oldest-first.
+        stale_again, _ = db.list_jobs(stale=True, stale_older_than_s=21600.0, remind_every_s=43200.0, now=80_000.0)
+        assert [j["id"] for j in stale_again] == ["job-old", "job-fresh"]
+    finally:
+        db.close()
+
+
+def test_atomic_status_transition_prevents_concurrent_double_approval(tmp_path):
+    db = Database(tmp_path / "race.db")
+    try:
+        db.create_job(
+            {
+                "id": "job-race",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "status": "pending_approval",
+            }
+        )
+        barrier = threading.Barrier(4)
+        outcomes: list[bool] = []
+        lock = threading.Lock()
+
+        def _approve(who: str):
+            barrier.wait()
+            ok, _ = db.transition_job_status(
+                "job-race",
+                {"pending_approval"},
+                "queued",
+                approved_by=who,
+            )
+            with lock:
+                outcomes.append(ok)
+
+        threads = [threading.Thread(target=_approve, args=(f"admin-{i}",)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert outcomes.count(True) == 1
+        assert outcomes.count(False) == 3
+        assert db.get_job("job-race")["status"] == "queued"
+    finally:
+        db.close()
+
+
+def test_run_events_append_and_after_id_cursor_replay():
+    db = Database(":memory:")
+    try:
+        db.create_job({"id": "job-ev", "model_id": "Qwen/Qwen2.5-7B-Instruct", "status": "running"})
+        run = db.create_run({"id": "run-1", "job_id": "job-ev", "provider": "runpod", "status": "running"})
+        e1 = db.append_event("job-ev", "progress", {"pct": 10}, run_id=run["id"], stage="quantize")
+        e2 = db.append_event("job-ev", "progress", {"pct": 50}, run_id=run["id"], stage="quantize")
+        e3 = db.append_event("job-ev", "status", {"status": "completed"}, run_id=run["id"], stage="done")
+        assert e1["id"] < e2["id"] < e3["id"]
+
+        all_ev = db.list_events("job-ev")
+        assert [e["id"] for e in all_ev] == [e1["id"], e2["id"], e3["id"]]
+
+        tail = db.list_events("job-ev", after_id=e1["id"])
+        assert [e["id"] for e in tail] == [e2["id"], e3["id"]]
+        assert db.list_events("job-ev", after_id=e3["id"]) == []
+    finally:
+        db.close()
+
+
+def test_leases_contention_ttl_expiry_renewal_and_release():
+    db = Database(":memory:")
+    try:
+        assert db.acquire_lease("quanter:u1", "job-1", "quanter", ttl_s=60.0, now=100.0) is True
+        assert db.acquire_lease("quanter:u1", "job-2", "quanter", ttl_s=60.0, now=110.0) is False
+        # Same owner refreshes cleanly.
+        assert db.acquire_lease("quanter:u1", "job-1", "quanter", ttl_s=60.0, now=120.0) is True
+        assert db.renew_lease("quanter:u1", "job-2", ttl_s=60.0, now=130.0) is False
+        assert db.renew_lease("quanter:u1", "job-1", ttl_s=60.0, now=130.0) is True
+        assert db.get_lease("quanter:u1", now=185.0)["owner_id"] == "job-1"
+
+        # After expiry, another owner can acquire.
+        assert db.get_lease("quanter:u1", now=200.0) is None
+        assert db.acquire_lease("quanter:u1", "job-2", "quanter", ttl_s=30.0, now=200.0) is True
+        assert db.release_lease("quanter:u1", owner_id="job-1") is False
+        assert db.release_lease("quanter:u1", owner_id="job-2") is True
+        assert db.get_lease("quanter:u1", now=205.0) is None
+    finally:
+        db.close()
+
+
+def test_settings_and_provider_accounts_crud():
+    db = Database(":memory:")
+    try:
+        assert db.get_settings() == DEFAULT_SETTINGS
+        updated = db.patch_settings({"paused": True, "max_variants": 8})
+        assert updated["paused"] is True
+        assert updated["max_variants"] == 8
+        assert updated["default_provider"] == "auto"
+
+        acc = db.upsert_provider_account(
+            {
+                "id": "acc-1",
+                "provider": "colab",
+                "label": "primary",
+                "email": "ops@example.com",
+                "tier": "pro_plus",
+                "encrypted_credentials": "ciphertext",
+                "cu_balance": 100.0,
+            }
+        )
+        assert acc["label"] == "primary"
+        assert len(db.list_provider_accounts("colab")) == 1
+        assert db.delete_provider_account("acc-1") is True
+        assert db.get_provider_account("acc-1") is None
+    finally:
+        db.close()
