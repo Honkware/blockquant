@@ -30,6 +30,7 @@ class _FakeControlBackend(ComputeBackend):
     def __init__(self, balance: float = 25.0):
         self.balance = balance
         self.terminated: list[str] = []
+        self.provisioned: list[ComputeSpec] = []
 
     def capabilities(self) -> BackendCapabilities:
         return BackendCapabilities(
@@ -65,6 +66,7 @@ class _FakeControlBackend(ComputeBackend):
         ]
 
     def provision(self, spec: ComputeSpec) -> InstanceHandle:
+        self.provisioned.append(spec)
         return InstanceHandle(backend="runpod", instance_id="pod-fake-1", gpu_type="NVIDIA GeForce RTX 4090", vram_gb=24, cost_per_hour=0.59)
 
     def wait_ready(self, handle: InstanceHandle, timeout_s: int = 600) -> InstanceHandle:
@@ -468,3 +470,442 @@ async def test_sse_events_last_event_id_replay_live_push_and_terminal_close():
     assert data_events[-1]["payload"]["status"] == "completed"
     # Keepalive ping fired during the 80ms gap with 50ms keepalive.
     assert any(line == ": ping" for line in raw_lines)
+
+
+def test_forged_and_partial_client_quotes_cannot_bypass_routing_or_spend_ack():
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        # 1. Forged quote claiming colab is eligible and routed to runpod without spend ack.
+        forged_colab = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen3-8B",
+                "variants": ["4.0"],
+                "provider": "colab",
+                "auto_start": True,
+                "ack_runpod_spend": False,
+                "quote": {
+                    "eligible": True,
+                    "provider_selected": "runpod",
+                    "requires_runpod_spend_ack": False,
+                },
+            },
+        )
+        assert forged_colab.status_code == 503
+        assert backend.provisioned == []
+
+        # 2. Partial quote on provider=auto with auto_start=True must still require RunPod spend ack.
+        partial_auto = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen3-8B",
+                "variants": ["4.0"],
+                "provider": "auto",
+                "auto_start": True,
+                "ack_runpod_spend": False,
+                "quote": {"gpu_type": "NVIDIA GeForce RTX 4090"},
+            },
+        )
+        assert partial_auto.status_code == 409
+        assert backend.provisioned == []
+
+        # 3. Same partial quote on pending job must still require spend ack on /approve.
+        pending = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen3-8B",
+                "variants": ["4.0"],
+                "provider": "auto",
+                "auto_start": False,
+                "quote": {"gpu_type": "NVIDIA GeForce RTX 4090"},
+            },
+        )
+        assert pending.status_code == 201
+        pending_id = pending.json()["id"]
+        assert pending.json()["quote"]["requires_runpod_spend_ack"] is True
+        approve_no_ack = client.post(
+            f"/api/v1/jobs/{pending_id}/approve",
+            headers=_auth("adm-tok"),
+            json={"ack_runpod_spend": False},
+        )
+        assert approve_no_ack.status_code == 409
+        assert backend.provisioned == []
+
+        # 4. Defense in depth: even a corrupted DB row with provider_requested='colab'
+        # and provider_selected='runpod' can never execute on RunPod.
+        app.state.db.create_job(
+            {
+                "id": "corrupt-colab",
+                "model_id": "Qwen/Qwen3-8B",
+                "status": "queued",
+                "provider_requested": "colab",
+                "provider_selected": "runpod",
+                "config": {"variants": ["4.0"]},
+                "quote": {"eligible": True, "provider_selected": "runpod"},
+            }
+        )
+        app.state.executor.start_job("corrupt-colab")
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+        corrupt = app.state.db.get_job("corrupt-colab")
+        assert corrupt is not None and corrupt["status"] == "failed"
+        assert backend.provisioned == []
+
+
+def test_auto_codebook_resolved_for_dense_and_moe_jobs():
+    backend = _FakeControlBackend()
+    dispatched_configs: list[dict[str, Any]] = []
+
+    def _capturing_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                dispatched_configs.append(dict(spec.runner_config))
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                return RunOutcome(status="complete", handle=h, result={"status": "complete", "outputs": []})
+
+        return _Runner()
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_capturing_factory,
+    )
+    with TestClient(app) as client:
+        r_dense = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "codebook": "auto",
+                "is_moe": False,
+                "auto_start": True,
+            },
+        )
+        assert r_dense.status_code == 201
+        assert r_dense.json()["config"]["codebook"] == "mul1"
+
+        r_moe = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen3-30B-A3B",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "codebook": "auto",
+                "is_moe": True,
+                "auto_start": True,
+            },
+        )
+        assert r_moe.status_code == 201
+        assert r_moe.json()["config"]["codebook"] == "mcg"
+
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+    assert sorted(c["codebook"] for c in dispatched_configs) == ["mcg", "mul1"]
+
+
+def test_stop_while_queued_leaves_zero_active_runs_and_no_bogus_running_event():
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    db = app.state.db
+    executor = app.state.executor
+
+    worker_reached = threading.Event()
+    release_worker = threading.Event()
+    orig_transition = db.transition_job_status
+
+    def _delayed_transition(job_id, expected_statuses, new_status, **extra):
+        if new_status == "running":
+            worker_reached.set()
+            release_worker.wait(timeout=5.0)
+        return orig_transition(job_id, expected_statuses, new_status, **extra)
+
+    db.transition_job_status = _delayed_transition
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "auto_start": True,
+            },
+        )
+        assert created.status_code == 201
+        job_id = created.json()["id"]
+        assert worker_reached.wait(timeout=5.0)
+
+        stopped = client.post(
+            f"/api/v1/jobs/{job_id}/stop",
+            headers=_auth("api-tok"),
+            json={"stopped_by": "admin", "reason": "stopped while queued"},
+        )
+        assert stopped.status_code == 200
+        assert stopped.json()["job"]["status"] == "stopped"
+
+        release_worker.set()
+        executor.wait_for_idle(timeout_s=5.0)
+
+        assert db.count_active_runs() == 0
+        assert db.list_runs(job_id) == []
+        events = db.list_events(job_id)
+        status_sequence = [ev["payload"].get("status") for ev in events if ev["kind"] == "status"]
+        assert "running" not in status_sequence
+        assert status_sequence[-1] == "stopped"
+        assert backend.provisioned == []
+
+
+def test_on_handle_after_stop_preserves_stopped_run_status():
+    backend = _FakeControlBackend()
+    in_provision = threading.Event()
+    finish_provision = threading.Event()
+
+    def _racy_runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                in_provision.set()
+                finish_provision.wait(timeout=5.0)
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                return RunOutcome(status="cancelled", handle=h)
+
+        return _Runner()
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_racy_runner_factory,
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "auto_start": True,
+            },
+        )
+        job_id = created.json()["id"]
+        assert in_provision.wait(timeout=5.0)
+        assert client.post(f"/api/v1/jobs/{job_id}/stop", headers=_auth("api-tok"), json={"reason": "abort"}).status_code == 200
+        finish_provision.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        assert app.state.db.count_active_runs() == 0
+        runs = app.state.db.list_runs(job_id)
+        assert len(runs) == 1
+        assert runs[0]["status"] == "stopped"
+        assert runs[0]["instance_id"] == "pod-fake-1"
+
+
+def test_executor_populates_compute_spec_price_cap_and_fallback_gpus():
+    class _TwoGpuBackend(_FakeControlBackend):
+        def list_gpu_types(self, gpu_count: int = 1) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "NVIDIA GeForce RTX 4090",
+                    "displayName": "RTX 4090",
+                    "memoryInGb": 24,
+                    "communityPrice": 0.59,
+                    "securePrice": 0.69,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+                {
+                    "id": "NVIDIA A40",
+                    "displayName": "A40",
+                    "memoryInGb": 48,
+                    "communityPrice": 0.40,
+                    "securePrice": 0.47,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+            ]
+
+    backend = _TwoGpuBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "size_gb": 15.2,
+                "auto_start": True,
+            },
+        )
+        assert created.status_code == 201
+        quote = created.json()["quote"]
+        assert quote["gpu_type"] is not None
+        assert quote["fallback_gpu_type"] is not None
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+    assert len(backend.provisioned) == 1
+    spec = backend.provisioned[0]
+    assert spec.max_price_per_hour is not None and spec.max_price_per_hour > 0
+    expected_ids = list(dict.fromkeys(g for g in (quote["gpu_type"], quote["fallback_gpu_type"]) if g))
+    assert spec.metadata.get("gpu_type_ids") == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_sse_drains_terminal_event_across_replay_window_and_atomic_deny_cancel():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={},
+        sse_keepalive_s=0.05,
+    )
+    db = app.state.db
+    executor = app.state.executor
+
+    # (a) Job completes right between db.list_events() and db.get_job() in _stream_job_events.
+    db.create_job({"id": "job-race", "model_id": "Qwen/Qwen2.5-7B-Instruct", "status": "running"})
+    executor.emit_and_persist("job-race", "progress", {"pct": 50}, stage="quantize")
+
+    orig_list_events = db.list_events
+    triggered = {"done": False}
+
+    def _racy_list_events(job_id: str, *, after_id: int = 0, limit: int = 1000):
+        rows = orig_list_events(job_id, after_id=after_id, limit=limit)
+        if job_id == "job-race" and not triggered["done"]:
+            triggered["done"] = True
+            executor.update_status_atomic("job-race", status="completed", stage="done")
+        return rows
+
+    db.list_events = _racy_list_events
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with client.stream("GET", "/api/v1/jobs/job-race/events", headers=_auth("api-tok")) as resp:
+            assert resp.status_code == 200
+            raw_lines = [line async for line in resp.aiter_lines()]
+
+    db.list_events = orig_list_events
+    events = [json.loads(line[6:]) for line in raw_lines if line.startswith("data: ")]
+    assert [e["kind"] for e in events] == ["progress", "status"]
+    assert events[-1]["payload"]["status"] == "completed"
+
+    # (b) Atomic deny_job and cancel_job deliver terminal SSE events cleanly.
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r_deny_job = await client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "provider": "runpod"},
+        )
+        deny_id = r_deny_job.json()["id"]
+        assert (await client.post(f"/api/v1/jobs/{deny_id}/deny", headers=_auth("adm-tok"), json={"reason": "no"})).status_code == 200
+        async with client.stream("GET", f"/api/v1/jobs/{deny_id}/events", headers=_auth("api-tok")) as resp:
+            deny_lines = [line async for line in resp.aiter_lines()]
+        deny_events = [json.loads(line[6:]) for line in deny_lines if line.startswith("data: ")]
+        assert deny_events[-1]["payload"]["status"] == "rejected"
+
+        r_cancel_job = await client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "provider": "runpod"},
+        )
+        cancel_id = r_cancel_job.json()["id"]
+        assert (await client.post(f"/api/v1/jobs/{cancel_id}/cancel", headers=_auth("api-tok"), json={"reason": "changed mind"})).status_code == 200
+        async with client.stream("GET", f"/api/v1/jobs/{cancel_id}/events", headers=_auth("api-tok")) as resp:
+            cancel_lines = [line async for line in resp.aiter_lines()]
+        cancel_events = [json.loads(line[6:]) for line in cancel_lines if line.startswith("data: ")]
+        assert cancel_events[-1]["payload"]["status"] == "cancelled"
+
+
+def test_health_handles_backend_quota_status_exception():
+    class _BrokenQuotaBackend(_FakeControlBackend):
+        def quota_status(self) -> QuotaStatus:
+            raise RuntimeError("upstream down with secret_token_xyz")
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _BrokenQuotaBackend()},
+    )
+    with TestClient(app) as client:
+        r_anon = client.get("/api/v1/health")
+        assert r_anon.status_code == 200
+        rp_anon = r_anon.json()["providers"]["runpod"]
+        assert rp_anon["available"] is False
+        assert rp_anon["balance"] is None
+        assert "secret_token_xyz" not in json.dumps(rp_anon)
+
+        r_admin = client.get("/api/v1/health", headers=_auth("adm-tok"))
+        assert r_admin.status_code == 200
+        rp_admin = r_admin.json()["providers"]["runpod"]
+        assert rp_admin["available"] is False
+        assert rp_admin["details"]["configured"] is True
+        assert "upstream down" in rp_admin["details"]["error"]
+
+
+def test_settings_max_variants_rejects_above_12_and_quote_preflight_fallback(monkeypatch):
+    import api.routes_jobs as routes_jobs
+
+    called = []
+
+    def _fake_preflight(model_id, **kw):
+        called.append(model_id)
+        return {"model_id": model_id, "size_gb": 15.2, "is_moe": False, "has_vision": False}
+
+    monkeypatch.setattr(routes_jobs, "preflight_model", _fake_preflight)
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+    )
+    with TestClient(app) as client:
+        assert (
+            client.patch(
+                "/api/v1/settings",
+                headers=_auth("adm-tok"),
+                json={"max_variants": 13},
+            ).status_code
+            == 422
+        )
+        q = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "provider": "runpod"},
+        )
+        assert q.status_code == 200
+        assert called == ["Qwen/Qwen2.5-7B-Instruct"]
+        assert q.json()["gpu_type"] == "NVIDIA GeForce RTX 4090"
+
