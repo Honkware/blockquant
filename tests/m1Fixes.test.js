@@ -147,3 +147,43 @@ describe('recoverJobs donor handle isolation', () => {
     expect(resumed[0].resumeFrom.has('6.0')).toBe(false);
   });
 });
+
+describe('safe Discord description truncation', () => {
+  it('caps catbench gallery list at 3900 chars without splitting backticks', async () => {
+    const { formatGalleryList } = await import('../src/commands/catbench.js');
+    const names = Array.from(
+      { length: 200 },
+      (_, i) => `\`Super-Long-CatBench-Model-Name-${String(i).padStart(3, '0')}-Instruct-FP8-256B\``
+    );
+    const out = formatGalleryList(names, 3900);
+    expect(out.length).toBeLessThanOrEqual(3900);
+    expect((out.match(/`/g) || []).length % 2).toBe(0);
+    expect(out).toMatch(/\.\.\.and \d+ more$/);
+  });
+
+  it('caps info joinLinesCapped at 3900 chars including trailer', async () => {
+    const { joinLinesCapped } = await import('../src/commands/info.js');
+    const lines = Array.from(
+      { length: 200 },
+      (_, i) => `\`Honkware/M-${String(i).padStart(3, '0')}-${'a'.repeat(41)}\` · 4.0 bpw · started <t:1795901465:R>`
+    );
+    const out = joinLinesCapped(lines, 3900);
+    expect(out.length).toBeLessThanOrEqual(3900);
+    expect((out.match(/`/g) || []).length % 2).toBe(0);
+    expect(out).toMatch(/\n\.\.\.and \d+ more$/);
+  });
+
+  it('caps quants formatCapped at 3900 chars including trailer without splitting links', async () => {
+    const { formatCapped } = await import('../src/commands/quants.js');
+    const items = Array.from({ length: 200 }, (_, i) => ({
+      id: `Honkware/M-${String(i).padStart(3, '0')}-xxxxxxxxxxxxxxxx`,
+      bpw: 4,
+      kind: 'SC',
+    }));
+    const out = formatCapped(items, 3900);
+    expect(out.length).toBeLessThanOrEqual(3900);
+    expect((out.match(/`/g) || []).length % 2).toBe(0);
+    expect(out).toMatch(/\n\.\.\.and \d+ more$/);
+  });
+});
+

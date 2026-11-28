@@ -366,3 +366,127 @@ def test_run_runpod_job_is_moe_reads_subfolder(monkeypatch, tmp_path):
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_dl)
     assert rj._default_codebook("org/multi", "tok", subfolder="BF16") == "mcg"
     assert seen_filename["name"] == "BF16/config.json"
+
+
+def test_measured_all_rejects_empty_members_and_malformed_results(tmp_path):
+    ns = _lift(QUANT, ("_rfn_count", "_measured_all"), {"json": json, "Path": Path})
+    rfn = tmp_path / "rfn.json"
+    measure = tmp_path / "measure.json"
+    rfn.write_text(json.dumps({"results": [{"key": f"layer.{i}"} for i in range(6)]}), encoding="utf-8")
+
+    # Empty members must count as 0, not 1.
+    measure.write_text(json.dumps({
+        "results": [
+            {"key": "group.0", "members": [f"layer.{i}" for i in range(5)]},
+            {"key": "empty", "members": []},
+        ]
+    }), encoding="utf-8")
+    assert ns["_measured_all"](measure, rfn) is False
+
+    # Non-list results and non-list members must return False without raising.
+    for payload in (
+        {"results": "123456"},
+        {"results": 123},
+        {"results": [{"key": "group.0", "members": 42}]},
+        {"results": ["not-a-dict"] * 6},
+    ):
+        measure.write_text(json.dumps(payload), encoding="utf-8")
+        assert ns["_measured_all"](measure, rfn) is False
+
+
+def test_publish_quant_coerces_float_bits_on_integer_bpw_and_null_vision_bits(monkeypatch, tmp_path):
+    pub = _load_module("publish_quant_mod_types", ROOT / "scripts/publish_quant.py")
+    cfg_file = tmp_path / "config.json"
+    hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = lambda *a, **k: str(cfg_file)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+
+    # Float 4.0 on integer bitrate 4.0 must still be coerced to int 4.
+    cfg_file.write_text(json.dumps({"quantization_config": {"bits": 4.0, "bits_per_weight": 4.0}}))
+    raw = pub._coerced_config_bytes("org/M-exl3-4.0bpw", "4.0", "tok")
+    assert raw is not None
+    qc = json.loads(raw)["quantization_config"]
+    assert type(qc["bits"]) is int and qc["bits"] == 4
+    assert type(qc["bits_per_weight"]) is float and qc["bits_per_weight"] == 4.0
+
+    # Int bits_per_weight must also be coerced to float.
+    cfg_file.write_text(json.dumps({"quantization_config": {"bits": 4, "bits_per_weight": 4}}))
+    raw_bpw = pub._coerced_config_bytes("org/M-exl3-4.0bpw", "4.0", "tok")
+    assert raw_bpw is not None
+    assert type(json.loads(raw_bpw)["quantization_config"]["bits_per_weight"]) is float
+
+    # Exact int + float matching returns None (no-op).
+    cfg_file.write_text(json.dumps({"quantization_config": {"bits": 4, "bits_per_weight": 4.0}}))
+    assert pub._coerced_config_bytes("org/M-exl3-4.0bpw", "4.0", "tok") is None
+
+    # Explicit null vision_bits in config.json must fall back to blockquant.json.
+    monkeypatch.setattr(
+        pub,
+        "_repo_metadata",
+        lambda repo_id, tok: (
+            {"vision_bits": None, "codebook": "mul1"},
+            {"quant": {"vision_bits": 6, "codebook": "mul1"}},
+        ),
+    )
+    monkeypatch.setattr(pub, "_real_size_gb", lambda api, repo_id: 5.0)
+    rows = pub._quant_rows(
+        api=MagicMock(),
+        repos=[{"variant": "4.0", "repo_id": "org/M-exl3-4.0bpw"}],
+        head_bits=6,
+        codebook="mul1",
+        cal_rows=250,
+        token="tok",
+    )
+    assert rows[0]["vision_bits"] == 6
+
+
+def test_preflight_token_can_write_validates_scoped_entity_and_org():
+    preflight = _load_module("preflight_mod_scope", REPO / "scripts/preflight.py")
+
+    def _fg(scoped, global_perms=None):
+        return {
+            "auth": {
+                "accessToken": {
+                    "role": "fineGrained",
+                    "fineGrained": {"global": global_perms or [], "scoped": scoped},
+                }
+            }
+        }
+
+    # Single-repo scope cannot create new quant repos.
+    ok, _ = preflight.token_can_write(
+        _fg([{"entity": {"type": "model", "name": "other/one-repo"}, "permissions": ["repo.write"]}]),
+        target_org="my-org",
+    )
+    assert ok is False
+
+    # Different org scope must fail for target_org.
+    ok, _ = preflight.token_can_write(
+        _fg([{"entity": {"type": "org", "name": "unrelated-org"}, "permissions": ["repo.write"]}]),
+        target_org="my-org",
+    )
+    assert ok is False
+
+    # Matching org scope (case-insensitive) passes.
+    ok, err = preflight.token_can_write(
+        _fg([{"entity": {"type": "org", "name": "My-Org"}, "permissions": ["repo.write"]}]),
+        target_org="my-org",
+    )
+    assert ok is True and err is None
+
+    # Global repo.write still passes regardless of target_org.
+    ok, err = preflight.token_can_write(_fg([], global_perms=["repo.write"]), target_org="my-org")
+    assert ok is True and err is None
+
+
+def test_pricing_lookup_normalizes_cloud_type_case():
+    from blockquant.providers.runpod.pricing import lookup_live_price
+
+    sdk = MagicMock()
+    sdk.get_gpu.return_value = {"securePrice": None, "communityPrice": 1.11}
+    assert lookup_live_price(sdk, "key", "NVIDIA H100 80GB HBM3", "secure") is None
+
+    sdk.get_gpu.return_value = {"securePrice": 2.22, "communityPrice": None}
+    assert lookup_live_price(sdk, "key", "NVIDIA H100 80GB HBM3", "community") is None
+    assert lookup_live_price(sdk, "key", "NVIDIA H100 80GB HBM3", "all") == 2.22
+

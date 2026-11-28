@@ -28,9 +28,10 @@ def lookup_live_price(runpod_sdk, api_key: str, gpu_type: str, cloud_type: str) 
     gpu = runpod_sdk.get_gpu(gpu_type)
     if not gpu:
         return None
-    if cloud_type == "SECURE":
+    ct = (cloud_type or "ALL").strip().upper()
+    if ct == "SECURE":
         price = gpu.get("securePrice")
-    elif cloud_type == "COMMUNITY":
+    elif ct == "COMMUNITY":
         price = gpu.get("communityPrice")
     else:
         price = gpu.get("communityPrice") or gpu.get("securePrice")

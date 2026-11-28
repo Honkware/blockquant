@@ -8,15 +8,18 @@ import { activeLines, historyLines, liveControllers } from '../services/jobView.
 
 const reply = (interaction, embed) => interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
 
-function joinLinesCapped(lines, maxChars = 3900) {
+export function joinLinesCapped(lines, maxChars = 3900) {
+  const full = lines.join('\n');
+  if (full.length <= maxChars) return full;
   const out = [];
   let len = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const next = len ? len + 1 + line.length : line.length;
-    if (next > maxChars) {
-      const remaining = lines.length - i;
-      out.push(`...and ${remaining} more`);
+    const afterRemaining = lines.length - (i + 1);
+    const reserve = afterRemaining > 0 ? 1 + `...and ${afterRemaining} more`.length : 0;
+    if (next + reserve > maxChars) {
+      out.push(`...and ${lines.length - i} more`);
       break;
     }
     out.push(line);

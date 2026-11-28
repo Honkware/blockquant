@@ -971,3 +971,38 @@ def test_run_resets_cached_endpoint_on_transient_error(mock_ensure_pk, mock_slee
             res = provider.run("pod-abc123", "echo ok", retries=2, timeout=45)
     assert res["stdout"] == "ok"
     assert seen_endpoints == [{"host": "1.2.3.4", "port": 2222}, None]
+
+
+@patch("blockquant.providers.runpod.provider.urllib.request.urlopen")
+def test_terminate_404_confirms_without_polling_graphql(mock_urlopen, mock_ssh_key):
+    mock_urlopen.side_effect = urllib.error.HTTPError(
+        "https://rest.runpod.io/v1/pods/pod-404", 404, "Not Found", {}, None
+    )
+    provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
+    with patch.object(provider, "get_pod_status", side_effect=RuntimeError("403 Forbidden")) as mock_status:
+        assert provider.terminate("pod-404", verify=True, verify_timeout=5, poll_interval=0) is True
+        mock_status.assert_not_called()
+
+
+def test_exec_closes_channel_and_returns_when_stdout_raises(mock_ssh_key):
+    import threading
+
+    provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
+    unblock = threading.Event()
+    mock_channel = MagicMock()
+    mock_channel.close.side_effect = unblock.set
+
+    mock_stdout = MagicMock()
+    mock_stdout.channel = mock_channel
+    mock_stdout.read.side_effect = TimeoutError("ssh read timed out")
+
+    mock_stderr = MagicMock()
+    mock_stderr.read.side_effect = lambda: (unblock.wait(timeout=2), b"")[1]
+
+    mock_client = MagicMock()
+    mock_client.exec_command.return_value = (None, mock_stdout, mock_stderr)
+
+    with pytest.raises(TimeoutError, match="ssh read timed out"):
+        provider._exec(mock_client, "sleep 10", timeout=5)
+    mock_channel.close.assert_called_once()
+

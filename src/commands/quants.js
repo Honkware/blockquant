@@ -20,14 +20,19 @@ function line(q) {
   return `${ours(q.id) ? '[ours] ' : ''}[\`${q.id}\`](https://huggingface.co/${q.id})${tags ? ` · ${tags}` : ''}${dl}`;
 }
 
-function formatCapped(items, maxChars = 3900) {
+export function formatCapped(items, maxChars = 3900) {
+  const rows = items.map(line);
+  const full = rows.join('\n');
+  if (full.length <= maxChars) return full;
   const shown = [];
   let len = 0;
-  for (let i = 0; i < items.length; i++) {
-    const row = line(items[i]);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
     const next = len ? len + 1 + row.length : row.length;
-    if (next > maxChars) {
-      shown.push(`...and ${items.length - i} more`);
+    const afterRemaining = rows.length - (i + 1);
+    const reserve = afterRemaining > 0 ? 1 + `...and ${afterRemaining} more`.length : 0;
+    if (next + reserve > maxChars) {
+      shown.push(`...and ${rows.length - i} more`);
       break;
     }
     shown.push(row);

@@ -143,7 +143,7 @@ def _subfolder_models(model_id: str, token: str) -> list:
     return out
 
 
-def token_can_write(info: dict) -> tuple[bool, str | None]:
+def token_can_write(info: dict, target_org: str | None = None) -> tuple[bool, str | None]:
     """Check whether HF whoami payload grants repo write access."""
     auth = info.get("auth") or {}
     access_token = auth.get("accessToken") or {}
@@ -153,12 +153,23 @@ def token_can_write(info: dict) -> tuple[bool, str | None]:
     if role == "fineGrained":
         fg = access_token.get("fineGrained") or {}
         perms = set(fg.get("global") or [])
+        if "repo.write" in perms:
+            return True, None
+        want = (target_org or "").strip().lower()
         for scope in fg.get("scoped") or []:
-            if isinstance(scope, dict):
-                perms.update(scope.get("permissions") or [])
-        if "repo.write" not in perms:
-            return False, "Fine-grained token lacks repo.write permission."
-        return True, None
+            if not isinstance(scope, dict):
+                continue
+            if "repo.write" not in (scope.get("permissions") or []):
+                continue
+            entity = scope.get("entity")
+            if isinstance(entity, dict):
+                if entity.get("type") not in ("org", "user"):
+                    continue
+                ename = (entity.get("name") or "").strip().lower()
+                if want and ename and ename != want:
+                    continue
+            return True, None
+        return False, "Fine-grained token lacks repo.write permission."
     return True, None
 
 
@@ -183,7 +194,8 @@ def main():
         info = api.whoami(token=token)
         result['username'] = info.get('name', info.get('fullname', 'unknown'))
 
-        can_write, write_err = token_can_write(info)
+        target_org = os.environ.get("HF_ORG") or info.get("name") or ""
+        can_write, write_err = token_can_write(info, target_org=target_org)
         result['canWrite'] = can_write
         if write_err:
             result['error'] = write_err

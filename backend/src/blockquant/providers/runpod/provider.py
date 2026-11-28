@@ -319,6 +319,8 @@ class RunPodProvider(Provider):
         only when confirmed. On failure, logs the console URL and returns
         False. Never raises, so it is safe in a finally.
         """
+        _gone = object()
+
         def _request_terminate():
             req = urllib.request.Request(
                 f"https://rest.runpod.io/v1/pods/{instance_id}",
@@ -330,7 +332,7 @@ class RunPodProvider(Provider):
                     return None
             except urllib.error.HTTPError as e:
                 if e.code == 404:
-                    return None
+                    return _gone
                 return e
             except Exception as e:  # noqa: BLE001
                 return e
@@ -338,6 +340,9 @@ class RunPodProvider(Provider):
         last_err = None
         for attempt in range(retries):
             last_err = _request_terminate()
+            if last_err is _gone:
+                logger.info(f"RunPod terminate confirmed: {instance_id} (404)")
+                return True
             if last_err is None:
                 logger.info(f"RunPod terminate requested: {instance_id}")
                 break
@@ -363,7 +368,9 @@ class RunPodProvider(Provider):
             if status in self._TERMINAL_STATES:
                 logger.info(f"RunPod terminate confirmed: {instance_id} ({status})")
                 return True
-            _request_terminate()
+            if _request_terminate() is _gone:
+                logger.info(f"RunPod terminate confirmed: {instance_id} (404)")
+                return True
             time.sleep(poll_interval)
 
         logger.error(
@@ -487,8 +494,14 @@ class RunPodProvider(Provider):
         t.start()
         try:
             out_bytes = stdout.read()
+        except BaseException:
+            try:
+                stdout.channel.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         finally:
-            t.join()
+            t.join(timeout=5)
         if err_exc:
             raise err_exc[0]
         exit_code = stdout.channel.recv_exit_status()
