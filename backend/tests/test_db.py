@@ -166,7 +166,54 @@ def test_settings_and_provider_accounts_crud():
         )
         assert acc["label"] == "primary"
         assert len(db.list_provider_accounts("colab")) == 1
+
+        updated_acc = db.update_provider_account("acc-1", cu_balance=42.5, cooldown_until=999.0, disabled=True)
+        assert updated_acc is not None
+        assert updated_acc["cu_balance"] == 42.5
+        assert updated_acc["cooldown_until"] == 999.0
+        assert updated_acc["disabled"] is True
+        assert updated_acc["label"] == "primary"
+
+        with pytest.raises(ValueError):
+            db.update_provider_account("acc-1", unknown_col="nope")
+
+        # Deleting an account also deletes its active Colab account leases.
+        assert db.acquire_lease("colab:account:acc-1:run-1", "run-1", "colab_account", ttl_s=60.0, now=100.0) is True
         assert db.delete_provider_account("acc-1") is True
         assert db.get_provider_account("acc-1") is None
+        assert db.get_lease("colab:account:acc-1:run-1", now=105.0) is None
     finally:
         db.close()
+
+
+def test_consume_lease_is_single_use_and_respects_expiry():
+    db = Database(":memory:")
+    try:
+        assert db.acquire_lease(
+            "colab:oauth_state:tok-1",
+            "oauth",
+            "colab_oauth_state",
+            ttl_s=60.0,
+            metadata={"label": "ops"},
+            now=500.0,
+        )
+        # First consume succeeds and returns metadata.
+        consumed = db.consume_lease("colab:oauth_state:tok-1", kind="colab_oauth_state", now=510.0)
+        assert consumed is not None
+        assert consumed["metadata"]["label"] == "ops"
+
+        # Replay fails atomically.
+        assert db.consume_lease("colab:oauth_state:tok-1", kind="colab_oauth_state", now=511.0) is None
+
+        # Expired state fails cleanly.
+        assert db.acquire_lease(
+            "colab:oauth_state:tok-2",
+            "oauth",
+            "colab_oauth_state",
+            ttl_s=30.0,
+            now=500.0,
+        )
+        assert db.consume_lease("colab:oauth_state:tok-2", kind="colab_oauth_state", now=535.0) is None
+    finally:
+        db.close()
+
