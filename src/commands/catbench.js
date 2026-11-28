@@ -192,7 +192,7 @@ export function formatGalleryList(names, maxChars = 3900) {
   let len = 0;
   for (let i = 0; i < names.length; i++) {
     const token = names[i];
-    const next = len ? len + sep.length + token.length : token.length;
+    const next = out.length ? len + sep.length + token.length : token.length;
     const afterRemaining = names.length - (i + 1);
     const reserve = afterRemaining > 0 ? sep.length + `...and ${afterRemaining} more`.length : 0;
     if (next + reserve > maxChars) {

@@ -28,7 +28,7 @@ export function formatCapped(items, maxChars = 3900) {
   let len = 0;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    const next = len ? len + 1 + row.length : row.length;
+    const next = shown.length ? len + 1 + row.length : row.length;
     const afterRemaining = rows.length - (i + 1);
     const reserve = afterRemaining > 0 ? 1 + `...and ${afterRemaining} more`.length : 0;
     if (next + reserve > maxChars) {
