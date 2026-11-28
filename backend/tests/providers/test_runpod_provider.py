@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import inspect
+import urllib.error
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
@@ -14,15 +15,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 from blockquant.providers.runpod.provider import RunPodProvider
 
 
-# ---------------------------------------------------------------------------
 # Fixtures
-# ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
 def mock_ssh_key(tmp_path):
     """Provide a fake SSH key pair so RunPodProvider can init."""
     key = tmp_path / "id_rsa"
-    key.write_text("-----BEGIN RSA PRIVATE KEY-----\ntest\n-----END RSA PRIVATE KEY-----\n")
+    key.write_text("fake-private-key\n")
     pub = tmp_path / "id_rsa.pub"
     pub.write_text("ssh-rsa AAAA... test@host\n")
     return key
@@ -60,9 +59,7 @@ def _mock_ssh_exec(mock_ensure_pk, exit_code: int, stdout: bytes = b"", stderr: 
     return mock_client
 
 
-# ---------------------------------------------------------------------------
 # Construction
-# ---------------------------------------------------------------------------
 
 def test_provider_requires_api_key(mock_ssh_key):
     with pytest.raises(ValueError, match="RunPod API key required"):
@@ -75,7 +72,7 @@ def test_provider_requires_ssh_key():
 
 
 def test_provider_requires_public_key(tmp_path):
-    # Only the private key exists — no .pub
+    # Only the private key exists, no .pub
     key = tmp_path / "id_rsa_no_pub"
     key.write_text("private")
     with pytest.raises(ValueError, match="SSH public key not found"):
@@ -87,9 +84,7 @@ def test_public_key_loaded(mock_ssh_key):
     assert provider._pubkey.startswith("ssh-rsa ")
 
 
-# ---------------------------------------------------------------------------
 # Launch
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
 def test_launch_injects_public_key(mock_ensure, mock_ssh_key, fake_pod):
@@ -112,7 +107,7 @@ def test_launch_injects_public_key(mock_ensure, mock_ssh_key, fake_pod):
     assert kwargs["volume_in_gb"] == 100
     assert kwargs["start_ssh"] is True
     assert kwargs["support_public_ip"] is True
-    # The critical fix — PUBLIC_KEY must be in env.
+    # PUBLIC_KEY must be in env.
     assert kwargs["env"]["PUBLIC_KEY"].startswith("ssh-rsa ")
 
 
@@ -149,39 +144,52 @@ def test_launch_with_network_volume(mock_ensure, mock_ssh_key, fake_pod):
     assert kwargs["data_center_id"] == "EU-RO-1"
 
 
-# ---------------------------------------------------------------------------
 # Terminate
-# ---------------------------------------------------------------------------
+
+def _mock_urlopen_ok():
+    cm = MagicMock()
+    cm.__enter__.return_value = cm
+    cm.__exit__.return_value = False
+    return cm
+
 
 @patch("blockquant.providers.runpod.provider.time.sleep", lambda *_: None)
+@patch("blockquant.providers.runpod.provider.urllib.request.urlopen")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
-def test_terminate_confirmed_when_pod_gone(mock_ensure, mock_ssh_key):
+def test_terminate_confirmed_when_pod_gone(mock_ensure, mock_urlopen, mock_ssh_key):
     mock_rp = MagicMock()
     mock_rp.get_pod.return_value = None  # pod no longer exists -> GONE
     mock_ensure.return_value = mock_rp
+    mock_urlopen.return_value = _mock_urlopen_ok()
 
     provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
     assert provider.terminate("pod-abc123") is True
-    mock_rp.terminate_pod.assert_called_with("pod-abc123")
+    req = mock_urlopen.call_args[0][0]
+    assert req.get_method() == "DELETE"
+    assert req.full_url == "https://rest.runpod.io/v1/pods/pod-abc123"
+    assert req.get_header("Authorization") == "Bearer fake-key"
 
 
 @patch("blockquant.providers.runpod.provider.time.sleep", lambda *_: None)
+@patch("blockquant.providers.runpod.provider.urllib.request.urlopen")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
-def test_terminate_confirmed_via_exited_status(mock_ensure, mock_ssh_key):
+def test_terminate_confirmed_via_exited_status(mock_ensure, mock_urlopen, mock_ssh_key):
     mock_rp = MagicMock()
     mock_rp.get_pod.return_value = {"desiredStatus": "EXITED"}
     mock_ensure.return_value = mock_rp
+    mock_urlopen.return_value = _mock_urlopen_ok()
 
     provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
     assert provider.terminate("pod-abc123") is True
 
 
 @patch("blockquant.providers.runpod.provider.time.sleep", lambda *_: None)
+@patch("blockquant.providers.runpod.provider.urllib.request.urlopen")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
-def test_terminate_recovers_when_pod_gone_despite_api_error(mock_ensure, mock_ssh_key):
-    """terminate_pod keeps erroring, but the pod is in fact gone -> confirmed."""
+def test_terminate_recovers_when_pod_gone_despite_api_error(mock_ensure, mock_urlopen, mock_ssh_key):
+    """REST DELETE keeps erroring, but the pod is in fact gone -> confirmed."""
     mock_rp = MagicMock()
-    mock_rp.terminate_pod.side_effect = RuntimeError("network")
+    mock_urlopen.side_effect = RuntimeError("network")
     mock_rp.get_pod.return_value = None
     mock_ensure.return_value = mock_rp
 
@@ -190,11 +198,12 @@ def test_terminate_recovers_when_pod_gone_despite_api_error(mock_ensure, mock_ss
 
 
 @patch("blockquant.providers.runpod.provider.time.sleep", lambda *_: None)
+@patch("blockquant.providers.runpod.provider.urllib.request.urlopen")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
-def test_terminate_unconfirmed_returns_false(mock_ensure, mock_ssh_key):
+def test_terminate_unconfirmed_returns_false(mock_ensure, mock_urlopen, mock_ssh_key):
     """Pod stays RUNNING and terminate keeps failing -> returns False, no raise."""
     mock_rp = MagicMock()
-    mock_rp.terminate_pod.side_effect = RuntimeError("network")
+    mock_urlopen.side_effect = RuntimeError("network")
     mock_rp.get_pod.return_value = {"desiredStatus": "RUNNING"}
     mock_ensure.return_value = mock_rp
 
@@ -202,15 +211,26 @@ def test_terminate_unconfirmed_returns_false(mock_ensure, mock_ssh_key):
     assert provider.terminate("pod-abc123", verify_timeout=1, poll_interval=0) is False
 
 
+@patch("blockquant.providers.runpod.provider.urllib.request.urlopen")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
-def test_terminate_no_verify_returns_request_result(mock_ensure, mock_ssh_key):
+def test_terminate_no_verify_returns_request_result(mock_ensure, mock_urlopen, mock_ssh_key):
     mock_rp = MagicMock()
     mock_ensure.return_value = mock_rp
+    mock_urlopen.return_value = _mock_urlopen_ok()
 
     provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
     assert provider.terminate("pod-abc123", verify=False) is True
-    mock_rp.terminate_pod.assert_called_once_with("pod-abc123")
+    assert mock_urlopen.call_count == 1
     mock_rp.get_pod.assert_not_called()
+
+
+@patch("blockquant.providers.runpod.provider.urllib.request.urlopen")
+def test_terminate_treats_http_404_as_already_gone(mock_urlopen, mock_ssh_key):
+    mock_urlopen.side_effect = urllib.error.HTTPError(
+        "https://rest.runpod.io/v1/pods/pod-abc123", 404, "Not Found", {}, None
+    )
+    provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
+    assert provider.terminate("pod-abc123", verify=False) is True
 
 
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
@@ -226,9 +246,7 @@ def test_get_pod_status(mock_ensure, mock_ssh_key):
     assert provider.get_pod_status("pod-abc123") == "GONE"
 
 
-# ---------------------------------------------------------------------------
 # SSH endpoint polling
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
 def test_get_ssh_endpoint_ready(mock_ensure, mock_ssh_key):
@@ -266,9 +284,7 @@ def test_get_ssh_endpoint_timeout(mock_ensure, mock_ssh_key):
         provider._get_ssh_endpoint("pod-abc123", timeout=0.2, interval=0.1)
 
 
-# ---------------------------------------------------------------------------
 # SSH keepalive is set
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_paramiko")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
@@ -284,9 +300,7 @@ def test_ssh_keepalive_set(mock_ensure_rp, mock_ensure_pk, mock_ssh_key):
     mock_client.get_transport.return_value.set_keepalive.assert_called_with(30)
 
 
-# ---------------------------------------------------------------------------
 # Bootstrap
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_paramiko")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
@@ -306,7 +320,7 @@ def test_bootstrap_short_circuits_when_marker_present(mock_ensure_rp, mock_ensur
     mock_rp = MagicMock()
     mock_rp.get_pod.return_value = _running_pod_with_ssh()
     mock_ensure_rp.return_value = mock_rp
-    # First call (marker check) returns "yes" — bootstrap should early-exit.
+    # First call (marker check) returns "yes", so bootstrap early-exits.
     mock_client = _mock_ssh_exec(mock_ensure_pk, exit_code=0, stdout=b"yes\n")
 
     provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
@@ -328,9 +342,7 @@ def test_bootstrap_system_packages_fail(mock_ensure_rp, mock_ensure_pk, mock_ssh
     assert provider.bootstrap("pod-abc123") is False
 
 
-# ---------------------------------------------------------------------------
 # run / get_progress / is_pipeline_running
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_paramiko")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
@@ -383,9 +395,7 @@ def test_is_pipeline_running_false(mock_ensure_rp, mock_ensure_pk, mock_ssh_key)
     assert provider.is_pipeline_running("pod-abc123") is False
 
 
-# ---------------------------------------------------------------------------
 # get_result
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_paramiko")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
@@ -417,9 +427,7 @@ def test_get_result_none_when_empty(mock_ensure_rp, mock_ensure_pk, mock_ssh_key
     assert provider.get_result() is None
 
 
-# ---------------------------------------------------------------------------
 # run_pipeline starts background process
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_paramiko")
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
@@ -438,7 +446,7 @@ def test_run_pipeline_is_non_blocking(mock_ensure_rp, mock_ensure_pk, mock_ssh_k
     provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
     result = provider.run_pipeline(
         instance_id="pod-abc123",
-        model_id="foo/bar",
+        model_id="qwen/Qwen3-8B",
         format="exl3",
         variants=["4.5"],
         hf_token="tok",
@@ -483,7 +491,7 @@ def test_run_pipeline_config_contains_pod_and_key(mock_ensure_rp, mock_ensure_pk
     with patch.object(provider, "_upload_bytes", side_effect=_capture):
         result = provider.run_pipeline(
             instance_id="pod-abc123",
-            model_id="foo/bar",
+            model_id="qwen/Qwen3-8B",
             format="exl3",
             variants=["4.5"],
             hf_token="tok",
@@ -512,7 +520,7 @@ def test_run_pipeline_keep_pod_true_honored(mock_ensure_rp, mock_ensure_pk, mock
     with patch.object(provider, "_upload_bytes", side_effect=_capture):
         provider.run_pipeline(
             instance_id="pod-abc123",
-            model_id="foo/bar",
+            model_id="qwen/Qwen3-8B",
             format="exl3",
             variants=["4.5"],
             keep_pod=True,
@@ -617,7 +625,7 @@ def test_run_pipeline_does_not_put_tokens_on_command_line(mock_ensure_rp, mock_e
 
     provider.run_pipeline(
         instance_id="pod-abc123",
-        model_id="foo/bar",
+        model_id="qwen/Qwen3-8B",
         format="exl3",
         variants=["4.5"],
         hf_token="hf-secret-token",
@@ -628,9 +636,7 @@ def test_run_pipeline_does_not_put_tokens_on_command_line(mock_ensure_rp, mock_e
     assert "fake-key" not in commands
 
 
-# ---------------------------------------------------------------------------
 # Cost
-# ---------------------------------------------------------------------------
 
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
 def test_get_cost_per_hour_live(mock_ensure, mock_ssh_key):
@@ -684,9 +690,7 @@ def test_get_cost_per_hour_static_fallback_on_error(mock_ensure, mock_ssh_key):
     assert provider.get_cost_per_hour() == 3.49
 
 
-# ---------------------------------------------------------------------------
 # calibration and cloud defaults
-# ---------------------------------------------------------------------------
 
 def _pipeline_cfg(mock_ensure_rp, mock_ensure_pk, mock_ssh_key, gpu_count: int = 1,
                   **kwargs) -> dict:
@@ -696,7 +700,7 @@ def _pipeline_cfg(mock_ensure_rp, mock_ensure_pk, mock_ssh_key, gpu_count: int =
     uploaded: dict[str, bytes] = {}
     with patch.object(provider, "_upload_bytes",
                       side_effect=lambda i, d, path, mode=None: uploaded.__setitem__(path, d)):
-        provider.run_pipeline(instance_id="pod-abc123", model_id="foo/bar",
+        provider.run_pipeline(instance_id="pod-abc123", model_id="qwen/Qwen3-8B",
                               format="exl3", variants=["4.5"], hf_token="tok", **kwargs)
     return json.loads(uploaded["/root/bq-config.json"])
 
@@ -746,9 +750,7 @@ def test_get_cost_per_hour_unknown_gpu(mock_ensure, mock_ssh_key):
     assert provider.get_cost_per_hour() == 9.99
 
 
-# ---------------------------------------------------------------------------
-# is_pipeline_running — pgrep self-match
-# ---------------------------------------------------------------------------
+# is_pipeline_running: pgrep self-match
 
 def test_is_pipeline_running_pattern_cannot_self_match(mock_ssh_key):
     """The pgrep pattern must match a real quant.py cmdline but never the probe
@@ -789,9 +791,7 @@ def test_is_pipeline_running_fails_closed_without_pgrep(mock_ssh_key):
     assert "command -v pgrep" in cmd and "echo running" in cmd, cmd
 
 
-# ---------------------------------------------------------------------------
-# GPU count — one pod, N cards
-# ---------------------------------------------------------------------------
+# GPU count: one pod, N cards
 
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
 def test_launch_defaults_to_one_gpu(mock_ensure, mock_ssh_key, fake_pod):
@@ -832,7 +832,7 @@ def test_gpu_count_below_one_is_rejected(mock_ssh_key):
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
 def test_cost_per_hour_covers_every_card_in_the_pod(mock_ensure, mock_ssh_key):
     """The catalogue prices one card. Reporting that as the pod's rate would
-    understate a 4-GPU pod by 4x — and --max-price is checked against it, so the
+    understate a 4-GPU pod by 4x, and --max-price is checked against it, so the
     cap would wave through a pod costing four times what it allows."""
     mock_rp = MagicMock()
     mock_rp.get_gpu.return_value = {"securePrice": 1.85, "communityPrice": 1.60}
@@ -851,7 +851,7 @@ def test_cost_per_hour_covers_every_card_in_the_pod(mock_ensure, mock_ssh_key):
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
 def test_cost_per_hour_static_fallback_also_covers_the_pod(mock_ensure, mock_ssh_key):
     """A price-lookup hiccup falls back to the static table, which is per-card
-    too — the multiplier has to survive that path or the cap fails open on
+    too; the multiplier has to survive that path or the cap fails open on
     exactly the runs where the live price was unavailable."""
     mock_rp = MagicMock()
     mock_rp.get_gpu.side_effect = RuntimeError("boom")
@@ -864,6 +864,27 @@ def test_cost_per_hour_static_fallback_also_covers_the_pod(mock_ensure, mock_ssh
         ssh_key_path=str(mock_ssh_key),
     )
     assert provider.get_cost_per_hour() == pytest.approx(2 * 3.49)
+
+
+@patch("blockquant.providers.runpod.provider._ensure_runpod")
+def test_pinned_cloud_does_not_fall_back_to_other_pool_price(mock_ensure, mock_ssh_key):
+    """Pinned SECURE or COMMUNITY must not silently use the other pool's price."""
+    mock_rp = MagicMock()
+    mock_rp.get_gpu.return_value = {
+        "id": "NVIDIA H100 80GB HBM3",
+        "securePrice": None,
+        "communityPrice": 1.50,
+    }
+    mock_ensure.return_value = mock_rp
+
+    provider = RunPodProvider(
+        api_key="fake-key",
+        gpu_type="NVIDIA H100 80GB HBM3",
+        cloud_type="SECURE",
+        ssh_key_path=str(mock_ssh_key),
+    )
+    # Falls back to static SECURE price (3.49), never communityPrice (1.50).
+    assert provider.get_cost_per_hour() == 3.49
 
 
 @patch("blockquant.providers.runpod.provider._ensure_runpod")
@@ -917,8 +938,36 @@ def test_a_split_job_turns_kl_off_only_on_the_conversion_pod(mock_ensure_rp, moc
     with patch.object(provider, "_upload_bytes", side_effect=_capture):
         for kw in ({}, {"kl_eval": False},
                    {"kl_only_repos": ["o/M-exl3-4.0bpw"], "drafter_repo": "o/D"}):
-            provider.run_pipeline(instance_id="pod-abc123", model_id="foo/bar",
+            provider.run_pipeline(instance_id="pod-abc123", model_id="qwen/Qwen3-8B",
                                   format="exl3", variants=["4.0"], **kw)
     assert [c["kl_eval"] for c in cfgs] == [True, False, True]
     assert [c["kl_only_repos"] for c in cfgs] == [[], [], ["o/M-exl3-4.0bpw"]]
     assert cfgs[2]["drafter_repo"] == "o/D"
+
+
+@patch("blockquant.providers.runpod.provider.time.sleep", return_value=None)
+@patch("blockquant.providers.runpod.provider._ensure_paramiko")
+def test_run_resets_cached_endpoint_on_transient_error(mock_ensure_pk, mock_sleep, mock_ssh_key):
+    fake_paramiko = MagicMock()
+    fake_paramiko.SSHException = RuntimeError
+    mock_ensure_pk.return_value = fake_paramiko
+    first_client = MagicMock()
+    second_client = MagicMock()
+
+    provider = RunPodProvider(api_key="fake-key", ssh_key_path=str(mock_ssh_key))
+    provider._ssh_endpoint = {"host": "1.2.3.4", "port": 2222}
+    seen_endpoints = []
+
+    def fake_connect(instance_id, retries=20):
+        seen_endpoints.append(provider._ssh_endpoint)
+        return first_client if len(seen_endpoints) == 1 else second_client
+
+    with patch.object(provider, "_connect_ssh", side_effect=fake_connect):
+        with patch.object(
+            provider,
+            "_exec",
+            side_effect=[RuntimeError("reset"), {"stdout": "ok", "stderr": "", "code": 0}],
+        ):
+            res = provider.run("pod-abc123", "echo ok", retries=2, timeout=45)
+    assert res["stdout"] == "ok"
+    assert seen_endpoints == [{"host": "1.2.3.4", "port": 2222}, None]

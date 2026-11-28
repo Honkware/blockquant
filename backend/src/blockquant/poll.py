@@ -8,6 +8,7 @@ can terminate the pod.
 """
 from __future__ import annotations
 
+import re
 import time
 
 # Defaults are generous on purpose. A large MoE quant can run for several
@@ -16,17 +17,30 @@ import time
 DEFAULT_MAX_RUNTIME_S = 8 * 3600
 DEFAULT_STALL_TIMEOUT_S = 60 * 60
 
+_FAILURE_MARKERS = (
+    "Traceback (most recent call last)",
+    "[fatal]",
+    "[joberror]",
+    "Segmentation fault",
+    "CUDA out of memory",
+    "OutOfMemoryError",
+    "Fatal Python error:",
+)
+
 
 def _final_outcome(provider, instance_id) -> str:
     """The remote process is gone -- decide a clean finish from a crash by the
-    raw log, so a layer-0 convert crash reports "failed", not "done"."""
+    raw log, so a crash or OOM reports "failed", not "done"."""
     try:
         tail = provider.get_progress(instance_id, lines=300, raw=True) or ""
     except Exception:
         return "done"  # can't read; the caller's result-file read is authoritative
     if "[done]" in tail:
         return "done"
-    if "Traceback (most recent call last)" in tail:
+    exit_codes = re.findall(r"\[exit\]\s+code=(\d+)", tail)
+    if exit_codes and int(exit_codes[-1]) != 0:
+        return "failed"
+    if any(marker in tail for marker in _FAILURE_MARKERS):
         return "failed"
     return "done"
 

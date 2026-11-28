@@ -29,6 +29,7 @@ for stream in (sys.stdout, sys.stderr):
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from blockquant.providers.runpod import RunPodProvider
+from blockquant.providers.runpod.pricing import UNKNOWN_PRICE
 from blockquant.poll import poll_remote, DEFAULT_MAX_RUNTIME_S, DEFAULT_STALL_TIMEOUT_S
 from dotenv import load_dotenv
 
@@ -85,7 +86,7 @@ def _load_arch_support() -> set:
         return set()
 
 
-def _default_codebook(model_id: str, token: str) -> str:
+def _default_codebook(model_id: str, token: str, subfolder: str = "") -> str:
     """mul1 for dense, mcg for MoE.
 
     mul1 sums 4 bytes per weight where mcg sums 2, which is a closer fit to the
@@ -100,16 +101,17 @@ def _default_codebook(model_id: str, token: str) -> str:
     an image rolled back to 0.0.38, so it stays the MoE default until a mul1 MoE
     has been measured. Unreadable config gets mcg, the one nothing penalises.
     """
-    moe = _is_moe(model_id, token)
+    moe = _is_moe(model_id, token, subfolder=subfolder)
     return "mul1" if moe is False else "mcg"
 
 
-def _is_moe(model_id: str, token: str) -> bool | None:
+def _is_moe(model_id: str, token: str, subfolder: str = "") -> bool | None:
     """Whether the model routes to experts, or None when its config can't be read."""
     try:
         import json as _json
         from huggingface_hub import hf_hub_download
-        cfg = _json.loads(Path(hf_hub_download(model_id, "config.json", token=token or None)).read_text())
+        cfg_name = f"{subfolder.strip('/')}/config.json" if subfolder else "config.json"
+        cfg = _json.loads(Path(hf_hub_download(model_id, cfg_name, token=token or None)).read_text())
     except Exception:
         return None
     # Multimodal repos put the LM's geometry under text_config.
@@ -791,23 +793,24 @@ def main():
         # not what was asked for and not what the requester would go looking for.
         print("[joberror] --sc-lite is a kind of --sc; pass both.", flush=True)
         sys.exit(2)
+    # Ensure SIGTERM raises SystemExit so the unified finally block always
+    # terminates any launched or in-flight pod.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
     kl_repos = [r.strip() for r in args.kl_only.split(",") if r.strip()]
     if kl_repos:
         if len(kl_repos) != len([v for v in args.variants.split(",") if v.strip()]):
             print("[kl] WARN --kl-only needs one repo per --variants entry", flush=True)
             sys.exit(2)
-        # The conversion's controller forwards its SIGTERM here. Python's
-        # default handler exits without running the finally below, which is
-        # what terminates the pod.
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
     # Resolve the codebook before anything reads it: the summary, the [job]
     # header and the provider all want a concrete value, not "auto".
     if args.codebook == "auto":
-        args.codebook = _default_codebook(args.model, args.hf_token)
+        args.codebook = _default_codebook(args.model, args.hf_token, subfolder=args.subfolder)
 
     # Only apply the built-in preferences when the user didn't pass their own.
     cli_passed_cloud = "--cloud" in sys.argv
+    args._cli_passed_cloud = cli_passed_cloud
 
     # Unset means the converter is never given --cal_rows/--cal_cols, so it
     # uses its own 250x2048 rather than a copy of those numbers pinned here.
@@ -884,8 +887,7 @@ def main():
         except Exception as e:
             rate = 0.0
             print(f"(could not look up live price: {e})")
-        # Estimate walltime band: yesterday's run was ~3h41m on COMMUNITY
-        # NVL with cal_rows=250 — use that as the baseline.
+        # Estimate walltime band: baseline is ~3h41m on COMMUNITY NVL with cal_rows=250.
         baseline_h = 3.7
         if args.sc:
             # Self-calibration runs three whole extra passes over the model
@@ -909,13 +911,13 @@ def main():
         print()
         gpus = f"{args.gpu}{f' x{args.gpu_count}' if args.gpu_count > 1 else ''}"
         print(f"  GPU:     {gpus}   ${rate:.2f}/hr per pod ({args.cloud.lower()})")
-        print(f"  CAL:     {cal_rows} rows × {cal_cols} cols")
+        print(f"  CAL:     {cal_rows} rows x {cal_cols} cols")
         print(f"  BOOK:    {args.codebook} codebook")
         if args.network_volume_id:
             print(f"  VOL:     {args.network_volume_id} (DC: {args.data_center_id or 'unset!'})")
         else:
             print(f"  VOL:     none (use --network-volume-id <id> for ~5-10% I/O speedup)")
-        print(f"  IMAGE:   {args.image or '(default RunPod pytorch base — bootstraps in-pod)'}")
+        print(f"  IMAGE:   {args.image or '(default RunPod pytorch base, bootstraps in-pod)'}")
         print(f"  ETA:     ~{eta_low_h:.1f}h - ~{eta_high_h:.1f}h walltime  "
               f"(cost band: ${cost_low:.0f} - ${cost_high:.0f})")
         print()
@@ -948,14 +950,19 @@ def main():
         _min_vram = (_sc_min_vram(_base_gb, args.min_vram) if args.sc
                      else _kl_min_vram(_base_gb, args.min_vram, args.gpu_count) if _kl_on
                      else args.min_vram)
-        if (_kl_on and not kl_repos and not args.sc and args.gpu_count == 1
-                and _min_vram > args.min_vram
-                and os.environ.get("BLOCKQUANT_KL_SPLIT", "1").strip().lower() not in ("0", "false", "no", "")):
+        try:
             import runpod
             runpod.api_key = args.runpod_api_key
             _gpus = runpod.get_gpus()
-            _saving = _kl_split_saving(_gpus, _base_gb, _min_vram, args.min_vram,
-                                       bool(_is_moe(args.model, args.hf_token)), len(_variants))
+        except Exception:
+            _gpus = None
+        if (_kl_on and not kl_repos and not args.sc and args.gpu_count == 1
+                and _min_vram > args.min_vram and _gpus is not None
+                and os.environ.get("BLOCKQUANT_KL_SPLIT", "1").strip().lower() not in ("0", "false", "no", "")):
+            _saving = _kl_split_saving(
+                _gpus, _base_gb, _min_vram, args.min_vram,
+                bool(_is_moe(args.model, args.hf_token, subfolder=args.subfolder)), len(_variants),
+            )
             if _saving >= _GPU_TABLE["kl_split_min_saving"]:
                 print(f"[kl] converting on the cheapest card, then KL on a >= {_min_vram}GB "
                       f"pod (~${_saving:.2f} less than one pod for both)", flush=True)
@@ -970,8 +977,9 @@ def main():
                   f"falling back to >= {args.min_vram}GB (sc_measure will stream)",
                   flush=True)
             _min_vram = args.min_vram
-            gpu_candidates = _auto_gpu_ids(args.runpod_api_key, _min_vram, _base_gb,
-                                           sc=args.sc)
+            gpu_candidates = (_rank_cards(_gpus, _min_vram) if _gpus is not None
+                              else _auto_gpu_ids(args.runpod_api_key, _min_vram, _base_gb,
+                                                 sc=args.sc))
         if not gpu_candidates:
             print(f"ERROR: no GPUs with >= {_min_vram}GB VRAM found")
             sys.exit(1)
@@ -998,6 +1006,7 @@ def main():
     candidate_pairs = [(g, c) for g in gpu_candidates for c in cloud_order]
 
     provider = None
+    in_flight_provider = None
     instance_id = None
     chosen_gpu = None
     chosen_cloud = None
@@ -1007,182 +1016,160 @@ def main():
     last_err = None
     _price_cache: dict = {}
     _maxgpu_cache: dict = {}
-    # Only worth printing when it isn't the usual single card; log_dashboard
-    # parses the GPU id out of these lines and " x1" would just ride along.
     n_tag = f" x{args.gpu_count}" if args.gpu_count > 1 else ""
     sweeps = max(1, args.launch_retries)
-    # Set once a community pod fails to come up. The local-ai-registry's lab
-    # says RunPod community hosts cannot pull from ghcr.io, where our image
-    # lives, and no job of ours had run on community to say otherwise. One
-    # pod that never starts is the test; after that the job stays on secure.
     community_failed = False
-    for sweep in range(1, sweeps + 1):
-        for candidate, cloud in candidate_pairs:
-            if cloud == "COMMUNITY" and community_failed and not cli_passed_cloud:
-                continue
-            attempt = RunPodProvider(
-                api_key=args.runpod_api_key,
-                gpu_type=candidate,
-                gpu_count=args.gpu_count,
-                cloud_type=cloud,
-                container_disk_gb=args.container_disk,
-                volume_gb=args.volume_disk,
-                install_flash_attn=args.install_flash_attn,
-                image=args.image,
-                network_volume_id=args.network_volume_id,
-                data_center_id=args.data_center_id,
-                name_prefix=run_tag,
-            )
-            # Plenty of listed cards are only ever sold one to a pod. RunPod
-            # takes the create anyway and fails it, so without this every sweep
-            # spends a slot per such card. Asked once per card, and only in the
-            # multi-GPU path so single-GPU jobs make no extra API calls.
-            if args.gpu_count > 1:
-                if candidate not in _maxgpu_cache:
-                    _maxgpu_cache[candidate] = attempt.max_gpu_count()
-                per_pod = _maxgpu_cache[candidate]
-                if per_pod is not None and per_pod < args.gpu_count:
-                    print(f"      {candidate} tops out at {per_pod} GPU/pod, "
-                          f"need {args.gpu_count}, skipping", flush=True)
+
+    try:
+        for sweep in range(1, sweeps + 1):
+            for candidate, cloud in candidate_pairs:
+                if cloud == "COMMUNITY" and community_failed and not cli_passed_cloud:
                     continue
-            # Price cap (cached per gpu+cloud so retries stay fast). The rate is
-            # the POD's -- card rate x --gpu-count -- so the cap means the same
-            # thing whatever the count. Skip cards over --max-price so a
-            # stock-out can't push us onto an idle H100/A100 at several times
-            # the cost of a capable cheap card.
-            ckey = (candidate, cloud)
-            rate = _price_cache.get(ckey)
-            if rate is None:
-                try:
-                    rate = attempt.get_cost_per_hour()
-                except Exception:
-                    rate = 0.0
-                _price_cache[ckey] = rate
-            if args.max_price and rate and rate > args.max_price:
-                print(f"      {candidate}{n_tag} ({cloud}) ${rate:.2f}/hr over cap "
-                      f"${args.max_price:.2f}, skipping", flush=True)
-                continue
-            print(f"[1/6] Trying {candidate}{n_tag}  (~${rate:.2f}/hr {cloud})...", flush=True)
-            try:
-                instance_id = attempt.launch({})
-                t_created = time.time()
-            except Exception as e:
-                msg = str(e).lower()
-                # Out-of-stock is expected. But transient/rate-limit errors are
-                # also common when several controllers hammer the API at once,
-                # and re-raising here would crash the whole controller (and
-                # orphan any pod a create-then-raise leaked). So NEVER re-raise
-                # mid-sweep: log and try the next candidate. A genuinely fatal
-                # condition just exhausts the sweeps and exits cleanly below.
-                unavailable = (
-                    ("instances available" in msg and ("no " in msg or "not " in msg))
-                    or "capacity" in msg
-                    or "does not have the resources" in msg
-                    or "insufficient" in msg
+                attempt = RunPodProvider(
+                    api_key=args.runpod_api_key,
+                    gpu_type=candidate,
+                    gpu_count=args.gpu_count,
+                    cloud_type=cloud,
+                    container_disk_gb=args.container_disk,
+                    volume_gb=args.volume_disk,
+                    install_flash_attn=args.install_flash_attn,
+                    image=args.image,
+                    network_volume_id=args.network_volume_id,
+                    data_center_id=args.data_center_id,
+                    name_prefix=run_tag,
                 )
-                label = "unavailable" if unavailable else "error"
-                print(f"      {label} ({type(e).__name__}: {str(e)[:80]}), falling through", flush=True)
-                last_err = e
-                continue
-            # Got a pod, but RunPod occasionally hands out a dead host that never
-            # exposes SSH. That used to be fatal (sys.exit after a 10-min wait);
-            # instead, confirm it becomes active here and, if not, terminate it
-            # and fall through to the next card. So one bad host can't kill the
-            # run while other stock is free, and the launch budget covers dead
-            # hosts as well as stock-outs.
-            print(f"      Pod ID: {instance_id}  (GPU: {candidate}{n_tag}, "
-                  f"{cloud}, ~${rate:.2f}/hr)", flush=True)
-            print("[2/6] Waiting for SSH (up to 10 min)...", flush=True)
-            try:
-                active = attempt.wait_for_active(instance_id)
-            except Exception as e:  # noqa: BLE001
-                active = {"status": "error", "error": str(e)}
-            if active.get("status") != "active":
-                print(f"      pod {instance_id} did not become active "
-                      f"({active.get('error') or active.get('status')}); "
-                      f"terminating and trying the next card", flush=True)
+                if args.gpu_count > 1:
+                    if candidate not in _maxgpu_cache:
+                        _maxgpu_cache[candidate] = attempt.max_gpu_count()
+                    per_pod = _maxgpu_cache[candidate]
+                    if per_pod is not None and per_pod < args.gpu_count:
+                        print(f"      {candidate} tops out at {per_pod} GPU/pod, "
+                              f"need {args.gpu_count}, skipping", flush=True)
+                        continue
+                ckey = (candidate, cloud)
+                rate = _price_cache.get(ckey)
+                if rate is None:
+                    try:
+                        rate = attempt.get_cost_per_hour()
+                    except Exception:
+                        rate = UNKNOWN_PRICE * args.gpu_count
+                    _price_cache[ckey] = rate
+                if args.max_price and rate and rate > args.max_price:
+                    print(f"      {candidate}{n_tag} ({cloud}) ${rate:.2f}/hr over cap "
+                          f"${args.max_price:.2f}, skipping", flush=True)
+                    continue
+                print(f"[1/6] Trying {candidate}{n_tag}  (~${rate:.2f}/hr {cloud})...", flush=True)
                 try:
-                    attempt.terminate(instance_id)
-                except Exception:  # noqa: BLE001
-                    pass
-                # It billed while RunPod tried, so it goes in the job's total.
-                _secs = time.time() - t_created
-                print(f"[cost] {_secs:.0f}s on {candidate}{n_tag} ({cloud}) at "
-                      f"${rate:.2f}/h = ${_secs / 3600 * rate:.2f}", flush=True)
-                t_created = None
-                if cloud == "COMMUNITY" and not community_failed:
-                    community_failed = True
-                    print("      community pod never came up; staying on secure for this job",
-                          flush=True)
-                last_err = RuntimeError(f"pod did not become active: {active}")
-                instance_id = None
-                continue
-            provider = attempt
-            chosen_gpu = candidate
-            chosen_cloud = cloud
-            hourly = rate
-            ssh = active["ssh"]
-            print(f"      SSH ready at {ssh['host']}:{ssh['port']}", flush=True)
-            break
-        if provider is not None:
-            break
-        # Whole sweep came up empty. Clean any create-then-raise orphans from
-        # this run, then wait for stock to blip back before re-sweeping.
-        strays = _terminate_stray_pods(args.runpod_api_key, run_tag)
+                    instance_id = attempt.launch({})
+                    t_created = time.time()
+                    in_flight_provider = attempt
+                    chosen_gpu = candidate
+                    chosen_cloud = cloud
+                    hourly = rate
+                except Exception as e:
+                    msg = str(e).lower()
+                    unavailable = (
+                        ("instances available" in msg and ("no " in msg or "not " in msg))
+                        or "capacity" in msg
+                        or "does not have the resources" in msg
+                        or "insufficient" in msg
+                    )
+                    label = "unavailable" if unavailable else "error"
+                    print(f"      {label} ({type(e).__name__}: {str(e)[:80]}), falling through", flush=True)
+                    last_err = e
+                    continue
+                print(f"      Pod ID: {instance_id}  (GPU: {candidate}{n_tag}, "
+                      f"{cloud}, ~${rate:.2f}/hr)", flush=True)
+                print("[2/6] Waiting for SSH (up to 10 min)...", flush=True)
+                try:
+                    active = attempt.wait_for_active(instance_id)
+                except Exception as e:  # noqa: BLE001
+                    active = {"status": "error", "error": str(e)}
+                if active.get("status") != "active":
+                    print(f"      pod {instance_id} did not become active "
+                          f"({active.get('error') or active.get('status')}); "
+                          f"terminating and trying the next card", flush=True)
+                    try:
+                        attempt.terminate(instance_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _secs = time.time() - t_created
+                    print(f"[cost] {_secs:.0f}s on {candidate}{n_tag} ({cloud}) at "
+                          f"${rate:.2f}/h = ${_secs / 3600 * rate:.2f}", flush=True)
+                    t_created = None
+                    in_flight_provider = None
+                    chosen_gpu = None
+                    chosen_cloud = None
+                    hourly = 0.0
+                    if cloud == "COMMUNITY" and not community_failed:
+                        community_failed = True
+                        print("      community pod never came up; staying on secure for this job",
+                              flush=True)
+                    last_err = RuntimeError(f"pod did not become active: {active}")
+                    instance_id = None
+                    continue
+                provider = attempt
+                in_flight_provider = None
+                chosen_gpu = candidate
+                chosen_cloud = cloud
+                hourly = rate
+                ssh = active["ssh"]
+                print(f"      SSH ready at {ssh['host']}:{ssh['port']}", flush=True)
+                break
+            if provider is not None:
+                break
+            strays = _terminate_stray_pods(args.runpod_api_key, run_tag)
+            if strays:
+                print(f"      cleaned {len(strays)} stray pod(s): {strays}", flush=True)
+            if sweep < sweeps:
+                print(f"[1/6] No GPU free (sweep {sweep}/{sweeps}); retrying in "
+                      f"{args.launch_retry_delay}s...", flush=True)
+                time.sleep(args.launch_retry_delay)
+
+        if provider is None or instance_id is None:
+            _terminate_stray_pods(args.runpod_api_key, run_tag)
+            if args.gpu_count > 1:
+                print(f"[joberror] no {args.gpu_count}-GPU pod was free on any candidate card after "
+                      f"{sweeps} sweeps; multi-GPU stock is far thinner than single-GPU. The GPU "
+                      f"count is not reduced automatically -- re-run with a lower --gpu-count to "
+                      f"take what is available.", flush=True)
+            print(f"ERROR: all GPU candidates out of stock after {sweeps} sweeps. "
+                  f"Last error: {last_err}")
+            sys.exit(1)
+        strays = _terminate_stray_pods(args.runpod_api_key, run_tag, keep_id=instance_id)
         if strays:
             print(f"      cleaned {len(strays)} stray pod(s): {strays}", flush=True)
-        if sweep < sweeps:
-            print(f"[1/6] No GPU free (sweep {sweep}/{sweeps}); retrying in "
-                  f"{args.launch_retry_delay}s...", flush=True)
-            time.sleep(args.launch_retry_delay)
+        if not hourly:
+            try:
+                hourly = provider.get_cost_per_hour()
+            except Exception:
+                hourly = 0.0
 
-    if provider is None or instance_id is None:
-        _terminate_stray_pods(args.runpod_api_key, run_tag)
-        if args.gpu_count > 1:
-            # The count is never reduced to whatever is free. A job asks for N
-            # cards because it needs N, and a pod silently handed one would run
-            # the whole thing on a single GPU (or OOM) while billing as though
-            # nothing was wrong. Fail, say why, let the caller decide.
-            print(f"[joberror] no {args.gpu_count}-GPU pod was free on any candidate card after "
-                  f"{sweeps} sweeps; multi-GPU stock is far thinner than single-GPU. The GPU "
-                  f"count is not reduced automatically -- re-run with a lower --gpu-count to "
-                  f"take what is available.", flush=True)
-        print(f"ERROR: all GPU candidates out of stock after {sweeps} sweeps. "
-              f"Last error: {last_err}")
-        sys.exit(1)
-    # Defensive: a create-then-raise earlier in the sweep may have orphaned a
-    # pod we never tracked; kill any of our strays that isn't the live one.
-    strays = _terminate_stray_pods(args.runpod_api_key, run_tag, keep_id=instance_id)
-    if strays:
-        print(f"      cleaned {len(strays)} stray pod(s): {strays}", flush=True)
-    # hourly was already cached during the sweep; only look it up if somehow unset.
-    if not hourly:
-        try:
-            hourly = provider.get_cost_per_hour()
-        except Exception:
-            hourly = 0.0
-    # The chosen pod's "Pod ID" and "SSH ready" lines were already printed during
-    # the sweep, where SSH is now confirmed before a card is accepted.
-
-    t_launch = time.time()
-    try:
-        print(f"[3/6] Bootstrapping (PyTorch, transformers, exllamav3, flash-attn)...")
+        t_launch = time.time()
+        print("[3/6] Bootstrapping (PyTorch, transformers, exllamav3, flash-attn)...")
         local_exl = None if args.skip_local_exllama else args.local_exllama
         if local_exl is not None and not local_exl.exists():
-            print(f"      Local exllamav3 not found at {local_exl} — falling back to PyPI")
+            print(f"      Local exllamav3 not found at {local_exl}, falling back to PyPI")
             local_exl = None
         if not provider.bootstrap(instance_id, exllamav3_local_dir=local_exl):
             print("ERROR: bootstrap failed")
             sys.exit(1)
         print("      Bootstrap complete")
 
-        print(f"[4/6] Starting remote quantization...")
+        print("[4/6] Starting remote quantization...")
 
         def _vram():
+            nonlocal _gpus
+            if _gpus is None and chosen_gpu:
+                try:
+                    import runpod
+                    runpod.api_key = args.runpod_api_key
+                    _gpus = runpod.get_gpus()
+                except Exception:
+                    _gpus = []
             return next((g.get("memoryInGb") for g in (_gpus or []) if g.get("id") == chosen_gpu), None)
-        # Stock-outs can push the sweep down to a card that holds the fp16
-        # after all. KL runs here then: a second pod would be the same card again.
-        if split_kl and next((g.get("memoryInGb") or 0 for g in _gpus
+
+        if split_kl and next((g.get("memoryInGb") or 0 for g in (_gpus or [])
                               if g.get("id") == chosen_gpu), 0) >= split_kl:
             print(f"[kl] {chosen_gpu} holds the fp16; measuring KL on this pod", flush=True)
             split_kl = 0
@@ -1217,14 +1204,10 @@ def main():
         if launch_result.get("status") != "started":
             print(f"[joberror] remote pipeline never started: {launch_result}", flush=True)
             sys.exit(1)
-        print(f"      Remote script started")
+        print("      Remote script started")
 
         print(f"[5/6] Polling progress every {args.poll_interval}s...")
         last_lines: list[str] = []
-        # Every line already written, for the final drain. That drain reads the
-        # RAW tail while the polls read a FILTERED one, so an overlap search
-        # between the two finds nothing and reprints the lot -- 670 duplicate
-        # lines at the end of the 27B donor log, [done] included twice.
         printed: set[str] = set()
 
         def _print_new(tail):
@@ -1249,10 +1232,8 @@ def main():
                   flush=True)
             sys.exit(3)  # finally still terminates the pod
 
-        # One deep final drain (last ~500 lines) so the local log captures
-        # the last batch of remote output (final quantize layers, the
-        # upload-complete line, status sentinel) — the routine 30-line
-        # poll skips most of these when the run wraps up between ticks.
+        # Deep final drain (last ~500 lines) so the local log captures the
+        # upload-complete line and status sentinel missed between routine ticks.
         try:
             final_tail = provider.get_progress(instance_id, lines=500, raw=True)
             new = [l for l in (final_tail or "").splitlines() if l not in printed]
@@ -1262,15 +1243,8 @@ def main():
         except Exception as e:
             print(f"      (final drain skipped: {e})", flush=True)
 
-        print(f"\n[6/6] Fetching result...")
-        # A pod that is already gone cannot be read, however many times we
-        # retry: the result file was on its disk. The first 27B SC job lost its
-        # pod in sc_measure, poll_remote returned on "pod gone" (which is also
-        # what a clean finish looks like), and this then spent 70 minutes on
-        # SSH retries before saying anything. Go straight to what is left.
+        print("\n[6/6] Fetching result...")
         pod_gone = provider.pod_is_gone(instance_id)      # False on an API error
-        # Reading the result is over SSH and can hit a transient reset right at
-        # the end; retry a few times before giving up.
         result = None
         for _attempt in range(0 if pod_gone else 5):
             try:
@@ -1283,8 +1257,6 @@ def main():
         elapsed = time.time() - t_launch
         cost = (elapsed / 3600) * hourly
         if result is None:
-            # SSH unreachable / pod self-terminated. The pod uploads to HF on its
-            # own, so check there before declaring failure.
             if _variant_uploaded(args.model, _variants, args.hf_org, args.hf_token,
                                  name_parts=_name_parts_from_args(args), since=t_launch):
                 print("      result unreadable over SSH, but the variant is on HF "
@@ -1301,35 +1273,35 @@ def main():
         if status == "complete":
             for out in result.get("outputs", []):
                 url = out.get("hf_url", "(no upload)")
-                print(f"      {out['variant']} bpw  →  {url}")
+                print(f"      {out['variant']} bpw -> {url}")
             print(f"      Remote time: {result.get('total_time', 0):.0f}s")
-            print(f"      Total time (incl. pod lifecycle): {elapsed:.0f}s  ≈  ${cost:.2f}")
+            print(f"      Total time (incl. pod lifecycle): {elapsed:.0f}s (~${cost:.2f})")
         else:
             print(f"[joberror] {_drain_failure(provider, instance_id, status, result.get('error') or '', _vram())}",
                   flush=True)
             sys.exit(1)
 
     finally:
-        # What this pod cost, on every exit, from creation: billing starts
-        # there, not when SSH comes up four minutes later. The bot compares it
-        # with what it quoted. The failed 27B SC pod spent about $10 and said
-        # nothing, because only the success path printed a total.
-        if t_created:
+        term_provider = provider or in_flight_provider
+        if t_created and term_provider is not None:
             _secs = time.time() - t_created
             print(f"[cost] {_secs:.0f}s on {chosen_gpu}{n_tag} ({chosen_cloud}) at "
                   f"${hourly:.2f}/h = ${_secs / 3600 * hourly:.2f}", flush=True)
-        if not args.keep_pod:
-            print(f"Terminating pod {instance_id}...")
-            if not provider.terminate(instance_id):
-                print(
-                    f"\n  !! POD {instance_id} MAY STILL BE RUNNING AND BILLING !!\n"
-                    f"     Could not confirm termination. Kill it manually now:\n"
-                    f"     https://www.runpod.io/console/pods\n",
-                    file=sys.stderr, flush=True,
-                )
-                sys.exit(2)
-        else:
-            print(f"Pod {instance_id} kept alive (--keep-pod). Remember to terminate manually.")
+        if instance_id is not None and term_provider is not None:
+            if not args.keep_pod:
+                print(f"Terminating pod {instance_id}...")
+                if not term_provider.terminate(instance_id):
+                    print(
+                        f"\n  !! POD {instance_id} MAY STILL BE RUNNING AND BILLING !!\n"
+                        f"     Could not confirm termination. Kill it manually now:\n"
+                        f"     https://www.runpod.io/console/pods\n",
+                        file=sys.stderr, flush=True,
+                    )
+                    sys.exit(2)
+            else:
+                print(f"Pod {instance_id} kept alive (--keep-pod). Remember to terminate manually.")
+        elif provider is None:
+            _terminate_stray_pods(args.runpod_api_key, run_tag)
 
     if split_kl:
         _run_kl_pod(args, result, split_kl)
@@ -1355,9 +1327,25 @@ def _run_kl_pod(args, result: dict, kl_floor: int) -> int:
            "--codebook", args.codebook,
            # Minutes of KL after a download; an hour is already generous.
            "--max-runtime", "3600"]
-    for flag, val in (("--hf-org", args.hf_org), ("--subfolder", args.subfolder),
-                      ("--job-id", args.job_id), ("--image", args.image),
-                      ("--head-bits", args.head_bits), ("--cal-rows", args.cal_rows),
+    cloud = getattr(args, "cloud", None)
+    if getattr(args, "_cli_passed_cloud", False) or cloud in ("COMMUNITY", "SECURE"):
+        if cloud:
+            cmd += ["--cloud", str(cloud)]
+    max_price = getattr(args, "max_price", None)
+    if max_price not in (None, ""):
+        cmd += ["--max-price", str(max_price)]
+    if getattr(args, "keep_pod", False):
+        cmd.append("--keep-pod")
+    for flag, val in (("--hf-org", getattr(args, "hf_org", "")),
+                      ("--subfolder", getattr(args, "subfolder", "")),
+                      ("--job-id", getattr(args, "job_id", "")),
+                      ("--image", getattr(args, "image", "")),
+                      ("--head-bits", getattr(args, "head_bits", None)),
+                      ("--cal-rows", getattr(args, "cal_rows", None)),
+                      ("--vision-bits", getattr(args, "vision_bits", None)),
+                      ("--mtp-bits", getattr(args, "mtp_bits", None)),
+                      ("--ngram-bits", getattr(args, "ngram_bits", None)),
+                      ("--hq", getattr(args, "hq", None)),
                       ("--drafter-repo", result.get("drafter_repo"))):
         if val not in (None, ""):
             cmd += [flag, str(val)]

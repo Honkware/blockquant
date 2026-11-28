@@ -1,21 +1,21 @@
-"""RunPod GPU provider — on-demand pods with SSH + tail-log progress.
+"""RunPod GPU provider: on-demand pods with SSH + tail-log progress.
 
-Design (matches pipeline.py's remote-provider polling path):
+Design:
 
-    launch()           → create_pod(start_ssh=True, env={PUBLIC_KEY})
-    wait_for_active()  → poll get_pod() until public SSH port exposed
-    bootstrap()        → idempotent deps install (marker file)
-    run_pipeline()     → SFTP /root/quant.py, start via `nohup ... &`, return
-    get_progress()     → `tail -n 30 /root/bq.log`
-    is_pipeline_running() → `pgrep -f /root/quant.py`
-    get_result()       → read /root/bq-result.json
-    terminate()        → terminate_pod() (always in finally)
+    launch()              -> create_pod(start_ssh=True, env={PUBLIC_KEY})
+    wait_for_active()     -> poll get_pod() until public SSH port exposed
+    bootstrap()           -> idempotent deps install (marker file)
+    run_pipeline()        -> SFTP /root/quant.py, start via `nohup ... &`, return
+    get_progress()        -> `tail -n 30 /root/bq.log`
+    is_pipeline_running() -> `pgrep -f /root/quant.py`
+    get_result()          -> read /root/bq-result.json
+    terminate()           -> REST v1 DELETE /v1/pods/{id} (always in finally)
 
 Requirements:
     1. RUNPOD_API_KEY env var.
     2. SSH key pair at ~/.ssh/id_rsa{,.pub}. The public key is injected into
-       the pod via env["PUBLIC_KEY"] on create — no need to pre-register it
-       with `runpod ssh add-key`.
+       the pod via env["PUBLIC_KEY"] on create, so there is no need to
+       pre-register it with `runpod ssh add-key`.
 """
 from __future__ import annotations
 
@@ -24,7 +24,10 @@ import json
 import logging
 import os
 import shlex
+import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from blockquant.providers.base import Provider
@@ -163,14 +166,15 @@ class RunPodProvider(Provider):
         return base_gb if base_gb > 0 else None
 
     @staticmethod
-    def _base_vocab(model_id: str, token: str = "") -> int | None:
+    def _base_vocab(model_id: str, token: str = "", subfolder: str = "") -> int | None:
         """vocab_size from the model's config.json, or None on lookup failure.
         Drives the KL-stage term in recommend_container_gb."""
         import json
         from pathlib import Path
         try:
             from huggingface_hub import hf_hub_download
-            p = hf_hub_download(model_id, "config.json", token=token or None)
+            cfg_name = f"{subfolder.strip('/')}/config.json" if subfolder else "config.json"
+            p = hf_hub_download(model_id, cfg_name, token=token or None)
             cfg = json.loads(Path(p).read_text(encoding="utf-8"))
         except Exception:
             return None
@@ -214,7 +218,7 @@ class RunPodProvider(Provider):
                 bpws.append(8.0)  # non-numeric: worst case
         max_bpw = max(bpws) if bpws else 8.0
         out = work = base_gb * max_bpw / 16.0
-        vocab = RunPodProvider._base_vocab(model_id, token) or 200000
+        vocab = RunPodProvider._base_vocab(model_id, token, subfolder) or 200000
         kl = 32 * 2048 * vocab * 2 / 1024**3
         needed = base_gb + out + work + kl + 30.0
         if sc:
@@ -223,9 +227,7 @@ class RunPodProvider(Provider):
             needed += out + 20.0
         return max(floor_gb, int(math.ceil(needed / 10.0) * 10))
 
-    # ------------------------------------------------------------------
     # Lifecycle
-    # ------------------------------------------------------------------
 
     def launch(self, config: dict) -> str:
         rp = _ensure_runpod()
@@ -234,7 +236,7 @@ class RunPodProvider(Provider):
 
         # Image priority:
         #   1. Explicit override (constructor arg or BLOCKQUANT_RUNPOD_IMAGE env)
-        #   2. Default to RunPod's pytorch base — bootstrap installs everything
+        #   2. Default to RunPod's pytorch base (bootstrap installs everything)
         # When the image is our pre-baked ghcr.io/honkware/blockquant:*, bootstrap
         # short-circuits because every dep is already installed (see bootstrap()).
         image = self.image or "runpod/pytorch:1.0.3-cu1290-torch280-ubuntu2204"
@@ -257,7 +259,7 @@ class RunPodProvider(Provider):
             # Mount the volume at /workspace, where remote/quant.py puts the
             # model, HF cache, work dir, and outputs. The runpod SDK defaults
             # this to /runpod-volume, which left the volume unused and crammed
-            # everything onto the (smaller) container disk — the big 35B model
+            # everything onto the (smaller) container disk; the big 35B model
             # then overflowed it and the quant never started.
             volume_mount_path="/workspace",
             support_public_ip=True,
@@ -317,13 +319,19 @@ class RunPodProvider(Provider):
         only when confirmed. On failure, logs the console URL and returns
         False. Never raises, so it is safe in a finally.
         """
-        rp = _ensure_runpod()
-        rp.api_key = self.api_key
-
         def _request_terminate():
+            req = urllib.request.Request(
+                f"https://rest.runpod.io/v1/pods/{instance_id}",
+                method="DELETE",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            )
             try:
-                rp.terminate_pod(instance_id)
-                return None
+                with urllib.request.urlopen(req, timeout=20):
+                    return None
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return None
+                return e
             except Exception as e:  # noqa: BLE001
                 return e
 
@@ -423,9 +431,7 @@ class RunPodProvider(Provider):
         except RuntimeError as e:
             return {"status": "failed", "id": instance_id, "error": str(e)}
 
-    # ------------------------------------------------------------------
     # SSH
-    # ------------------------------------------------------------------
 
     def _connect_ssh(self, instance_id: str, retries: int = 20):
         """Open a paramiko SSH client with keepalive and exp-backoff retries."""
@@ -468,9 +474,26 @@ class RunPodProvider(Provider):
 
     def _exec(self, client, command: str, timeout: int = 3600) -> dict:
         stdin, stdout, stderr = client.exec_command(self._with_pod_env(command), timeout=timeout)
+        err_chunks: list[bytes] = []
+        err_exc: list[BaseException] = []
+
+        def _drain_stderr() -> None:
+            try:
+                err_chunks.append(stderr.read())
+            except BaseException as exc:  # noqa: BLE001
+                err_exc.append(exc)
+
+        t = threading.Thread(target=_drain_stderr, daemon=True)
+        t.start()
+        try:
+            out_bytes = stdout.read()
+        finally:
+            t.join()
+        if err_exc:
+            raise err_exc[0]
         exit_code = stdout.channel.recv_exit_status()
-        out = stdout.read().decode("utf-8", errors="replace")
-        err = stderr.read().decode("utf-8", errors="replace")
+        out = out_bytes.decode("utf-8", errors="replace")
+        err = (err_chunks[0] if err_chunks else b"").decode("utf-8", errors="replace")
         return {"stdout": out, "stderr": err, "code": exit_code}
 
     # sshd on a RunPod pod is started outside the container's process tree, so
@@ -488,15 +511,14 @@ class RunPodProvider(Provider):
         exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in cls.POD_ENV.items())
         return f"export {exports}; {command}"
 
-    def run(self, instance_id: str, command: str, retries: int = 4) -> dict:
+    def run(self, instance_id: str, command: str, retries: int = 4, timeout: int = 300) -> dict:
         """Run a command via SSH with reconnect-on-transient-error.
 
         The poll-loop callers (get_progress, is_pipeline_running) hit this
         every ~20s for hours; over a long run, paramiko's idle SSH channel
-        will eventually be reset by Windows TCP / RunPod ingress / antivirus.
-        Without retry, that single reset terminates the whole pod via the
-        outer finally block — losing hours of remote quant progress for a
-        recoverable network blip.
+        will eventually be reset by TCP / RunPod ingress. Without retry, that
+        single reset terminates the whole pod via the outer finally block,
+        losing hours of remote quant progress for a recoverable network blip.
         """
         paramiko = _ensure_paramiko()
         transient_excs = (
@@ -508,11 +530,10 @@ class RunPodProvider(Provider):
         last_err = None
         for attempt in range(retries):
             try:
-                client = self._connect_ssh(instance_id)
+                client = self._connect_ssh(instance_id, retries=3)
             except Exception as e:
-                # _connect_ssh has its own retry; if even that gave up,
-                # treat it as transient and bubble through the outer loop.
                 last_err = e
+                self._ssh_endpoint = None
                 wait = min(2 ** attempt, 15)
                 logger.warning(
                     f"SSH connect failed (run attempt {attempt + 1}/{retries}, "
@@ -521,9 +542,10 @@ class RunPodProvider(Provider):
                 time.sleep(wait)
                 continue
             try:
-                return self._exec(client, command, timeout=43200)
+                return self._exec(client, command, timeout=timeout)
             except transient_excs as e:
                 last_err = e
+                self._ssh_endpoint = None
                 if attempt == retries - 1:
                     raise
                 wait = min(2 ** attempt, 15)
@@ -532,14 +554,11 @@ class RunPodProvider(Provider):
                     f"retry in {wait}s): {e}"
                 )
                 time.sleep(wait)
-                # Drop any cached endpoint so the next _connect_ssh re-resolves
-                # if the pod's port changed (rare, but defensible).
             finally:
                 try:
                     client.close()
                 except Exception:
                     pass
-        # Loop exhausted without returning — surface the last error.
         raise RuntimeError(
             f"run() exhausted {retries} retries on {instance_id}: {last_err}"
         )
@@ -549,10 +568,10 @@ class RunPodProvider(Provider):
 
         A backgrounded remote process keeps the SSH channel open long after it
         has started, so run() (which blocks on recv_exit_status) stalls the
-        caller for minutes on a launch — which left the progress poll, and thus
-        the embed, frozen until the launch finally returned. Here we send the
-        command, read the one line it echoes (the pid), and return immediately,
-        leaving the process running.
+        caller for minutes on a launch, leaving the progress poll and embed
+        frozen until the launch finally returned. Here we send the command,
+        read the one line it echoes (the pid), and return immediately, leaving
+        the process running.
         """
         client = self._connect_ssh(instance_id)
         try:
@@ -696,9 +715,7 @@ class RunPodProvider(Provider):
             except Exception:
                 pass
 
-    # ------------------------------------------------------------------
-    # Bootstrap — idempotent
-    # ------------------------------------------------------------------
+    # Bootstrap (idempotent)
 
     def _probe_remote_python(self, instance_id: str) -> str:
         """Discover the python binary inside the pod that has torch importable.
@@ -719,15 +736,16 @@ class RunPodProvider(Provider):
             "  if $p -c 'import torch' >/dev/null 2>&1; then WINNER=$p; break; fi; "
             "done; "
             "echo ${WINNER:-$FIRST}",
+            timeout=60,
         )
         py = probe["stdout"].strip() or "python3"
         self._remote_py = py
         return py
 
     def bootstrap(self, instance_id: str, exllamav3_local_dir: Path | None = None) -> bool:
-        # Pre-baked image short-circuit — every dep is in the image already
-        # and /opt/blockquant/quant.py is in place. Just run the health check
-        # and we're done.
+        # Pre-baked image short-circuit: every dep is in the image already
+        # and /opt/blockquant/quant.py is in place. Run the health check
+        # and return.
         if self.image and "blockquant" in self.image.lower():
             py = self._probe_remote_python(instance_id)
             logger.info(f"Pre-baked image detected ({self.image}); skipping bootstrap")
@@ -736,12 +754,10 @@ class RunPodProvider(Provider):
             # torch/exllamav3 fail to import OR exllamav3 is older than the
             # minimum, so a stale bake fails fast here instead of silently
             # quantizing with outdated kernels.
-            # Read the version robustly: a git/source install (master) doesn't
-            # set exllamav3.__version__ at the top level the way a PyPI wheel
-            # does, so prefer installed package metadata and fall back through
-            # the module attrs. If the version can't be determined at all, the
-            # gate fails OPEN (import already succeeded, which is the real
-            # signal) rather than rejecting a working image.
+            # A git/source install does not set exllamav3.__version__ at top
+            # level the way a wheel does, so prefer package metadata and fall
+            # back through module attrs. If the version cannot be determined,
+            # fail open because the import already succeeded.
             mn = _MIN_EXLLAMAV3
             health_code = (
                 "import torch, sys\n"
@@ -765,7 +781,7 @@ class RunPodProvider(Provider):
                 "p = tuple(int(x) for x in v.split('+')[0].split('.')[:3] if x.isdigit())\n"
                 f"sys.exit(7 if (p and p < {mn}) else 0)\n"
             )
-            health = self.run(instance_id, f"{py} -c {shlex.quote(health_code)}")
+            health = self.run(instance_id, f"{py} -c {shlex.quote(health_code)}", timeout=60)
             if health["code"] == 7:
                 logger.error(
                     f"Pre-baked image {self.image} ships an ExLlamaV3 older than "
@@ -781,53 +797,58 @@ class RunPodProvider(Provider):
                 )
                 return False
             logger.info(f"Health check output:\n{health['stdout'].strip()}")
-            # Ensure hf_transfer is present even on an older bake that predates
-            # it (idempotent + fast if already installed). remote/quant.py only
-            # enables the parallel downloader when the package imports.
-            self.run(instance_id, f"{py} -m pip install -q hf_transfer || true")
+            # Skip pip when hf_transfer is already baked into the image.
+            self.run(
+                instance_id,
+                f"{py} -c 'import hf_transfer' 2>/dev/null || {py} -m pip install -q hf_transfer || true",
+                timeout=120,
+            )
             return True
 
         # Always probe so run_pipeline has the right interpreter, even on fast-path.
         py = self._probe_remote_python(instance_id)
-        # Note whether the selected interpreter already has torch so it's visible in logs.
+        # Log whether the selected interpreter already has torch.
         torch_check = self.run(
             instance_id,
             f"{py} -c 'import torch; print(torch.__version__)' 2>/dev/null || echo MISSING",
+            timeout=60,
         )
         torch_ver = torch_check["stdout"].strip()
         logger.info(f"Using remote interpreter: {py}  (torch: {torch_ver})")
         print(f"      remote python: {py}  torch: {torch_ver}", flush=True)
 
         # Fast-path: if a prior run on this pod already bootstrapped, skip.
-        check = self.run(instance_id, f"test -f {BOOTSTRAP_MARKER} && echo yes || echo no")
+        check = self.run(instance_id, f"test -f {BOOTSTRAP_MARKER} && echo yes || echo no", timeout=30)
         if check["stdout"].strip() == "yes":
             logger.info("Pod already bootstrapped")
             return True
 
-        # The base image ships torch + CUDA — only add what's missing.
+        # The base image ships torch + CUDA; only add what is missing.
         # ninja-build + build-essential are required for exllamav3's JIT C++ extension.
         logger.info("Installing system packages...")
         result = self.run(
             instance_id,
             "apt-get update && apt-get install -y --no-install-recommends "
             "git wget ca-certificates ninja-build build-essential",
+            timeout=1800,
         )
         if result["code"] != 0:
             logger.error(f"System bootstrap failed: {result['stderr'][:2000]}")
             return False
 
-        result = self.run(instance_id, f"{py} -m pip install --upgrade pip")
+        result = self.run(instance_id, f"{py} -m pip install --upgrade pip", timeout=600)
         if result["code"] != 0:
             logger.warning(f"pip upgrade warning: {result['stderr'][:200]}")
 
         # If the selected interpreter has no torch, install it against the image's CUDA.
         if torch_ver in ("", "MISSING"):
-            logger.info("No torch on selected interpreter — installing torch==2.6 cu124...")
+            logger.info("No torch on selected interpreter; installing torch==2.6 cu124...")
             print("      installing torch==2.6 (base image has no torch on this python)", flush=True)
             result = self.run(
                 instance_id,
                 f"{py} -m pip install --no-cache-dir torch==2.6.0 "
                 f"--index-url https://download.pytorch.org/whl/cu124",
+                timeout=1800,
             )
             if result["code"] != 0:
                 logger.error(f"torch install failed: {result['stderr'][:2000]}")
@@ -985,13 +1006,11 @@ class RunPodProvider(Provider):
         logger.info(f"Health check output:\n{result['stdout'].strip()}")
 
         # Mark bootstrapped so a re-run on the same pod is cheap.
-        self.run(instance_id, f"touch {BOOTSTRAP_MARKER}")
+        self.run(instance_id, f"touch {BOOTSTRAP_MARKER}", timeout=30)
         logger.info("Bootstrap complete")
         return True
 
-    # ------------------------------------------------------------------
-    # Pipeline — fire-and-forget; progress via tail-log
-    # ------------------------------------------------------------------
+    # Pipeline (fire-and-forget; progress via tail-log)
 
     # Single source of truth: the remote quant script lives at
     # backend/src/blockquant/remote/quant.py and is read at import time.
@@ -1156,7 +1175,7 @@ class RunPodProvider(Provider):
         return {"status": "started"}
 
     # Progress markers worth streaming to the controller/embed. Everything else
-    # in the log (exllamav3's per-submodule "Quantized: ...experts.N..." flood —
+    # in the log (exllamav3's per-submodule "Quantized: ...experts.N..." flood,
     # hundreds of lines per MoE layer) is dropped so it can't drown the clean
     # [progress] heartbeat or overwhelm the controller->bot stream, which left
     # the embed frozen on a 35B MoE. The [progress] line already carries the
@@ -1169,6 +1188,7 @@ class RunPodProvider(Provider):
     _PROGRESS_MARKERS = (
         r"\[download\]|\[progress\]|\[quantize\]|\[upload\]|\[done\]|"
         r"\[sc\]|\[kl\]|\[backfill\]|\[card\]|\[fatal\]|\[drafter\]|"
+        r"\[sample\]|\[exit\]|\[joberror\]|"
         r"Bootstrap complete|Pod ID|ERROR|Traceback|self-terminate"
     )
 
@@ -1187,7 +1207,7 @@ class RunPodProvider(Provider):
                 f"grep -aE '{self._PROGRESS_MARKERS}' {REMOTE_LOG} 2>/dev/null "
                 f"| tail -n {int(lines)} || echo NO_LOG"
             )
-        result = self.run(instance_id, cmd)
+        result = self.run(instance_id, cmd, timeout=30)
         return result["stdout"]
 
     def is_pipeline_running(self, instance_id: str) -> bool:
@@ -1212,6 +1232,7 @@ class RunPodProvider(Provider):
             instance_id,
             f"command -v pgrep >/dev/null 2>&1 || {{ echo running; exit 0; }}; "
             f"pgrep -f '{pats}' >/dev/null && echo running || echo done",
+            timeout=30,
         )
         return result["stdout"].strip() == "running"
 
@@ -1225,6 +1246,7 @@ class RunPodProvider(Provider):
             fetched = self.run(
                 self._pod_id,
                 f"cat {REMOTE_RESULT} 2>/dev/null || echo ''",
+                timeout=60,
             )
             raw = fetched["stdout"].strip()
             if not raw:
@@ -1236,13 +1258,11 @@ class RunPodProvider(Provider):
             return None
 
     def sync_outputs(self, instance_id: str, local_dir: Path, remote_rel_path: str = "") -> list[Path]:
-        # The remote script uploads directly to HuggingFace — nothing to sync.
+        # The remote script uploads directly to HuggingFace; nothing to sync.
         logger.info("RunPod: outputs uploaded to HF by remote script, skipping local sync")
         return []
 
-    # ------------------------------------------------------------------
-    # Cost — dynamic via SDK with hardcoded fallback
-    # ------------------------------------------------------------------
+    # Cost (dynamic via SDK with hardcoded fallback)
 
     def _lookup_live_price(self) -> float | None:
         """Live-fetch the price for self.gpu_type. Cached per instance."""
