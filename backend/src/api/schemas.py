@@ -147,6 +147,11 @@ class CreateJobRequest(BaseModel):
     def _v_org(cls, value: str) -> str:
         return validate_hf_org(value)
 
+    @field_validator("requester_id")
+    @classmethod
+    def _v_requester_id(cls, value: str | None) -> str:
+        return (value or "").strip()
+
     @field_validator("codebook")
     @classmethod
     def _v_codebook(cls, value: str) -> str:
@@ -226,6 +231,11 @@ class RetryJobRequest(BaseModel):
     requester_id: str = ""
     requester_name: str = ""
 
+    @field_validator("requester_id")
+    @classmethod
+    def _v_requester_id(cls, value: str | None) -> str:
+        return (value or "").strip()
+
 
 class SettingsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -288,6 +298,11 @@ class CreateCatBenchRequest(BaseModel):
     size_gb: float | None = Field(default=None, gt=0.0)
     format: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("requester_id")
+    @classmethod
+    def _v_requester_id(cls, value: str | None) -> str:
+        return (value or "").strip()
 
     @model_validator(mode="after")
     def _v_ref(self) -> CreateCatBenchRequest:
