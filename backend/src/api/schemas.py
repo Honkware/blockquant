@@ -64,7 +64,7 @@ class QuoteRequest(BaseModel):
     kl_split: bool | None = None
     subfolder: str = ""
     hf_org: str = ""
-    check_existing: bool = False
+    check_existing: bool | None = None
     needs_donor: bool = False
     donor_bpw: str | None = None
 
