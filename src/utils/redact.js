@@ -6,10 +6,10 @@ export const REDACTION_RULES = [
   [/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
   [/[MN][A-Za-z\d_-]{20,}\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{20,}/g, '[REDACTED]'],
   [/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]'],
-  [/\b(authorization)\s*[:=]\s*["']?(?:(?:Bearer|Basic)\s+)?[^\s,"']+["']?/gi, '$1=[REDACTED]'],
+  [/\b(authorization)(["']?)\s*[:=]\s*["']?(?:(?:Bearer|Basic)\s+)?[^\s,"'}\]]+["']?/gi, '$1$2=[REDACTED]'],
   [
-    /([A-Za-z0-9_-]*(?:token|password|secret|api[_-]?key|secret[_-]?key))\s*[:=]\s*["']?[^\s,"']+["']?/gi,
-    '$1=[REDACTED]',
+    /([A-Za-z0-9_-]*(?:token|password|secret|api[_-]?key|secret[_-]?key))(["']?)\s*[:=]\s*["']?[^\s,"'}\]]+["']?/gi,
+    '$1$2=[REDACTED]',
   ],
 ];
 

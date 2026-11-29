@@ -29,6 +29,9 @@ export function redactObject(input, seen = new WeakSet()) {
     };
     if (input.code != null) errOut.code = input.code;
     if (input.status != null) errOut.status = input.status;
+    if (input.cause !== undefined) {
+      errOut.cause = redactObject(input.cause, seen);
+    }
     if (config.LOG_INCLUDE_STACKS && input.stack) {
       errOut.stack = redactText(String(input.stack));
     }
