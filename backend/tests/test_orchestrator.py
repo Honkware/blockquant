@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 import tarfile
 import threading
 from typing import Any
@@ -10,6 +12,7 @@ from typing import Any
 import pytest
 
 from blockquant.orchestrator import (
+    OOM_RUNNER_SCRIPT,
     JobRunSpec,
     RemoteJobRunner,
     _diagnose_failure,
@@ -704,4 +707,94 @@ def test_chunk_split_exit_sentinel_without_trailing_newline_flushes_on_final_dra
     assert out.status == "failed"
     assert out.error == "Remote process OOM-killed (exit 137, oom_kills=1)"
     assert out.final_log_tail == "[exit] code=137 oom_kills=1 mem_limit=max"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_oom_runner_script_cr_progress_exit_one_matches_on_first_poll(tmp_path):
+    script = tmp_path / "bq-run.sh"
+    script.write_text(OOM_RUNNER_SCRIPT, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "/bin/sh",
+            str(script),
+            sys.executable,
+            "-c",
+            r"import sys; sys.stdout.write('100%|##########|\r'); sys.stdout.flush(); sys.exit(1)",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout.startswith(b"100%|##########|\r\n[exit] code=1 ")
+
+    backend = FakeBackend()
+    backend.log_chunks = [proc.stdout.decode("utf-8")]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error == "Remote process exited with code 1"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_oom_runner_script_partial_stdout_sigsegv_matches_on_first_poll(tmp_path):
+    script = tmp_path / "bq-run.sh"
+    script.write_text(OOM_RUNNER_SCRIPT, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "/bin/sh",
+            str(script),
+            sys.executable,
+            "-c",
+            "import os, signal, sys; sys.stdout.write('Loading layer 12...'); sys.stdout.flush(); os.kill(os.getpid(), signal.SIGSEGV)",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 139
+    assert proc.stdout.startswith(b"Loading layer 12...\n[exit] code=139 ")
+
+    backend = FakeBackend()
+    backend.log_chunks = [proc.stdout.decode("utf-8")]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error == "Remote process segfaulted (exit 139)"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_final_drain_flushes_buffered_partial_event_when_tail_log_raises():
+    class _FinalEventDropBackend(FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self._event_calls = 0
+
+        def tail_log(self, handle: InstanceHandle, log_path: str, offset_bytes: int = 0) -> LogChunk:
+            if log_path.endswith("bq-events.jsonl"):
+                self._event_calls += 1
+                if self._event_calls >= 2:
+                    raise RuntimeError("ssh drop on events final drain")
+            return super().tail_log(handle, log_path, offset_bytes=offset_bytes)
+
+    backend = _FinalEventDropBackend()
+    backend.event_chunks = ['{"kind":"fatal","msg":"disk full before flush"}']
+    backend.log_chunks = ["\n[exit] code=1 oom_kills=0 mem_limit=max\n"]
+    backend.process_running = False
+
+    events: list[dict[str, Any]] = []
+    polls: list[float] = []
+    out = RemoteJobRunner(on_event=events.append, _sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error == "disk full before flush"
+    assert out.events_seen == 1
+    assert any(ev.get("kind") == "fatal" and ev.get("msg") == "disk full before flush" for ev in events)
     assert backend.terminated == ["inst-1"]
