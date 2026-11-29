@@ -1,11 +1,20 @@
-FROM node:20-slim
+FROM node:20-slim AS deps
 
 WORKDIR /app
 
-COPY package*.json ./
-RUN npm ci --omit=dev
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 
-COPY src ./src
-COPY scripts ./scripts
+FROM node:20-slim AS runtime
 
-CMD ["npm", "run", "start"]
+WORKDIR /app
+
+ENV NODE_ENV=production
+
+COPY --from=deps --chown=node:node /app/node_modules ./node_modules
+COPY --chown=node:node package.json ./
+COPY --chown=node:node src ./src
+
+USER node
+
+CMD ["node", "src/index.js"]
