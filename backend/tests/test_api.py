@@ -3463,3 +3463,71 @@ def test_quote_auto_checks_existing_variants_and_binds_hf_token(monkeypatch):
         assert body_skip["variants_to_run"] == ["4.0", "6.0"]
         assert inspected == []
 
+
+def test_stop_during_inflight_provision_waits_for_pod_cleanup():
+    entered_provision = threading.Event()
+    running_pods: set[str] = set()
+
+    class _SlowProvisionBackend(_FakeControlBackend):
+        def provision(self, spec: ComputeSpec) -> InstanceHandle:
+            entered_provision.set()
+            time.sleep(0.04)
+            h = super().provision(spec)
+            running_pods.add(h.instance_id)
+            return h
+
+        def terminate(self, handle: InstanceHandle) -> bool:
+            running_pods.discard(handle.instance_id)
+            return super().terminate(handle)
+
+    backend = _SlowProvisionBackend()
+
+    def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                h = None
+                try:
+                    h = b.provision(spec.compute)
+                    if on_handle:
+                        on_handle(h)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return RunOutcome(status="cancelled", handle=h)
+                    return RunOutcome(status="complete", handle=h, result={"outputs": []})
+                finally:
+                    if h is not None:
+                        b.terminate(h)
+
+        return _Runner()
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_runner_factory,
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "auto_start": True,
+            },
+        )
+        assert created.status_code == 201
+        job_id = created.json()["id"]
+        assert entered_provision.wait(timeout=2.0)
+
+        stopped = client.post(
+            f"/api/v1/jobs/{job_id}/stop",
+            headers=_auth("api-tok"),
+            json={"reason": "stop during provision"},
+        )
+        assert stopped.status_code == 200
+        assert stopped.json()["job"]["status"] == "stopped"
+        assert running_pods == set()
+        assert len(backend.provisioned) == 1
+        assert backend.terminated == ["pod-fake-1"]
