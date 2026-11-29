@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 import time
 import uuid
@@ -13,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from api.auth import require_admin_token, require_api_token
-from api.executor import LEASE_TTL_S
+from api.executor import LEASE_TTL_S, _safe_positive_float, _safe_positive_int
 from api.schemas import (
     ApproveJobRequest,
     CancelJobRequest,
@@ -39,6 +38,7 @@ from blockquant.planner import (
     retry_min_vram,
 )
 from blockquant.preflight import (
+    DEFAULT_CATBENCH_MAX_GB,
     default_codebook_for_model,
     inspect_existing_repo,
     preflight_catbench,
@@ -66,18 +66,6 @@ def _format_sse(ev: dict[str, Any]) -> str:
     ev_kind = str(ev.get("kind") or "message").replace("\n", "").replace("\r", "")
     data = json.dumps(ev, separators=(",", ":"), ensure_ascii=False)
     return f"id: {ev_id}\nevent: {ev_kind}\ndata: {data}\n\n"
-
-
-def _safe_positive_float(value: Any) -> float:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
-        return float(value)
-    return 0.0
-
-
-def _safe_positive_int(value: Any) -> int:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
-        return int(value)
-    return 0
 
 
 def _runpod_catalog_and_balance(request: Request, gpu_count: int) -> tuple[list[dict[str, Any]], float | None]:
@@ -203,6 +191,22 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
 
 
 def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
+    if payload.kind == "catbench":
+        cb_payload = CreateCatBenchRequest(
+            model_id=payload.model_id,
+            revision=payload.revision,
+            provider=payload.provider,
+            requester_id=payload.requester_id,
+            requester_name=payload.requester_name,
+            is_admin=payload.is_admin,
+            ack_runpod_spend=payload.ack_runpod_spend,
+            max_gb=DEFAULT_CATBENCH_MAX_GB,
+            min_vram=payload.min_vram if "min_vram" in payload.model_fields_set else None,
+            size_gb=_safe_positive_float(payload.size_gb) or None,
+            metadata=dict(payload.metadata),
+        )
+        return _create_catbench_job_impl(cb_payload, request)
+
     db = request.app.state.db
     executor = request.app.state.executor
     settings = db.get_settings()
@@ -211,7 +215,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         raise HTTPException(status_code=409, detail="Job submissions are currently paused")
 
     max_v = int(settings.get("max_variants", 12))
-    if payload.kind == "quant" and len(payload.variants) > max_v:
+    if len(payload.variants) > max_v:
         raise HTTPException(status_code=422, detail=f"Too many variants ({len(payload.variants)}); max is {max_v}")
 
     # Always compute the authoritative quote server-side; never trust client routing or spend-ack fields.
@@ -219,39 +223,27 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     if size_gb <= 0.0 and isinstance(payload.quote, dict):
         size_gb = _safe_positive_float(payload.quote.get("size_gb"))
 
-    gpus, balance = _runpod_catalog_and_balance(request, 1 if payload.kind == "catbench" else payload.gpu_count)
-    if payload.kind == "catbench":
-        cb_qfn = request.app.state.catbench_quote_fn or quote_catbench
-        quote = cb_qfn(
-            model_id=payload.model_id,
-            size_gb=size_gb,
-            min_vram=payload.min_vram,
-            provider=payload.provider,
-            runpod_gpus=gpus,
-            runpod_balance=balance,
-            colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-        )
-    else:
-        qfn = request.app.state.quote_fn or quote_job
-        kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
-        quote = qfn(
-            model_id=payload.model_id,
-            variants=list(payload.variants),
-            size_gb=size_gb,
-            params_b=payload.params_b,
-            is_moe=payload.is_moe,
-            sc=payload.sc,
-            sc_lite=payload.sc_lite,
-            gpu_count=payload.gpu_count,
-            min_vram=payload.min_vram,
-            kl=bool(kl_eval),
-            kl_split_enabled=bool(settings.get("kl_split", True)),
-            provider=payload.provider,
-            runpod_gpus=gpus,
-            runpod_balance=balance,
-            colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-            already_uploaded=list(payload.already_uploaded),
-        )
+    gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
+    qfn = request.app.state.quote_fn or quote_job
+    kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
+    quote = qfn(
+        model_id=payload.model_id,
+        variants=list(payload.variants),
+        size_gb=size_gb,
+        params_b=payload.params_b,
+        is_moe=payload.is_moe,
+        sc=payload.sc,
+        sc_lite=payload.sc_lite,
+        gpu_count=payload.gpu_count,
+        min_vram=payload.min_vram,
+        kl=bool(kl_eval),
+        kl_split_enabled=bool(settings.get("kl_split", True)),
+        provider=payload.provider,
+        runpod_gpus=gpus,
+        runpod_balance=balance,
+        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+        already_uploaded=list(payload.already_uploaded),
+    )
 
     if payload.provider == "colab":
         if not quote.get("eligible", False) or quote.get("provider_selected") != "colab":
@@ -260,7 +252,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
                 detail=quote.get("fallback_reason") or quote.get("error") or "Colab backend is unavailable",
             )
 
-    immediate_start = bool(payload.auto_start or payload.is_quanter or payload.kind == "catbench")
+    immediate_start = bool(payload.auto_start or payload.is_quanter)
     needs_spend_ack = bool(quote.get("requires_runpod_spend_ack")) or (
         payload.provider == "auto" and quote.get("provider_selected") == "runpod"
     )
@@ -274,11 +266,6 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     acquired_leases: list[str] = []
 
     try:
-        if payload.kind == "catbench":
-            if not db.acquire_lease("catbench:global", job_id, "catbench", LEASE_TTL_S):
-                raise HTTPException(status_code=409, detail="Another CatBench job is already active")
-            acquired_leases.append("catbench:global")
-
         if payload.is_quanter and not payload.is_admin:
             if not payload.requester_id:
                 raise HTTPException(status_code=422, detail="requester_id is required for quanter jobs")
@@ -431,6 +418,11 @@ def approve_job(
     job = db.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if job["status"] != "pending_approval":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job {job_id!r} cannot be approved from status {job['status']!r}",
+        )
     quote = job.get("quote") or {}
     provider_req = (job.get("provider_requested") or "auto").lower()
     provider_sel = (job.get("provider_selected") or quote.get("provider_selected") or "").lower()
@@ -450,17 +442,60 @@ def approve_job(
         )
 
     is_catbench = job.get("kind") == "catbench"
-    if is_catbench:
-        if not db.acquire_lease("catbench:global", job_id, "catbench", LEASE_TTL_S):
-            raise HTTPException(status_code=409, detail="Another CatBench job is already active")
+    acquired_catbench_lease = False
+    now = time.time()
 
-    try:
+    if is_catbench:
+        with db.transaction() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+            if row["status"] != "pending_approval":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Job {job_id!r} cannot be approved from status {row['status']!r}",
+                )
+            conn.execute(
+                "DELETE FROM leases WHERE lease_key = 'catbench:global' AND expires_at <= ?",
+                (now,),
+            )
+            existing_lease = conn.execute(
+                "SELECT owner_id FROM leases WHERE lease_key = 'catbench:global' AND expires_at > ?",
+                (now,),
+            ).fetchone()
+            if existing_lease is not None:
+                raise HTTPException(status_code=409, detail="Another CatBench job is already active")
+            conn.execute(
+                """
+                INSERT INTO leases (lease_key, owner_id, kind, expires_at, acquired_at, updated_at, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("catbench:global", job_id, "catbench", now + float(LEASE_TTL_S), now, now, "{}"),
+            )
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'queued', approved_by = ?, approved_at = ?, updated_at = ?
+                WHERE id = ? AND status = 'pending_approval'
+                """,
+                (body.approved_by or None, now, now, job_id),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Job {job_id!r} cannot be approved from status {row['status']!r}",
+                )
+            updated_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        assert updated_row is not None
+        updated = db._row_to_job(updated_row)
+        acquired_catbench_lease = True
+    else:
         ok, updated = db.transition_job_status(
             job_id,
             {"pending_approval"},
             "queued",
             approved_by=body.approved_by or None,
-            approved_at=time.time(),
+            approved_at=now,
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
@@ -470,6 +505,7 @@ def approve_job(
                 detail=f"Job {job_id!r} cannot be approved from status {updated['status']!r}",
             )
 
+    try:
         executor.emit_and_persist(
             job_id,
             "status",
@@ -478,7 +514,7 @@ def approve_job(
         )
         executor.start_job(job_id)
     except Exception:
-        if is_catbench:
+        if acquired_catbench_lease:
             db.release_lease("catbench:global", owner_id=job_id)
         raise
     return updated
@@ -808,8 +844,7 @@ def catbench_preflight_endpoint(
     )
 
 
-@router.post("/api/v1/catbench", status_code=201, dependencies=[Depends(require_api_token)])
-def create_catbench_job(payload: CreateCatBenchRequest, request: Request) -> dict[str, Any]:
+def _create_catbench_job_impl(payload: CreateCatBenchRequest, request: Request) -> dict[str, Any]:
     db = request.app.state.db
     executor = request.app.state.executor
     settings = db.get_settings()
@@ -906,13 +941,17 @@ def create_catbench_job(payload: CreateCatBenchRequest, request: Request) -> dic
                 "metadata": dict(payload.metadata),
             }
         )
+        executor.emit_and_persist(job_id, "status", {"status": "queued", "kind": "catbench"}, stage="init")
+        executor.start_job(job_id)
     except Exception:
         db.release_lease("catbench:global", owner_id=job_id)
         raise
-
-    executor.emit_and_persist(job_id, "status", {"status": "queued", "kind": "catbench"}, stage="init")
-    executor.start_job(job_id)
     return job
+
+
+@router.post("/api/v1/catbench", status_code=201, dependencies=[Depends(require_api_token)])
+def create_catbench_job(payload: CreateCatBenchRequest, request: Request) -> dict[str, Any]:
+    return _create_catbench_job_impl(payload, request)
 
 
 @router.get("/api/v1/catbench/{job_id}", dependencies=[Depends(require_api_token)])

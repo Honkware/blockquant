@@ -50,13 +50,21 @@ def _safe_positive_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
     if isinstance(value, (int, float)):
-        return int(value) if math.isfinite(value) and value > 0 else default
+        if math.isfinite(value):
+            ival = int(value)
+            if ival > 0:
+                return ival
+        return default
     if isinstance(value, str):
         try:
             parsed = float(value.strip())
-            return int(parsed) if math.isfinite(parsed) and parsed > 0 else default
         except ValueError:
             return default
+        if math.isfinite(parsed):
+            ival = int(parsed)
+            if ival > 0:
+                return ival
+        return default
     return default
 
 

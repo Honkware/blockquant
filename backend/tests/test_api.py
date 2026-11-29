@@ -2371,3 +2371,200 @@ def test_catbench_retry_rejected_and_approve_enforces_global_lease():
         assert app.state.db.acquire_lease("catbench:global", "probe-after", "catbench", 60.0) is True
 
 
+def test_approve_active_catbench_and_concurrent_approve_preserve_global_lease(tmp_path):
+    started = threading.Event()
+    release_run = threading.Event()
+
+    def _blocking_runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, backend, spec):
+                handle = backend.provision(spec.compute)
+                if on_handle:
+                    on_handle(handle)
+                started.set()
+                release_run.wait(timeout=5.0)
+                return RunOutcome(
+                    status="complete",
+                    handle=handle,
+                    result={"status": "complete", "model_id": spec.runner_config["model_id"]},
+                )
+
+        return _Runner()
+
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=tmp_path / "approve_race.sqlite",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_blocking_runner_factory,
+        catbench_preflight_fn=lambda m, **kw: {"ok": True, "model_id": m, "revision": "", "gb": 16.0, "format": "bf16"},
+    )
+    try:
+        with TestClient(app) as client:
+            # 1) Active CatBench job receiving /approve must return 409 and keep catbench:global held.
+            created = client.post(
+                "/api/v1/catbench",
+                headers=_auth("api-tok"),
+                json={"model_id": "Qwen/Qwen3-8B", "provider": "runpod"},
+            )
+            assert created.status_code == 201
+            active_id = created.json()["id"]
+            assert started.wait(timeout=3.0)
+
+            dup_approve = client.post(
+                f"/api/v1/jobs/{active_id}/approve",
+                headers=_auth("adm-tok"),
+                json={"approved_by": "admin-1"},
+            )
+            assert dup_approve.status_code == 409
+            lease = app.state.db.get_lease("catbench:global")
+            assert lease is not None
+            assert lease["owner_id"] == active_id
+
+            blocked_new = client.post(
+                "/api/v1/catbench",
+                headers=_auth("api-tok"),
+                json={"model_id": "Qwen/Qwen3-4B", "provider": "runpod"},
+            )
+            assert blocked_new.status_code == 409
+
+            release_run.set()
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            # 2) Two concurrent /approve calls on one pending_approval CatBench job: 1x 200, 1x 409, lease kept.
+            started.clear()
+            release_run.clear()
+            app.state.db.create_job(
+                {
+                    "id": "cb-race-1",
+                    "kind": "catbench",
+                    "status": "pending_approval",
+                    "model_id": "Qwen/Qwen3-8B",
+                    "provider_requested": "runpod",
+                    "provider_selected": "runpod",
+                    "config": {"model_id": "Qwen/Qwen3-8B", "size_gb": 16.0},
+                    "quote": {"provider_selected": "runpod", "min_vram_gb": 24},
+                }
+            )
+            barrier = threading.Barrier(2)
+            statuses: list[int] = []
+            lock = threading.Lock()
+
+            def _do_approve() -> None:
+                barrier.wait(timeout=3.0)
+                resp = client.post(
+                    "/api/v1/jobs/cb-race-1/approve",
+                    headers=_auth("adm-tok"),
+                    json={"approved_by": "admin-race"},
+                )
+                with lock:
+                    statuses.append(resp.status_code)
+
+            t1 = threading.Thread(target=_do_approve)
+            t2 = threading.Thread(target=_do_approve)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            assert sorted(statuses) == [200, 409]
+            assert started.wait(timeout=3.0)
+            held = app.state.db.get_lease("catbench:global")
+            assert held is not None
+            assert held["owner_id"] == "cb-race-1"
+
+            release_run.set()
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+            assert app.state.db.get_job("cb-race-1")["status"] == "completed"
+            assert app.state.db.get_lease("catbench:global") is None
+    finally:
+        release_run.set()
+
+
+def test_jobs_endpoint_catbench_enforces_preflight_and_size_cap(monkeypatch):
+    import api.routes_jobs as routes_jobs
+
+    pf_calls: list[tuple[str, float]] = []
+
+    def _mock_preflight(model_id: str, *, revision: str = "", hf_token: str = "", max_gb: float = 64.0):
+        pf_calls.append((model_id, max_gb))
+        if "huge" in model_id.lower() or "gguf" in model_id.lower():
+            return {
+                "ok": False,
+                "model_id": model_id,
+                "revision": revision,
+                "gb": 200.0,
+                "format": "gguf" if "gguf" in model_id.lower() else "bf16",
+                "error": f"{model_id} rejected by CatBench preflight",
+            }
+        return {"ok": True, "model_id": model_id, "revision": revision, "gb": 16.0, "format": "bf16", "error": None}
+
+    monkeypatch.setattr(routes_jobs, "preflight_catbench", _mock_preflight)
+
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        # size_gb=0 must invoke preflight_catbench and reject oversized model with 422.
+        zero_resp = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={"kind": "catbench", "model_id": "Org/Huge200GBModel", "size_gb": 0, "provider": "runpod"},
+        )
+        assert zero_resp.status_code == 422
+
+        # Omitting size_gb must also invoke preflight_catbench and reject unsupported format with 422.
+        omitted_resp = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={"kind": "catbench", "model_id": "Org/Model-GGUF", "provider": "runpod"},
+        )
+        assert omitted_resp.status_code == 422
+
+        # Explicit size_gb above 64 GB cap must be rejected with 422 without launching a GPU.
+        cap_resp = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={"kind": "catbench", "model_id": "Org/ValidName", "size_gb": 96.0, "provider": "runpod"},
+        )
+        assert cap_resp.status_code == 422
+        assert pf_calls == [("Org/Huge200GBModel", 64.0), ("Org/Model-GGUF", 64.0)]
+        assert backend.provisioned == []
+
+        # Valid model passes preflight via POST /api/v1/jobs kind="catbench".
+        ok_resp = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={"kind": "catbench", "model_id": "Qwen/Qwen3-8B", "provider": "runpod"},
+        )
+        assert ok_resp.status_code == 201
+        assert ok_resp.json()["kind"] == "catbench"
+        assert ok_resp.json()["config"]["size_gb"] == 16.0
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+        assert len(backend.provisioned) == 1
+
+
+def test_safe_positive_int_rejects_fractional_sub_unit_values():
+    import api.executor as executor_mod
+    import api.routes_jobs as routes_jobs
+
+    for fn in (executor_mod._safe_positive_int, routes_jobs._safe_positive_int):
+        assert fn(0.5, 24) == 24
+        assert fn("0.5", 24) == 24
+        assert fn(0.999, 24) == 24
+        assert fn("0.999", 24) == 24
+        assert fn(1.9, 24) == 1
+        assert fn("1.9", 24) == 1
+        assert fn(True, 24) == 24
+        assert fn(False, 24) == 24
+        assert fn(float("nan"), 24) == 24
+        assert fn(float("inf"), 24) == 24
+        assert fn("inf", 24) == 24
+        assert fn(0, 24) == 24
+        assert fn(-4, 24) == 24
