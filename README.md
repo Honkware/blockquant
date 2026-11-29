@@ -7,8 +7,9 @@ Models are quantized with [ExLlamaV3](https://github.com/turboderp-org/exllamav3
 ## Quick start (Docker Compose)
 
 1. Copy `.env.example` to `.env` and set `BLOCKQUANT_API_TOKEN`, `BLOCKQUANT_ADMIN_TOKEN`, `BLOCKQUANT_SECRET_KEY`, `BOT_TOKEN`, `CLIENT_ID`, `GUILD_ID`, `ADMIN_IDS`, `HF_TOKEN`, and `HF_ORG`.
-2. Set `CADDY_DOMAIN` to your hostname (or keep `localhost` for local testing).
-3. Start the stack:
+2. Add `COLAB_OAUTH_CLIENT_ID`, `COLAB_OAUTH_CLIENT_SECRET`, `COLAB_OAUTH_REDIRECT_URI`, and `BLOCKQUANT_CHECKPOINT_REPO` (private HF dataset for preemption resume) for Google Colab, and/or `RUNPOD_API_KEY` (plus the optional `~/.ssh` mount in `docker-compose.yml`) for RunPod fallback.
+3. Set `CADDY_DOMAIN` to your hostname (or keep `localhost` for local testing).
+4. Start the stack:
 
 ```bash
 docker compose up -d --build
@@ -19,7 +20,7 @@ The Compose stack runs three services:
 - `bot`: Thin Node 20 Discord adapter talking to `http://api:8000` over HTTP and SSE.
 - `caddy`: Reverse proxy on ports 80 and 443 forwarding `/api/*` (with SSE flushing) and `/auth/colab/*` to `api:8000`.
 
-Enroll Google Colab accounts via the `bq colab add-account` CLI or the admin-protected `/auth/colab/start` OAuth route. See [docs/COLAB.md](docs/COLAB.md) for details.
+Enroll Google Colab accounts via `bq colab add-account` or the admin-protected `/auth/colab/start` OAuth route. With `provider=auto`, single-GPU jobs that fit Colab hardware gates (L4 24 GB, A100 40 GB, or H100 80 GB, T4 excluded, <=200 GB disk, <=83 GB RAM) run on Colab when an enrolled account has capacity; multi-GPU or larger jobs fall back to RunPod with explicit spend acknowledgement. See [docs/COLAB.md](docs/COLAB.md) and [docs/RUNPOD.md](docs/RUNPOD.md).
 
 ## Discord commands
 
@@ -40,12 +41,14 @@ Posts a request card in the channel with Approve, Deny, and Cancel buttons (or s
 | `codebook` | no | `auto` (`mul1` dense, `mcg` MoE), `mul1`, `mcg`, `3inst` |
 | `subfolder` | no | Subdirectory for multi-format repos (e.g. `BF16`) |
 | `gpu_count` | no | GPU count (`1-4`; multi-GPU routes to RunPod) |
-| `mtp_bits` | no | MTP head bits (`1-8`, `1.5/2.5/3.5`, or `16`) |
+| `mtp_bits` | no | MTP head bits (`1-8`, `1.5/2.5/3.5`, or `16`; default `4`) |
 | `ngram_bits` | no | N-gram embedding table bits (`1-8`) |
 | `draft_model` | no | Optional drafter repo quantized beside the base model |
-| `hq` | no | Promote select layers N times (`0-4`) |
+| `hq` | no | Promote select layers N times (`0-4`; default `0`, or `2` with `sc_mode:trace`) |
 
 Active jobs stream live SSE progress into a thread, including Colab bootstrapping, preemption, and checkpoint resume states, with a Stop button on both the request card and progress card.
+
+Published repos are named `{model}-exl3-{bpw}bpw`, or `-exl3-SC-{bpw}bpw-H{n}` for self-calibrated builds (`-SCT-` for `sc_mode:trace`). Suffixes `-V{n}`, `-M{n}`, `-NG{n}`, and `-HQ{n}` appear only when those options were pinned and took effect.
 
 ### Other commands
 
@@ -64,7 +67,7 @@ Active jobs stream live SSE progress into a thread, including Colab bootstrappin
 
 ## Operator CLI and local execution
 
-Use the `bq` CLI against the hosted control plane:
+Install the backend package (`pip install -e ./backend`) to use the `bq` CLI against the hosted control plane:
 
 ```bash
 export BLOCKQUANT_API_URL=https://bq.example.com
@@ -78,7 +81,7 @@ bq jobs events <job_id>
 bq colab list-accounts
 ```
 
-To run the portable runner directly on a local CUDA machine without Discord or the control plane:
+To run the portable runner directly on a local CUDA machine (with `pip install -e "./backend[ml]"` and `exllamav3` installed) without Discord or the control plane:
 
 ```bash
 python -m blockquant --model Qwen/Qwen3-8B --variants 4.0 --hf-org Honkware --provider local
