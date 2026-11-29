@@ -9,7 +9,12 @@ from typing import Any
 
 import pytest
 
-from blockquant.orchestrator import JobRunSpec, RemoteJobRunner, build_runner_bundle
+from blockquant.orchestrator import (
+    JobRunSpec,
+    RemoteJobRunner,
+    _diagnose_failure,
+    build_runner_bundle,
+)
 from blockquant.providers.base import (
     BackendCapabilities,
     BackendError,
@@ -570,4 +575,133 @@ def test_wrapper_exit_zero_with_result_breaks_on_first_poll_and_completes():
     assert out.status == "complete"
     assert out.result is not None
     assert out.result["outputs"][0]["variant"] == "4.0"
+    assert backend.terminated == ["inst-1"]
+
+
+class _SeqProcessBackend(FakeBackend):
+    def __init__(self, alive_seq: list[bool]):
+        super().__init__()
+        self._alive_seq = list(alive_seq)
+        self._alive_idx = 0
+
+    def exec(self, handle: InstanceHandle, cmd: str, timeout_s: int = 300, env=None) -> ExecResult:
+        if "kill -0" in cmd:
+            running = self._alive_seq[min(self._alive_idx, len(self._alive_seq) - 1)]
+            self._alive_idx += 1
+            return ExecResult(stdout="running\n" if running else "done\n", stderr="", code=0)
+        return super().exec(handle, cmd, timeout_s=timeout_s, env=env)
+
+
+def test_spurious_exit_zero_while_alive_then_real_exit_one_reports_code_one():
+    backend = _SeqProcessBackend([True, True, False])
+    backend.log_chunks = [
+        "[exit] code=0 oom_kills=0\n",
+        "still working\n",
+        "[exit] code=1 oom_kills=0 mem_limit=max\n",
+    ]
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 3
+    assert out.status == "failed"
+    assert out.error == "Remote process exited with code 1"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_spurious_exit_two_while_alive_then_real_oom_reports_oom_kill():
+    backend = _SeqProcessBackend([True, False])
+    backend.log_chunks = [
+        "[exit] code=2 oom_kills=0\n",
+        "[exit] code=137 oom_kills=1 mem_limit=42949672960\n",
+    ]
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 2
+    assert out.status == "failed"
+    assert out.error == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_diagnose_failure_prefers_explicit_exit_code_or_last_anchored_sentinel():
+    assert (
+        _diagnose_failure(["[exit] code=0 oom_kills=0", "[exit] code=1 oom_kills=0"])
+        == "Remote process exited with code 1"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0", "[exit] code=137 oom_kills=1"])
+        == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0", "[exit] code=0 oom_kills=0"])
+        == "Remote workload exited without producing a result file"
+    )
+    assert (
+        _diagnose_failure(["printed docs: [exit] code=1 oom_kills=0"])
+        == "Remote workload exited without producing a result file"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=0 oom_kills=0"], exit_code=1, oom_kills=0)
+        == "Remote process exited with code 1"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0"], exit_code=137, oom_kills=1)
+        == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0"], exit_code=0, oom_kills=0)
+        == "Remote workload exited without producing a result file"
+    )
+
+
+def test_embedded_exit_substring_does_not_latch_wrapper_exit_seen():
+    # Poll 1 logs an embedded substring while alive, poll 2 sees one transient False,
+    # poll 3 sees True again, and polls 4-5 confirm exit via two consecutive stopped checks.
+    backend = _SeqProcessBackend([True, False, True, False, False])
+    backend.log_chunks = ["printed docs: [exit] code=0 oom_kills=0\n"]
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 5
+    assert out.status == "failed"
+    assert out.error == "Remote workload exited without producing a result file"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_chunk_split_exit_sentinel_reassembles_and_diagnoses_oom():
+    backend = FakeBackend()
+    backend.log_chunks = [
+        "[exit] code=13",
+        "7 oom_kills=1 mem_limit=max\n",
+    ]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 2
+    assert out.status == "failed"
+    assert out.error == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    assert out.final_log_tail == "[exit] code=137 oom_kills=1 mem_limit=max"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_chunk_split_exit_sentinel_without_trailing_newline_flushes_on_final_drain():
+    backend = FakeBackend()
+    backend.log_chunks = [
+        "[exit] code=13",
+        "7 oom_kills=1 mem_limit=max",
+    ]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 2
+    assert out.status == "failed"
+    assert out.error == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    assert out.final_log_tail == "[exit] code=137 oom_kills=1 mem_limit=max"
     assert backend.terminated == ["inst-1"]

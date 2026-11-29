@@ -139,7 +139,7 @@ def build_runner_bundle() -> bytes:
     return buf.getvalue()
 
 
-_EXIT_SENTINEL_RE = re.compile(r"\[exit\]\s+code=(-?\d+)\s+oom_kills=(\d+)")
+_EXIT_SENTINEL_RE = re.compile(r"^\[exit\]\s+code=(-?\d+)\s+oom_kills=(\d+)(?:\s|$)")
 
 
 def _format_exit_failure(code: int, kills: int) -> str | None:
@@ -159,16 +159,19 @@ def _diagnose_failure(
     oom_kills: int = 0,
 ) -> str:
     """Extract a concise failure reason from the tail of the remote log."""
-    text = "\n".join(log_lines)
-    oom = _EXIT_SENTINEL_RE.search(text)
-    if oom:
-        msg = _format_exit_failure(int(oom.group(1)), int(oom.group(2)))
-        if msg:
-            return msg
-    elif exit_code is not None:
+    if exit_code is not None:
         msg = _format_exit_failure(exit_code, oom_kills)
         if msg:
             return msg
+    else:
+        for line in reversed(log_lines):
+            m = _EXIT_SENTINEL_RE.search(line)
+            if m:
+                msg = _format_exit_failure(int(m.group(1)), int(m.group(2)))
+                if msg:
+                    return msg
+                break
+    text = "\n".join(log_lines)
     if "cuda out of memory" in text.lower() or "outofmemoryerror" in text.lower():
         return "CUDA out of memory during remote run"
     for line in reversed(log_lines):
@@ -421,6 +424,7 @@ class RemoteJobRunner:
             events_offset = 0
             events_partial = ""
             log_offset = 0
+            log_partial = ""
             t_start = self._now()
             last_activity = t_start
             last_heartbeat = t_start
@@ -481,26 +485,42 @@ class RemoteJobRunner:
                     except json.JSONDecodeError:
                         pass
 
-            def _drain_raw_log() -> None:
-                nonlocal log_offset, last_activity, terminal_success_seen
+            def _process_raw_log_line(raw_line: str) -> None:
+                nonlocal terminal_success_seen
                 nonlocal wrapper_exit_seen, wrapper_exit_code, wrapper_oom_kills
+                line = raw_line.rstrip("\r")
+                recent_logs.append(line)
+                if "[done]" in line:
+                    terminal_success_seen = True
+                m = _EXIT_SENTINEL_RE.search(line)
+                if m:
+                    wrapper_exit_seen = True
+                    wrapper_exit_code = int(m.group(1))
+                    wrapper_oom_kills = int(m.group(2))
+
+            def _drain_raw_log(*, flush_partial: bool = False) -> None:
+                nonlocal log_offset, log_partial, last_activity
                 try:
                     chunk = backend.tail_log(handle, log_path, offset_bytes=log_offset)
                 except Exception:
-                    return
-                if chunk.next_offset > log_offset or chunk.text:
-                    log_offset = chunk.next_offset
-                    last_activity = self._now()
-                if chunk.text:
-                    for line in chunk.text.splitlines():
-                        recent_logs.append(line)
-                        if "[done]" in line:
-                            terminal_success_seen = True
-                        m = _EXIT_SENTINEL_RE.search(line)
-                        if m:
-                            wrapper_exit_seen = True
-                            wrapper_exit_code = int(m.group(1))
-                            wrapper_oom_kills = int(m.group(2))
+                    chunk = None
+                text = ""
+                if chunk is not None:
+                    if chunk.next_offset > log_offset or chunk.text:
+                        log_offset = chunk.next_offset
+                        last_activity = self._now()
+                    text = chunk.text
+                buf = log_partial + text
+                if buf:
+                    parts = buf.split("\n")
+                    for raw_line in parts[:-1]:
+                        _process_raw_log_line(raw_line)
+                    log_partial = parts[-1]
+                if flush_partial and log_partial:
+                    tail = log_partial
+                    log_partial = ""
+                    if tail.rstrip("\r"):
+                        _process_raw_log_line(tail)
 
             def _process_alive() -> bool:
                 if pid is not None:
@@ -599,7 +619,7 @@ class RemoteJobRunner:
             alive_at_end = backend.is_alive(handle)
             if alive_at_end:
                 _drain_events(flush_partial=True)
-                _drain_raw_log()
+                _drain_raw_log(flush_partial=True)
 
             result_obj: dict[str, Any] | None = None
             if alive_at_end:
