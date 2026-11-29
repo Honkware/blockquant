@@ -266,6 +266,19 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             except Exception:
                 pass
 
+    donor_repo = (payload.donor_repo or "").strip() or None
+    donor_bpw = (payload.donor_bpw or "").strip() or None
+    eff_needs_donor = bool(
+        payload.sc
+        and not donor_repo
+        and (
+            payload.needs_donor
+            if payload.needs_donor is not None
+            else bool(donor_bpw)
+        )
+    )
+    eff_donor_bpw = donor_bpw if eff_needs_donor else None
+
     gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
     qfn = request.app.state.quote_fn or quote_job
     kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
@@ -277,6 +290,8 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         is_moe=is_moe,
         sc=payload.sc,
         sc_lite=payload.sc_lite,
+        needs_donor=eff_needs_donor,
+        donor_bpw=eff_donor_bpw,
         gpu_count=payload.gpu_count,
         min_vram=payload.min_vram,
         kl=bool(kl_eval),
@@ -354,8 +369,9 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "ngram_bits": payload.ngram_bits,
             "hq": payload.hq,
             "draft_model": payload.draft_model,
-            "donor_repo": payload.donor_repo,
-            "donor_bpw": payload.donor_bpw,
+            "needs_donor": eff_needs_donor,
+            "donor_repo": donor_repo,
+            "donor_bpw": eff_donor_bpw,
             "gpu_count": payload.gpu_count,
             "min_vram": payload.min_vram,
             "min_ram_gb": quote.get("min_ram_gb"),
@@ -787,10 +803,16 @@ def retry_job(
     if bumped_vram is not None:
         new_cfg["min_vram"] = bumped_vram
 
-    prior_uploaded = list(old_cfg.get("already_uploaded") or [])
+    prior_uploaded = [
+        str(v).strip()
+        for v in (old_cfg.get("already_uploaded") or [])
+        if v is not None and str(v).strip()
+    ]
     already_uploaded = list(dict.fromkeys([*prior_uploaded, *sorted(succeeded)]))
     if already_uploaded:
         new_cfg["already_uploaded"] = already_uploaded
+    else:
+        new_cfg.pop("already_uploaded", None)
 
     existing_donor_repo = str(new_cfg.get("donor_repo") or "").strip()
     if existing_donor_repo:

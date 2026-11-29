@@ -120,6 +120,7 @@ class CreateJobRequest(BaseModel):
     ngram_bits: int | None = None
     hq: int | None = None
     draft_model: str | None = None
+    needs_donor: bool | None = None
     donor_repo: str | None = None
     donor_bpw: str | None = None
     gpu_count: int = Field(default=1, ge=1, le=8)
