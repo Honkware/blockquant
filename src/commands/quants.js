@@ -14,10 +14,31 @@ function line(q) {
   const tags = [
     q.bpw != null ? `${q.bpw}` : null,
     q.kind,
-    q.branches?.length ? `branches: ${q.branches.slice(0, 6).join(', ')}${q.branches.length > 6 ? ', …' : ''}` : null,
+    q.branches?.length ? `branches: ${q.branches.slice(0, 6).join(', ')}${q.branches.length > 6 ? ', ...' : ''}` : null,
   ].filter(Boolean).join(' · ');
-  const dl = q.downloads ? ` · ⬇ ${fmtN(q.downloads)}` : '';
-  return `${ours(q.id) ? '🧱 ' : ''}[\`${q.id}\`](https://huggingface.co/${q.id})${tags ? ` · ${tags}` : ''}${dl}`;
+  const dl = q.downloads ? ` · ${fmtN(q.downloads)} dl` : '';
+  return `${ours(q.id) ? '[ours] ' : ''}[\`${q.id}\`](https://huggingface.co/${q.id})${tags ? ` · ${tags}` : ''}${dl}`;
+}
+
+export function formatCapped(items, maxChars = 3900) {
+  const rows = items.map(line);
+  const full = rows.join('\n');
+  if (full.length <= maxChars) return full;
+  const shown = [];
+  let len = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const next = shown.length ? len + 1 + row.length : row.length;
+    const afterRemaining = rows.length - (i + 1);
+    const reserve = afterRemaining > 0 ? 1 + `...and ${afterRemaining} more`.length : 0;
+    if (next + reserve > maxChars) {
+      shown.push(`...and ${rows.length - i} more`);
+      break;
+    }
+    shown.push(row);
+    len = next;
+  }
+  return shown.join('\n');
 }
 
 // Not ephemeral: the point is that everyone can see what already exists before
@@ -32,8 +53,8 @@ export async function handleQuants(interaction) {
       }
       const recent = await recentBotQuants(config.LEDGER_ORGS);
       return interaction.editReply({
-        embeds: [embeds.info('🧱 Latest bot quants',
-          recent.length ? recent.map(line).join('\n') : 'Nothing published yet.')],
+        embeds: [embeds.info('Latest bot quants',
+          recent.length ? formatCapped(recent) : 'Nothing published yet.')],
       });
     }
     const modelId = hf.parseModelId(input);
@@ -44,10 +65,8 @@ export async function handleQuants(interaction) {
           'Nothing on Hugging Face yet. `/quant` can make one.')],
       });
     }
-    const shown = found.slice(0, 20).map(line);
-    if (found.length > shown.length) shown.push(`…and ${found.length - shown.length} more`);
     return interaction.editReply({
-      embeds: [embeds.info(`EXL3 quants of ${modelId} (${found.length})`, shown.join('\n').slice(0, 4000))],
+      embeds: [embeds.info(`EXL3 quants of ${modelId} (${found.length})`, formatCapped(found.slice(0, 50)))],
     });
   } catch (err) {
     log.warn(`/quants ${input} failed: ${err.message}`);

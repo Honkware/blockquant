@@ -1,4 +1,4 @@
-"""Local provider — runs pipeline directly on the current machine."""
+"""Local provider: runs pipeline directly on the current machine."""
 from blockquant.providers.base import Provider
 
 
@@ -12,5 +12,5 @@ class LocalProvider(Provider):
         pass
 
     def run(self, instance_id: str, command: str) -> dict:
-        # Not used for local — pipeline is called directly
+        # Not used for local: pipeline is called directly.
         return {"stdout": "", "stderr": "", "code": 0}

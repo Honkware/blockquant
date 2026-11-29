@@ -8,25 +8,33 @@ mkdirSync(logsDir, { recursive: true });
 
 const fmt = winston.format;
 const redactionRules = [
-  /hf_[A-Za-z0-9]{20,}/g,
-  /[MN][A-Za-z\d_-]{20,}\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{20,}/g,
-  /(token|authorization|password|secret)\s*[:=]\s*([^\s,]+)/gi,
+  [/\bhf_[A-Za-z0-9]{20,}/g, '[REDACTED]'],
+  [/\brpa_[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, '[REDACTED]'],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/[MN][A-Za-z\d_-]{20,}\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{20,}/g, '[REDACTED]'],
+  [/\b(authorization)\s*[:=]\s*(?:Bearer\s+)?[^\s,]+/gi, '$1=[REDACTED]'],
+  [/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]'],
+  [/\b(token|password|secret|api[_-]?key)\s*[:=]\s*[^\s,]+/gi, '$1=[REDACTED]'],
 ];
 
-function redactText(value) {
+export function redactText(value) {
   if (!config.LOG_REDACTION_ENABLED || typeof value !== 'string') return value;
   let out = value;
-  for (const rule of redactionRules) {
-    out = out.replace(rule, (match, key) => (key ? `${key}=[REDACTED]` : '[REDACTED]'));
+  for (const [pattern, replacement] of redactionRules) {
+    out = out.replace(pattern, replacement);
   }
   return out;
 }
 
-function redactObject(input) {
+export function redactObject(input, seen = new WeakSet()) {
   if (input == null) return input;
   if (typeof input === 'string') return redactText(input);
-  if (Array.isArray(input)) return input.map((v) => redactObject(v));
   if (typeof input !== 'object') return input;
+  if (seen.has(input)) return '[Circular]';
+  seen.add(input);
+
+  if (Array.isArray(input)) return input.map((v) => redactObject(v, seen));
 
   const out = {};
   for (const [k, v] of Object.entries(input)) {
@@ -34,7 +42,7 @@ function redactObject(input) {
       out[k] = '[REDACTED]';
       continue;
     }
-    out[k] = redactObject(v);
+    out[k] = redactObject(v, seen);
   }
   return out;
 }
@@ -59,9 +67,19 @@ const redactFormat = fmt((info) => {
   return info;
 });
 
-const consoleFormat = fmt.printf(({ timestamp, level, module, message }) => {
+const consoleFormat = fmt.printf(({ timestamp, level, module, message, stack, ...rest }) => {
   const tag = module ? `[${module}]` : '';
-  return `${timestamp} ${level} ${tag} ${redactText(String(message ?? ''))}`;
+  const metaKeys = Object.keys(rest);
+  let metaStr = '';
+  if (metaKeys.length > 0) {
+    try {
+      metaStr = ` ${JSON.stringify(redactObject(rest))}`;
+    } catch {
+      metaStr = ' [unserializable metadata]';
+    }
+  }
+  const stackStr = config.LOG_INCLUDE_STACKS && stack ? `\n${redactText(String(stack))}` : '';
+  return `${timestamp} ${level} ${tag} ${redactText(String(message ?? ''))}${metaStr}${stackStr}`;
 });
 
 const logger = winston.createLogger({

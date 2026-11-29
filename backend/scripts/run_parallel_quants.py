@@ -81,7 +81,7 @@ def main():
     ap.add_argument("--cloud", default="COMMUNITY")
     ap.add_argument("--log-dir", default="/tmp/blockquant-parallel")
     ap.add_argument("--dashboard-dir", default=str(REPO_ROOT / "backend" / "logs"),
-                    help="Where to write complete (header + stream) logs for log_dashboard.py.")
+                    help="Where to write complete (header + stream) per-variant logs.")
     ap.add_argument("--no-dashboard", action="store_true",
                     help="Skip the per-variant dashboard syncer.")
     ap.add_argument("--finalize-variants", default="3.0,4.0,4.5,5.0,6.0",

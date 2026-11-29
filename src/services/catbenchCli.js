@@ -13,7 +13,7 @@ const ROOT = config.ROOT_DIR;
 const SCRIPT = path.join(ROOT, 'backend', 'scripts', 'run_catbench_job.py');
 const STORE_SCRIPT = path.join(ROOT, 'backend', 'scripts', 'catbench_store.py');
 const PYTHON = config.PYTHON_BIN || path.join(ROOT, 'backend', 'venv', 'bin', 'python');
-const LOG_DIR = path.join(ROOT, 'backend', 'logs');
+const LOG_DIR = process.env.BQ_LOG_DIR || path.join(ROOT, 'backend', 'logs');
 const MIRROR_DIR = path.join(ROOT, 'data', 'catbench');
 
 // A result file is the only copy of what a pod produced, and a pod costs money.

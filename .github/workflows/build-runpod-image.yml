@@ -5,8 +5,8 @@ name: build-runpod-image
 # not pull from ghcr.io, so RUNPOD_IMAGE points at the Docker Hub copy.
 #
 # Triggered on:
-#   - push of any tag matching v*.*.*    (e.g. v0.1.0)  — produces :v0.1.0 + :latest
-#   - manual dispatch                                    — produces :sha-{shortsha}
+#   - push of any tag matching v*.*.*    (e.g. v0.1.0)  -> produces :v0.1.0 + :latest
+#   - manual dispatch                                    -> produces :sha-{shortsha} (plus inputs.tag if set)
 #
 # Image lands at: ghcr.io/honkware/blockquant, docker.io/<DOCKERHUB_USERNAME>/blockquant
 on:
@@ -36,7 +36,7 @@ jobs:
       # torch alone is ~4.5 GB compressed; a stock runner is tight once the
       # layers are unpacked and exported.
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
           tool-cache: true
           large-packages: true
@@ -71,6 +71,7 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=raw,value=sha-${{ github.sha }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
           labels: |
             org.opencontainers.image.title=BlockQuant RunPod
             org.opencontainers.image.description=Pre-baked ExLlamaV3 quantization image for RunPod pods.

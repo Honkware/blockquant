@@ -1,5 +1,5 @@
 /**
- * Hugging Face layout: one repo per (model × bpw) — `{modelName}-exl3-{bpw}bpw`.
+ * Hugging Face layout: one repo per (model x bpw), named `{modelName}-exl3-{bpw}bpw`.
  * This matches the RunPod backend convention: one upload target per variant,
  * no branch differentiation required.
  */

@@ -1,12 +1,16 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
 
 // catbenchCli pulls in config.js, which hard-exits on missing required env vars.
 process.env.BOT_TOKEN ??= 'test';
 process.env.CLIENT_ID ??= 'test';
 process.env.GUILD_ID ??= 'test';
 process.env.HF_TOKEN ??= 'test';
+
+const TMP_LOG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-catbench-logs-'));
+process.env.BQ_LOG_DIR = TMP_LOG_DIR;
 
 // Same shape as tests/runpodCli.test.js: mock the launcher, not child_process.
 // The controller is reparented to init and reports through files, so there is
@@ -28,9 +32,8 @@ vi.mock('../src/services/detached.js', () => ({
 }));
 
 const { runCatbench } = await import('../src/services/catbenchCli.js');
-const config = (await import('../src/config.js')).default;
 
-const LOG_DIR = path.join(config.ROOT_DIR, 'backend', 'logs');
+const LOG_DIR = TMP_LOG_DIR;
 const results = () => fs.readdirSync(LOG_DIR).filter((n) => /^catbench-.+-\d+\.json$/.test(n));
 const seeded = [];
 
@@ -53,6 +56,10 @@ describe('runCatbench finish handler', () => {
     for (const p of [...seeded, h.logPath, h.logPath.replace(/\.log$/, '.json')]) {
       if (p) fs.rmSync(p, { force: true });
     }
+  });
+
+  afterAll(() => {
+    fs.rmSync(TMP_LOG_DIR, { recursive: true, force: true });
   });
 
   it('leaves the result file on disk, so a pod is not paid for twice', async () => {

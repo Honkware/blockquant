@@ -11,7 +11,7 @@ const ROOT = config.ROOT_DIR;
 const SCRIPT = path.join(ROOT, 'backend', 'scripts', 'run_runpod_job.py');
 const PUBLISH = path.join(ROOT, 'backend', 'scripts', 'publish_quant.py');
 const PYTHON = config.PYTHON_BIN || path.join(ROOT, 'backend', 'venv', 'bin', 'python');
-const LOG_DIR = path.join(ROOT, 'backend', 'logs');
+const LOG_DIR = process.env.BQ_LOG_DIR || path.join(ROOT, 'backend', 'logs');
 
 const RE = {
   pod: /Pod ID:\s*(\S+)/,
@@ -221,6 +221,7 @@ export function runViaCli({
   maxRuntimeH = null,
   // Raised on a retry after the last attempt ran out of memory.
   minVram = null,
+  donor = false,
   onProgress,
 }) {
   return new Promise((resolve, reject) => {
@@ -299,7 +300,7 @@ export function runViaCli({
 
     // Reparented to init, stdout+stderr to a log file (see services/detached.js).
     // A bot restart or crash then leaves the controller running: it finishes the
-    // quant, uploads, and self-terminates its pod normally — instead of dying and
+    // quant, uploads, and self-terminates its pod normally instead of dying and
     // having its pod reaped (the pod name encodes this controller's pid). The bot
     // tails the log file for progress while it is alive. PYTHONUNBUFFERED keeps
     // the log line-buffered so the tail isn't ~8KB behind.
@@ -319,7 +320,7 @@ export function runViaCli({
         // jobId is what lets a restarted bot find the Discord message this
         // controller belongs to. Matching on modelId alone breaks the moment
         // two jobs share a model.
-        meta: { modelId, variants, jobId },
+        meta: { modelId, variants, jobId, ...(donor ? { donor: true } : {}) },
       });
     } catch (err) {
       return reject(err);
@@ -352,8 +353,9 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
     const samples = new Map(); // bpw -> decoded smoke-test reply
     let curBpw = variants[0];
     let curDownloadPct = 0;   // from [download] N% (monotonic)
-    let curQuantPct = 0;      // layer-based % from [progress] (monotonic)
-    let lastOverall = 0;      // overall bar never moves backward
+    const quantPctByBpw = new Map();
+    const overallByBpw = new Map();
+    let sharedOverall = 0;
     let podId = '';
     let stage = 'Provisioning';
     const scDone = new Set();   // self-calibration stages that have landed
@@ -371,20 +373,17 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
     let etaAt = null;
     let dl = null;
 
+    const SHARED_STAGES = new Set(['Provisioning', 'Downloading', 'Calibrating']);
+
     // Each phase maps its REAL percent into a band of the overall bar, so the
     // bar climbs smoothly the whole run (download 4->25, quantize 25->90), and
-    // a monotonic clamp keeps stale lines (the poll reprints its window) from
-    // ever knocking the bar backward.
+    // per-variant monotonic clamps keep stale lines from knocking a variant
+    // backward without freezing variant 2..N on multi-variant SC pods.
     const report = (message) => {
       let overall;
-      // A self-calibrated job spends most of its life before the converter
-      // starts, so the quantize band has to make room for it. A plain quant
-      // keeps the old split -- it must not stall at 15 waiting for a phase
-      // that never comes.
       const qLow = sc ? 55 : 25;
+      const curQuantPct = quantPctByBpw.get(curBpw) ?? 0;
       switch (stage) {
-        // Renting, waiting for SSH and pulling the image is ~5 minutes of a
-        // 45-minute job, so it gets a band rather than a single number.
         case 'Provisioning': overall = Math.round((provStep / 4) * 10); break;
         case 'Downloading':  overall = 10 + Math.round((curDownloadPct / 100) * (sc ? 5 : 15)); break;
         case 'Calibrating':  overall = 15 + Math.round(scProgress(scDone, scStage, scFrac) * 40); break;
@@ -395,8 +394,14 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
         case 'Complete':     overall = 100; break;
         default:             overall = 0;
       }
-      if (overall < lastOverall) overall = lastOverall;
-      lastOverall = overall;
+      if (SHARED_STAGES.has(stage)) {
+        if (overall < sharedOverall) overall = sharedOverall;
+        sharedOverall = overall;
+      } else {
+        const floor = Math.max(sharedOverall, overallByBpw.get(curBpw) ?? 0);
+        if (overall < floor) overall = floor;
+        overallByBpw.set(curBpw, overall);
+      }
       onProgress?.({
         stage,
         message,
@@ -421,12 +426,11 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
       let m;
       if ((m = RE.step.exec(line))) {
         provStep = Math.max(provStep, Number(m[1]));
-        // Only while still provisioning: [4/6] arrives after bootstrap, and the
-        // phase markers own the bar from there.
         if (stage === 'Provisioning') return report(m[2].trim().slice(0, 60));
         return;
       }
       if ((m = RE.uploadBeat.exec(line))) {
+        curBpw = m[1];
         stage = 'Uploading';
         return report(`pushing ${m[1]} bpw · ${Math.round(Number(m[2]) / 60)}m`);
       }
@@ -444,6 +448,7 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
         return report('measuring KL');
       }
       if ((m = RE.sampleStart.exec(line))) {
+        curBpw = m[1];
         stage = 'Testing';
         return report('test prompt');
       }
@@ -464,6 +469,7 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
         return;
       }
       if ((m = RE.uploadDone.exec(line))) {
+        curBpw = m[1];
         results.set(m[1], m[2]);
         stage = 'Uploading';
         return report(`Uploaded ${m[1]} bpw`);
@@ -505,18 +511,21 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
         return report(`donor ${m[1].trim().slice(0, 60)}`);
       }
       if ((m = RE.quantProgress.exec(line))) {
-        // pct is layer/total*100 (global, monotonic). "(preparing)" lines have
-        // pct 0 during the measure phase -> bar holds at the band start.
+        const bpw = m[1];
         const pct = parseInt(m[2], 10);
-        if (pct < curQuantPct) return;          // stale line the poll reprinted
-        curBpw = m[1];
-        curQuantPct = pct;
+        const prevPct = quantPctByBpw.get(bpw) ?? 0;
+        if (pct < prevPct) return;
+        if (bpw !== curBpw) {
+          layer = null;
+          layers = null;
+          etaAt = null;
+        }
+        curBpw = bpw;
+        quantPctByBpw.set(bpw, pct);
         stage = 'Quantizing';
         const lm = /layer\s+(\d+)\/(\d+)/.exec(m[3] || '');
         if (lm) [layer, layers] = [Number(lm[1]), Number(lm[2])];
         const secs = etaSeconds(m[4]);
-        // Absolute, for a <t:..:R> that ticks on its own. Only moved when it
-        // shifts by a minute, so the card is not re-edited for every line.
         if (secs != null) {
           const at = Date.now() + secs * 1000;
           if (!etaAt || Math.abs(at - etaAt) > 60_000) etaAt = at;
@@ -525,6 +534,11 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
         return report(`${pct}%${eta}`);
       }
       if ((m = RE.quantizeStart.exec(line))) {
+        if (m[1] !== curBpw) {
+          layer = null;
+          layers = null;
+          etaAt = null;
+        }
         curBpw = m[1];
         stage = 'Quantizing';
         return report(`Quantizing ${m[1]} bpw`);
@@ -560,8 +574,8 @@ export function attachToCli(handle, { variants, onProgress, sc = false }) {
     }
 
     // Tail the log file (the controller writes to it, not to a pipe) and feed
-    // whole lines to the same parser. Polling is fine — progress lines arrive
-    // every few seconds at most.
+    // whole lines to the same parser. Polling is fine since progress lines
+    // arrive every few seconds at most.
     let buf = '';
     let readOffset = 0;
     const drain = () => {

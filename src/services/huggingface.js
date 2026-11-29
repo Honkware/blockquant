@@ -1,95 +1,12 @@
 import { spawn } from 'child_process';
 import path from 'path';
-import { writeFile } from 'fs/promises';
 import config from '../config.js';
 import { getLogger } from '../logger.js';
-import { DIRS } from './workspace.js';
 import { AppError, toAppError } from '../errors/taxonomy.js';
-import { exl3TreeUrl } from '../utils/hfExl3.js';
 
 const log = getLogger('huggingface');
 
-/** Parse last JSON object line from Python stdout (handles stray lines or \\r suffix on Windows). */
-function parseLastJsonObject(stdout) {
-  const lines = String(stdout ?? '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line.startsWith('{')) continue;
-    try {
-      return JSON.parse(line);
-    } catch {
-      /* keep scanning */
-    }
-  }
-  return null;
-}
-
-/** Minimal model card if generate_quant_readme.py fails — matches Qwen3.5-4B-8bpw-exl3 README layout. */
-async function writeFallbackQuantReadme(outputDir, meta) {
-  const repo = meta.sourceModel;
-  const shortName = String(repo).split('/').pop() ?? repo;
-  const bpw = meta.bpw;
-  const owner = config.HF_ORG?.trim() || '';
-  const fullRepoId = owner ? `${owner}/${meta.repoSuffix}` : meta.repoSuffix;
-  const hfBase = 'https://huggingface.co';
-  const branchRow =
-    meta.revision && owner
-      ? `| **HF branch** | \`${meta.revision}\` ([files](${hfBase}/${fullRepoId}/tree/${encodeURIComponent(meta.revision)})) |\n`
-      : '';
-  const thisRepoCell = owner
-    ? `[${fullRepoId}](${hfBase}/${fullRepoId})`
-    : `\`${meta.repoSuffix}\``;
-  const revisionInfra =
-    meta.revision && owner
-      ? `\n- Download this branch: \`huggingface-cli download ${fullRepoId} --revision ${meta.revision}\`\n`
-      : '';
-  const text = `---
-base_model: ${repo}
-library_name: exllamav3
-tags:
-- exl3
-- exllamav3
-- quantized
-- text-generation
-- blockquant
-- exllama
-quantization_format: exl3
-bits_per_weight: ${bpw}
----
-
-# ${shortName} — ${bpw} bpw EXL3
-
-This model is an [**EXL3**](https://github.com/turboderp-org/exllamav3)-quantized build of **[${repo}](${hfBase}/${repo})**, produced for GPU inference with **ExLlamaV3**.
-
-| | |
-| --- | --- |
-| **Base model** | [${repo}](${hfBase}/${repo}) |
-| **Format** | EXL3 (ExLlamaV3) |
-| **Bits per weight** | ${bpw} |
-| **This repo** | ${thisRepoCell} |
-${branchRow}
-## Inference
-${revisionInfra}
-- [TabbyAPI](https://github.com/theroyallab/tabbyAPI) (OpenAI-compatible API, ExLlamaV2/V3)
-- [text-generation-webui](https://github.com/oobabooga/text-generation-webui) with the **ExLlamaV3** loader
-- [ExLlamaV3](https://github.com/turboderp-org/exllamav3) directly
-
-## License and use
-
-Use and license follow the **base model**. See the base repository for terms, citation, and safety documentation.
-
----
-## Original model README (reference)
-
-_No upstream README was embedded (fallback card). See the base model repo for full documentation._
-`;
-  await writeFile(path.join(outputDir, 'README.md'), text, 'utf8');
-}
-
-// ── Helpers ─────────────────────────────────────────────────────────────────
+// Helpers
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -204,7 +121,7 @@ async function runPython(args, options = {}) {
   throw lastError;
 }
 
-// ── Pre-flight Checks ───────────────────────────────────────────────────────
+// Pre-flight Checks
 
 /**
  * Validate the HF token has write access and (optionally) check a model exists.
@@ -271,135 +188,6 @@ export async function findDonorQuant(modelName, minBpw) {
   return result.donor || null;
 }
 
-// ── Download ────────────────────────────────────────────────────────────────
-
-export async function downloadModel(modelUrl, onProgress) {
-  const modelId = parseModelId(modelUrl);
-  const scriptPath = path.join(config.ROOT_DIR, 'scripts', 'download_model.py');
-
-  log.info(`Downloading model: ${modelId}`);
-  onProgress?.('Downloading', 0, `Starting download of ${modelId}`);
-
-  try {
-    await runPython([scriptPath, modelId, DIRS.model], {
-      timeoutMs: config.HF_DOWNLOAD_TIMEOUT_MS,
-      attempts: config.HF_RETRY_MAX_ATTEMPTS,
-      env: { HF_TOKEN: config.HF_TOKEN, HF_HUB_ENABLE_HF_TRANSFER: '1' },
-      onStdout: (text) => parseStatus(text, onProgress),
-      onStderr: (text) => {
-        // huggingface_hub logs progress to stderr
-        if (text.includes('%|')) {
-          const match = text.match(/(\d+)%\|/);
-          if (match) onProgress?.('Downloading', parseInt(match[1]), 'Downloading files...');
-        }
-      },
-    });
-  } catch (err) {
-    throw toAppError(err, 'HF_DOWNLOAD_FAILED');
-  }
-
-  log.info(`Download complete: ${modelId}`);
-}
-
-// ── Model card (README) ────────────────────────────────────────────────────
-
-/**
- * Write README.md into outputDir: HF card YAML + quant intro + upstream base README.
- * Best-effort; failures are logged and do not throw (upload still proceeds).
- */
-export async function generateQuantReadme(outputDir, meta) {
-  const scriptPath = path.join(config.ROOT_DIR, 'scripts', 'generate_quant_readme.py');
-  const outFile = path.join(outputDir, 'README.md');
-  const owner = config.HF_ORG || '';
-  const args = [
-    scriptPath,
-    '--output',
-    outFile,
-    '--source-repo',
-    meta.sourceModel,
-    '--repo-name',
-    meta.repoSuffix,
-    '--bpw',
-    String(meta.bpw),
-    '--org',
-    owner,
-  ];
-  if (meta.revision) {
-    args.push('--revision', String(meta.revision));
-  }
-
-  try {
-    const raw = await runPython(args, {
-      timeoutMs: Math.min(config.HF_PREFLIGHT_TIMEOUT_MS * 2, 120_000),
-      attempts: 2,
-      retryable: true,
-      env: { HF_TOKEN: config.HF_TOKEN },
-    });
-    const j = parseLastJsonObject(raw);
-    if (j?.ok) {
-      log.info(`Wrote model README: ${outFile}`, { upstream_readme_found: j.upstream_readme_found });
-      return;
-    }
-    if (j && j.ok === false) {
-      log.error('generate_quant_readme reported failure', { error: j.error });
-    } else {
-      log.error('generate_quant_readme: unexpected output (no JSON ok line)', {
-        tail: String(raw ?? '').trim().slice(-400),
-      });
-    }
-  } catch (err) {
-    log.error('generate_quant_readme failed', { error: err.message });
-  }
-  try {
-    await writeFallbackQuantReadme(outputDir, meta);
-    log.info(`Wrote fallback model README: ${outFile}`);
-  } catch (err) {
-    log.error('Could not write fallback README.md (upload will lack model card)', { error: err.message });
-  }
-}
-
-// ── Upload ──────────────────────────────────────────────────────────────────
-
-export async function uploadModel(folderPath, repoName, onProgress, options = {}) {
-  const scriptPath = path.join(config.ROOT_DIR, 'scripts', 'upload_model.py');
-  const owner = config.HF_ORG || ''; // script will resolve to whoami if empty
-  const revision = options.revision ? String(options.revision) : '';
-
-  log.info(`Uploading ${repoName} from ${folderPath}`);
-  onProgress?.('Uploading', 0, `Uploading ${repoName}${revision ? `@${revision}` : ''}`);
-
-  const pyArgs = [scriptPath, folderPath, repoName, '--org', owner];
-  if (revision) pyArgs.push('--revision', revision);
-
-  let raw;
-  try {
-    raw = await runPython(pyArgs, {
-      timeoutMs: config.HF_UPLOAD_TIMEOUT_MS,
-      attempts: config.HF_RETRY_MAX_ATTEMPTS,
-      env: { HF_TOKEN: config.HF_TOKEN, HF_HUB_ENABLE_HF_TRANSFER: '1' },
-      onStdout: (text) => parseStatus(text, onProgress),
-    });
-  } catch (err) {
-    throw toAppError(err, 'HF_UPLOAD_FAILED');
-  }
-
-  const lines = raw.trim().split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const result = JSON.parse(lines[i]);
-      if (result.url) {
-        const treeUrl = result.tree_url ?? exl3TreeUrl(result.url);
-        log.info(`Upload success: ${result.url}`);
-        return { ...result, tree_url: treeUrl };
-      }
-      if (result.error) throw new AppError('HF_UPLOAD_FAILED', result.error);
-    } catch {
-      /* keep looking */
-    }
-  }
-  throw new AppError('HF_UPLOAD_FAILED', 'Upload finished but no result URL was returned');
-}
-
 export async function inspectUploadRepo(repoName, expected = {}) {
   const scriptPath = path.join(config.ROOT_DIR, 'scripts', 'check_repo.py');
   const owner = config.HF_ORG || '';
@@ -438,7 +226,7 @@ export async function inspectUploadRepo(repoName, expected = {}) {
   }
 }
 
-// ── Utilities ───────────────────────────────────────────────────────────────
+// Utilities
 
 /** Extract "org/model" from various URL formats. */
 /**
@@ -478,19 +266,4 @@ export function parseModelId(input) {
   }
 
   throw new Error(`Cannot parse model ID from: ${input}`);
-}
-
-function parseStatus(text, onProgress) {
-  if (!onProgress) return;
-  const matches = text.match(/\[STATUS\](.*?)\[\/STATUS\]/g);
-  if (!matches) return;
-  for (const m of matches) {
-    try {
-      const data = JSON.parse(m.replace(/^\[STATUS\]|\[\/STATUS\]$/g, ''));
-      const pct = Math.min(100, Math.round(parseFloat(data.completion) * 100));
-      onProgress(data.stage, pct, data.status || '');
-    } catch {
-      /* ignore malformed status */
-    }
-  }
 }

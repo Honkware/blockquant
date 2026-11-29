@@ -40,7 +40,11 @@ export async function recoverJobs({ client, resume }) {
     const job = c.kind === 'quant' ? carded.get(c.meta?.jobId) : null;
     if (job) {
       if (!byJob.has(job.id)) byJob.set(job.id, new Map());
-      for (const v of c.meta.variants || []) byJob.get(job.id).set(v, c);
+      if (c.meta?.donor) {
+        byJob.get(job.id).set('__donor__', c);
+      } else {
+        for (const v of c.meta.variants || []) byJob.get(job.id).set(v, c);
+      }
     } else if (c.running) {
       log.warn(`${c.kind} ${c.meta?.modelId || c.id} is still running (pid ${c.pid}) with no card to drive: ${c.logPath}`);
     } else {

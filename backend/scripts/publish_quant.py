@@ -8,8 +8,8 @@ parallel run, or all variants in a single run). For the given base model it:
      real sizes.
   2. Renders each card from ``backend/templates/card_template.md`` with the
      full cross-linked Quants table.
-  3. Pushes the card and coerces ``quantization_config.bits`` to int via
-     ``fix_repo_card_and_config.py --card-file``.
+  3. Coerces ``quantization_config.bits`` to int and pushes ``config.json``
+     (when changed), ``README.md``, and ``kl.svg`` in one atomic commit.
   4. Creates or reuses the per-model collection and adds every repo to it.
 
 This is model-agnostic and idempotent, so it doubles as a resync: re-run it
@@ -27,9 +27,7 @@ import argparse
 import json
 import os
 import pathlib
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 try:
@@ -43,7 +41,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "backend" / "src"))
 from blockquant import cards  # noqa: E402  (after sys.path setup)
 
-FIX_SCRIPT = REPO_ROOT / "backend" / "scripts" / "fix_repo_card_and_config.py"
 DEFAULT_VARIANTS = "3.0,4.0,4.5,5.0,6.0"
 
 
@@ -71,24 +68,28 @@ def _load_base_config(base_repo: str, token: str) -> dict:
         return {}
 
 
-def _repo_head_bits(repo_id: str, fallback: int | None) -> int | None:
-    """Head bits a published quant was actually made with, from its config.json.
-
-    This ran off a --head-bits CLI default for a long time, which is how every
-    card ended up claiming 8 regardless of the job. exllamav3 records the real
-    number in quantization_config, so read it.
-    """
+def _repo_metadata(repo_id: str, token: str | None) -> tuple[dict, dict]:
+    """Read (quantization_config, blockquant_prov) for a sibling quant repo."""
+    qcfg: dict = {}
+    prov: dict = {}
     try:
         from huggingface_hub import hf_hub_download
 
-        p = hf_hub_download(repo_id, "config.json", token=os.environ.get("HF_TOKEN") or None)
+        p = hf_hub_download(repo_id, "config.json", token=token or None)
         qcfg = json.loads(pathlib.Path(p).read_text(encoding="utf-8")).get("quantization_config") or {}
-        return int(qcfg["head_bits"])
     except Exception:
-        return fallback
+        pass
+    try:
+        from huggingface_hub import hf_hub_download
+
+        bp = hf_hub_download(repo_id, "blockquant.json", token=token or None)
+        prov = json.loads(pathlib.Path(bp).read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return qcfg, prov
 
 
-def _quant_rows(api, repos, cal_rows, head_bits) -> list[dict]:
+def _quant_rows(api, repos, cal_rows, head_bits, codebook, token: str | None = None) -> list[dict]:
     """Build the Quants-table rows from the sibling repos that exist on HF.
 
     Takes parsed repo records, not bpw strings: the repo id has to travel with
@@ -96,51 +97,106 @@ def _quant_rows(api, repos, cal_rows, head_bits) -> list[dict]:
     repos at one bpw (vision tower quantized or not) would point both rows at
     whichever name the old format string happened to produce.
     """
+    tok = token if token is not None else (os.environ.get("HF_TOKEN") or None)
     rows = []
     for r in repos:
         v, repo_id = r["variant"], r["repo_id"]
+        qcfg, prov = _repo_metadata(repo_id, tok)
+        q = prov.get("quant") or {}
         kl = kl_method = None
         try:
             from huggingface_hub import hf_hub_download
-            qp = hf_hub_download(repo_id, "bq_quality.json",
-                                 token=os.environ.get("HF_TOKEN") or None)
+            qp = hf_hub_download(repo_id, "bq_quality.json", token=tok)
             _q = json.loads(pathlib.Path(qp).read_text(encoding="utf-8"))
             kl = _q.get("kl_div")
-            # Carried so the table can name the corpus. Two quants measured on
-            # different ones are not comparable and the column must say so.
             kl_method = _q.get("kl_method")
         except Exception:
-            pass  # older quants predate the file; the column just stays empty
+            pass
+
+        row_head_bits = r.get("head_bits")
+        if row_head_bits is None:
+            if qcfg.get("head_bits") is not None:
+                row_head_bits = int(qcfg["head_bits"])
+            elif q.get("head_bits") is not None:
+                row_head_bits = int(q["head_bits"])
+            else:
+                row_head_bits = head_bits
+
+        row_vision_bits = r.get("vision_bits")
+        if row_vision_bits is None:
+            row_vision_bits = (
+                qcfg.get("vision_bits") if qcfg.get("vision_bits") is not None else q.get("vision_bits")
+            )
+
+        row_codebook = str(qcfg.get("codebook") or q.get("codebook") or codebook)
+        row_cal_rows = (qcfg.get("calibration") or {}).get("rows") or q.get("cal_rows") or cal_rows
+
         rows.append({
-            "variant": v, "head_bits": r.get("head_bits") or _repo_head_bits(repo_id, head_bits),
-            "sc": r.get("sc", False), "vision_bits": r.get("vision_bits"),
-            "sc_lite": r.get("sc_lite", False), "mtp_bits": r.get("mtp_bits"),
-            "ngram_bits": r.get("ngram_bits"), "hq": r.get("hq"),
+            "variant": v,
+            "head_bits": row_head_bits,
+            "sc": r.get("sc", False),
+            "vision_bits": row_vision_bits,
+            "sc_lite": r.get("sc_lite", False),
+            "mtp_bits": r.get("mtp_bits") if r.get("mtp_bits") is not None else q.get("mtp_bits"),
+            "ngram_bits": r.get("ngram_bits") if r.get("ngram_bits") is not None else q.get("ngram_bits"),
+            "hq": r.get("hq") if r.get("hq") is not None else q.get("hq"),
+            "codebook": row_codebook,
+            "donor_repo": q.get("donor_repo") or None,
+            "drafter_repo": q.get("drafter_repo") or prov.get("drafter_repo") or None,
             "repo_id": repo_id,
-            "cal_rows": cal_rows, "kl_div": kl, "kl_method": kl_method,
+            "cal_rows": int(row_cal_rows) if row_cal_rows else cal_rows,
+            "kl_div": kl,
+            "kl_method": kl_method,
             "size_gb": _real_size_gb(api, repo_id),
             "url": f"https://huggingface.co/{repo_id}",
         })
     return rows
 
 
-def _push_card(repo_id: str, base_repo: str, bpw: str, card_text: str) -> None:
-    """Hand the rendered card to fix_repo_card_and_config.py via --card-file
-    so config.json's bits coercion stays in one place."""
-    with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8",
-                                     suffix=".md") as tf:
-        tf.write(card_text)
-        tmp_path = tf.name
+def _coerced_config_bytes(repo_id: str, bpw: str, token: str | None) -> bytes | None:
+    """Return updated config.json bytes if bits/bits_per_weight need coercion."""
     try:
-        cmd = [
-            sys.executable, str(FIX_SCRIPT),
-            "--repo", repo_id, "--base", base_repo, "--bpw", bpw,
-            "--card-file", tmp_path,
-        ]
-        print(f"[publish] -> {' '.join(cmd)}", flush=True)
-        subprocess.run(cmd, check=True)
-    finally:
-        os.unlink(tmp_path)
+        from huggingface_hub import hf_hub_download
+
+        cfg_path = hf_hub_download(repo_id, "config.json", token=token or None)
+        cfg = json.loads(pathlib.Path(cfg_path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    qc = cfg.get("quantization_config")
+    if not isinstance(qc, dict):
+        return None
+    want_bits = int(float(bpw))
+    want_bpw = float(bpw)
+    if (
+        type(qc.get("bits")) is int
+        and qc.get("bits") == want_bits
+        and type(qc.get("bits_per_weight")) is float
+        and qc.get("bits_per_weight") == want_bpw
+    ):
+        return None
+    qc["bits"] = want_bits
+    qc["bits_per_weight"] = want_bpw
+    cfg["quantization_config"] = qc
+    return (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _commit_card(api, repo_id: str, bpw: str, card_text: str, svg: str | None,
+                 token: str | None) -> None:
+    """Push config.json (if coerced), README.md, and kl.svg in one atomic commit."""
+    from huggingface_hub import CommitOperationAdd
+
+    ops = [CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=card_text.encode("utf-8"))]
+    cfg_bytes = _coerced_config_bytes(repo_id, bpw, token)
+    if cfg_bytes is not None:
+        ops.append(CommitOperationAdd(path_in_repo="config.json", path_or_fileobj=cfg_bytes))
+    if svg:
+        ops.append(CommitOperationAdd(path_in_repo="kl.svg", path_or_fileobj=svg.encode("utf-8")))
+    api.create_commit(
+        repo_id=repo_id,
+        repo_type="model",
+        operations=ops,
+        commit_message="Update model card",
+    )
 
 
 def _discover_repos(api, base_name: str, hf_org: str) -> list[dict]:
@@ -153,7 +209,7 @@ def _discover_repos(api, base_name: str, hf_org: str) -> list[dict]:
     """
     found = []
     try:
-        for m in api.list_models(author=hf_org, limit=1000):
+        for m in api.list_models(author=hf_org, search=f"{base_name}-exl3", limit=1000):
             rid = getattr(m, "id", None) or getattr(m, "modelId", "") or ""
             owner, _, slug = rid.partition("/")
             if owner != hf_org:
@@ -181,13 +237,12 @@ def main():
                     help="'auto' to create/reuse a per-model collection, a collection slug to "
                          "add to, or 'off' to skip collections.")
     ap.add_argument("--cal-rows", type=int, default=250,
-                    help="Calibration rows shown in the recipe table.")
+                    help="Calibration rows fallback shown when a sibling has none recorded.")
     ap.add_argument("--head-bits", type=int, default=None,
                     help="Fallback only. Each repo's real head bits come from its own "
                          "config.json; this covers one that cannot be read.")
     ap.add_argument("--codebook", choices=["mcg", "mul1", "3inst"], default="mul1",
-                    help="Codebook shown in the recipe table. Quants made before "
-                         "mul1 became the default are mcg.")
+                    help="Fallback codebook shown when a sibling has none recorded.")
     ap.add_argument("--title", default=None,
                     help="Hand-curated card heading; auto-derived from the name when omitted.")
     args = ap.parse_args()
@@ -207,8 +262,6 @@ def main():
 
     variants = [v.strip() for v in args.variants.split(",") if v.strip()]
     if variants:
-        # --variants names plain builds; anything with an SC or vision
-        # component has to be discovered, since the flag carries only a number.
         repos = [{"variant": v, "sc": False, "head_bits": None, "vision_bits": None,
                   "slug": cards.exl3_repo_slug(base_name, v),
                   "repo_id": cards.exl3_repo_id(hf_org, base_name, v)}
@@ -219,10 +272,8 @@ def main():
               f"{', '.join(r['slug'] for r in repos) or 'none'}", flush=True)
     model_config = _load_base_config(args.base, token)
     license_id = cards.fetch_license(args.base, token)
-    quant_rows = _quant_rows(api, repos, args.cal_rows, args.head_bits)
+    quant_rows = _quant_rows(api, repos, args.cal_rows, args.head_bits, args.codebook, token=token)
 
-    # Resolve the collection slug once, up front. Splitting create from add keeps
-    # parallel finalizes concurrency-safe (each adds its own repo to one slug).
     if args.collection == "off":
         slug = ""
     elif args.collection == "auto":
@@ -243,20 +294,16 @@ def main():
         rendered = cards.render_exl3_card(
             base_repo=args.base, repo_id=repo_id, variant=v,
             head_bits=row["head_bits"], vision_bits=row.get("vision_bits"),
-            cal_rows=args.cal_rows, size_gb=row["size_gb"],
+            cal_rows=row["cal_rows"], size_gb=row["size_gb"],
             model_config=model_config, quant_rows=quant_rows,
             collection_url=coll_url, license_id=license_id,
-            quantized_by=hf_org, codebook=args.codebook, title_override=args.title,
+            quantized_by=hf_org, codebook=row["codebook"], title_override=args.title,
+            donor_repo=row.get("donor_repo"), drafter_repo=row.get("drafter_repo"),
             **{k: row.get(k) for k in ("sc", "sc_lite", "mtp_bits", "ngram_bits", "hq")
                if row.get(k) is not None},
         )
-        _push_card(repo_id, args.base, v, rendered)
-        # The card links kl.svg whenever build_kl_svg draws one.
         svg = cards.build_kl_svg(quant_rows, repo_id)
-        if svg:
-            api.upload_file(path_or_fileobj=svg.encode(), path_in_repo="kl.svg",
-                            repo_id=repo_id, repo_type="model",
-                            commit_message="Update KL chart")
+        _commit_card(api, repo_id, v, rendered, svg, token)
         cards.add_to_collection(slug, repo_id, token)
         print(f"[publish] {v} bpw done -> https://huggingface.co/{repo_id}", flush=True)
     if slug:

@@ -82,7 +82,7 @@ export function threadRow(threadUrl, keep = []) {
   );
 }
 
-// ── Request card ───────────────────────────────────────────────────────────
+// Request card
 
 /**
  * The request, in the channel. One message for its whole life: posted
@@ -114,7 +114,7 @@ export function requestCard(job, { state = 'pending', by = null, at = null } = {
   return e;
 }
 
-// ── Progress card ──────────────────────────────────────────────────────────
+// Progress card
 
 const SC_STAGE = { sc_trace: 'tracing', sc_rfn_probe: 'probing', sc_measure: 'measuring', sc_optimize: 'optimizing' };
 
@@ -162,7 +162,7 @@ export function progressCard(job, { rows, startedAt, spent = null, estimate = nu
   return e;
 }
 
-// ── Result card ────────────────────────────────────────────────────────────
+// Result card
 
 function resultLine(r) {
   if (!r.pushed) return `Failed: ${errorLine(r.error)}`;

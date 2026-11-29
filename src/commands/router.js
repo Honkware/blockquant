@@ -6,7 +6,7 @@ import { handleApproval } from './approval.js';
 import { handleStop, handleStopButton } from './stop.js';
 import { handleQuants } from './quants.js';
 import { handleHealth, handleHistory, handleQueueStatus } from './info.js';
-import { handleCache, handleConfig, handleDiag, handlePause, handleResume } from './admin.js';
+import { handleConfig, handleDiag, handlePause, handleResume } from './admin.js';
 import { toUserMessage } from '../errors/taxonomy.js';
 
 const log = getLogger('commands');
@@ -23,7 +23,6 @@ const handlers = {
   pause: handlePause,
   resume: handleResume,
   diag: handleDiag,
-  cache: handleCache,
 };
 
 /**
@@ -92,7 +91,7 @@ export async function routeCommand(interaction) {
         await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral });
       }
     } catch {
-      // interaction may have expired — nothing we can do
+      // interaction may have expired
     }
   }
 }

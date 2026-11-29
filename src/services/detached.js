@@ -30,12 +30,11 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 // scripts/status.mjs and by the tree-kill test without a bot environment.
 export const RUN_DIR = process.env.BQ_RUN_DIR || path.join(ROOT, 'backend', 'logs', 'controllers');
 
-// Run the command in the background, record its exit status, then exit. $! is
-// the backgrounded subshell, which lives exactly as long as the command does.
-// Written through a temp name so a reader never sees a half-written status.
+// Run the command in its own session/process group so stop.js can signal -pid
+// and terminate both the wrapper shell and its Python/child subprocess tree.
 const WRAPPER =
-  '{ "$@"; printf %s "$?" > "$BQ_STATUS.part" && mv "$BQ_STATUS.part" "$BQ_STATUS"; } &\n' +
-  'printf %s "$!" > "$BQ_PID"';
+  'setsid /bin/sh -c \'"$@" & child=$!; printf %s "$$" > "$BQ_PID.part" && mv "$BQ_PID.part" "$BQ_PID"; wait "$child"; printf %s "$?" > "$BQ_STATUS.part" && mv "$BQ_STATUS.part" "$BQ_STATUS"\' bq "$@" &\n' +
+  'i=0; while [ ! -s "$BQ_PID" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done';
 
 const SIGNALS = Object.entries(os.constants.signals);
 
@@ -45,6 +44,41 @@ function alive(pid) {
     return true;
   } catch (err) {
     return err.code === 'EPERM'; // exists, owned by someone else
+  }
+}
+
+function readBootTimeSec() {
+  try {
+    const m = /^btime\s+(\d+)/m.exec(fs.readFileSync('/proc/stat', 'utf8'));
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function matchesRecordedProcess(rec, btime) {
+  if (btime === null) return true; // non-Linux: /proc unavailable
+  try {
+    const rawCmd = fs.readFileSync(`/proc/${rec.pid}/cmdline`, 'utf8');
+    const parts = rawCmd.split('\0').filter(Boolean);
+    if (Array.isArray(rec.argv) && rec.argv.length > 0) {
+      if (!parts.includes(rec.argv[0])) return false;
+      if (rec.argv.length > 1 && rec.argv[1] && !parts.includes(rec.argv[1])) return false;
+    }
+    const stat = fs.readFileSync(`/proc/${rec.pid}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    if (close === -1) return false;
+    const after = stat.slice(close + 2).trim().split(/\s+/);
+    const startTicks = Number(after[19]);
+    if (!Number.isFinite(startTicks)) return false;
+    const startedSec = btime + startTicks / 100;
+    if (Number.isFinite(rec.startedAt) && Math.abs(startedSec - rec.startedAt / 1000) > 60) {
+      return false;
+    }
+    return true;
+  } catch {
+    // ENOENT means the process exited; EACCES means owned by another user.
+    return false;
   }
 }
 
@@ -173,6 +207,7 @@ export function list() {
   } catch {
     return [];
   }
+  const btime = readBootTimeSec();
   const out = [];
   for (const name of names) {
     let rec;
@@ -182,9 +217,8 @@ export function list() {
       continue;
     }
     const status = readStatus(rec.statusPath);
-    // pid reuse could in principle show a finished run as running. It would
-    // cost a spurious warning, never a killed job, so it is not worth /proc.
-    out.push({ ...rec, status, running: !status && alive(rec.pid) });
+    const running = !status && alive(rec.pid) && matchesRecordedProcess(rec, btime);
+    out.push({ ...rec, status, running });
   }
   return out.sort((a, b) => a.startedAt - b.startedAt);
 }

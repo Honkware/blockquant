@@ -165,7 +165,7 @@ export function convertCost(sizeGb, sc = false, isMoe = false, gpus = 1) {
 
 /**
  * Fetch the RunPod credit balance + current burn rate. Best-effort: returns
- * null on any failure so a preflight can degrade gracefully rather than block.
+ * null on any failure so a preflight can continue without blocking.
  */
 export async function getBalance() {
   const key = process.env.RUNPOD_API_KEY;
@@ -222,5 +222,3 @@ export function estimateCost(variantCount,
   }
   return { low, high, sc: true, calibration: cal, donor: needsDonor };
 }
-
-/** One-line preflight string for the approval embed; '' if balance unknown. */

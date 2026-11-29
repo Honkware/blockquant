@@ -1,5 +1,7 @@
 import fs from 'node:fs';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 
 // runpodCli pulls in config.js, which hard-exits on missing required env vars.
 // Provide throwaway values so the module loads under the test runner.
@@ -7,6 +9,9 @@ process.env.BOT_TOKEN ??= 'test';
 process.env.CLIENT_ID ??= 'test';
 process.env.GUILD_ID ??= 'test';
 process.env.HF_TOKEN ??= 'test';
+
+const TMP_LOG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-runpod-logs-'));
+process.env.BQ_LOG_DIR = TMP_LOG_DIR;
 
 // Mock the launcher, not child_process: the controller is reparented to init
 // and reports through files, so there is no child object to emit events on.
@@ -118,4 +123,8 @@ describe('runVariantWithRetry', () => {
     expect(out).toEqual([{ bpw: '5.0', url: 'https://hf/x' }]);
     expect(run).toHaveBeenCalledTimes(1);
   });
+});
+
+afterAll(() => {
+  fs.rmSync(TMP_LOG_DIR, { recursive: true, force: true });
 });
