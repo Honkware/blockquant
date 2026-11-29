@@ -3291,3 +3291,88 @@ def test_health_and_auto_quote_reflect_live_colab_ccu_info_and_exhaustion():
         db.close()
 
 
+def test_job_record_exposes_fallback_fields_and_preflights_omitted_size_gb():
+    from blockquant.db import Database
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db = Database(":memory:")
+    pool = ColabAccountPool(db, secret_key="job-fallback-test-key")
+    pool.enroll_account(
+        label="pro-plus-1",
+        refresh_token="rt-fb-1",
+        access_token="at-fb-1",
+        token_expiry=time.time() + 3600.0,
+        tier="pro_plus",
+        cu_balance=120.0,
+    )
+
+    preflight_calls: list[str] = []
+
+    def fake_preflight(model_id: str, **_kwargs):
+        preflight_calls.append(model_id)
+        if "70B" in model_id:
+            return {"size_gb": 140.0, "params_b": 70.0, "is_moe": False, "vocab_size": 128256}
+        return {"size_gb": 15.2, "params_b": 7.0, "is_moe": False, "vocab_size": 152064}
+
+    app = create_app(
+        db=db,
+        colab_pool=pool,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        preflight_fn=fake_preflight,
+        backends={
+            "colab": ColabBackend(pool, refresh_quota_on_status=False),
+            "runpod": _FakeControlBackend(),
+        },
+    )
+    try:
+        with TestClient(app) as client:
+            # 7B model with omitted size_gb routes to Colab with False fallback fields.
+            r_7b = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "auto",
+                },
+            )
+            assert r_7b.status_code == 201
+            j_7b = r_7b.json()
+            assert j_7b["provider_selected"] == "colab"
+            assert j_7b["fallback_to_runpod"] is False
+            assert j_7b["fallback_reason"] is None
+            assert j_7b["requires_runpod_spend_ack"] is False
+            assert j_7b["quote"]["fallback_to_runpod"] is False
+
+            # 70B model with omitted size_gb must preflight and fall back to RunPod with top-level visibility.
+            r_70b = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "meta-llama/Llama-3.3-70B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "auto",
+                },
+            )
+            assert r_70b.status_code == 201
+            j_70b = r_70b.json()
+            assert j_70b["provider_selected"] == "runpod"
+            assert j_70b["fallback_to_runpod"] is True
+            assert j_70b["requires_runpod_spend_ack"] is True
+            assert j_70b["fallback_reason"]
+            assert j_70b["fallback_reason"] == j_70b["quote"]["fallback_reason"]
+            assert j_70b["config"]["size_gb"] == pytest.approx(140.0)
+            assert j_70b["config"]["params_b"] == pytest.approx(70.0)
+
+            fetched = client.get(f"/api/v1/jobs/{j_70b['id']}", headers=_auth("api-tok"))
+            assert fetched.status_code == 200
+            fbody = fetched.json()
+            assert fbody["fallback_to_runpod"] is True
+            assert fbody["requires_runpod_spend_ack"] is True
+            assert fbody["fallback_reason"] == j_70b["quote"]["fallback_reason"]
+            assert preflight_calls == ["Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.3-70B-Instruct"]
+    finally:
+        pool.close()
+        db.close()
