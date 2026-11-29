@@ -755,11 +755,14 @@ def retry_job(
     all_variants = list(old_cfg.get("variants") or ["4.0"])
     completed_outputs = (old.get("result") or {}).get("outputs") or []
     succeeded = {
-        str(o.get("variant"))
+        str(o["variant"]).strip()
         for o in completed_outputs
-        if isinstance(o, dict) and o.get("hf_repo_id")
+        if isinstance(o, dict)
+        and str(o.get("hf_repo_id") or "").strip()
+        and o.get("variant") is not None
+        and str(o.get("variant")).strip()
     }
-    remaining = [v for v in all_variants if v not in succeeded] or all_variants
+    remaining = [v for v in all_variants if str(v).strip() not in succeeded] or all_variants
 
     errors = [e for e in (old.get("error"),) if e]
     bumped_vram: int | None = None
@@ -789,11 +792,17 @@ def retry_job(
     if already_uploaded:
         new_cfg["already_uploaded"] = already_uploaded
 
-    if not new_cfg.get("donor_repo"):
+    existing_donor_repo = str(new_cfg.get("donor_repo") or "").strip()
+    if existing_donor_repo:
+        new_cfg["donor_repo"] = existing_donor_repo
+    else:
+        new_cfg["donor_repo"] = None
         for out_item in completed_outputs:
-            if isinstance(out_item, dict) and out_item.get("donor") and out_item.get("hf_repo_id"):
-                new_cfg["donor_repo"] = str(out_item["hf_repo_id"])
-                break
+            if isinstance(out_item, dict) and out_item.get("donor"):
+                uploaded_repo = str(out_item.get("hf_repo_id") or "").strip()
+                if uploaded_repo:
+                    new_cfg["donor_repo"] = uploaded_repo
+                    break
 
     # Recompute quote outside the SQLite write transaction so catalog/balance I/O never holds BEGIN IMMEDIATE.
     settings = db.get_settings()
@@ -805,14 +814,30 @@ def retry_job(
     new_cfg["size_gb"] = size_gb
     kl_eval = settings.get("kl_eval", True) if old_cfg.get("kl_eval") is None else old_cfg.get("kl_eval")
     kl_split = bool(settings.get("kl_split", True))
-    if not new_cfg.get("sc") or new_cfg.get("donor_repo"):
+    has_donor_repo = bool(str(new_cfg.get("donor_repo") or "").strip())
+    if not new_cfg.get("sc") or has_donor_repo:
         needs_donor = False
         donor_bpw = None
         new_cfg["donor_bpw"] = None
         new_cfg.pop("needs_donor", None)
     else:
-        needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
-        donor_bpw = old_cfg.get("donor_bpw") or old_quote.get("donor_bpw")
+        raw_needs_donor = old_cfg.get("needs_donor")
+        needs_donor = bool(
+            old_quote.get("needs_donor", False)
+            if raw_needs_donor is None
+            else raw_needs_donor
+        )
+        if raw_needs_donor is None and "needs_donor" in new_cfg:
+            new_cfg["needs_donor"] = needs_donor
+        raw_donor_bpw = old_cfg.get("donor_bpw")
+        if isinstance(raw_donor_bpw, str):
+            raw_donor_bpw = raw_donor_bpw.strip() or None
+        if not raw_donor_bpw:
+            raw_donor_bpw = old_quote.get("donor_bpw")
+            if isinstance(raw_donor_bpw, str):
+                raw_donor_bpw = raw_donor_bpw.strip() or None
+        donor_bpw = raw_donor_bpw
+        new_cfg["donor_bpw"] = donor_bpw
     provider_req = (old.get("provider_requested") or "auto").strip().lower()
 
     gpus, balance = _runpod_catalog_and_balance(request, gpu_count)
