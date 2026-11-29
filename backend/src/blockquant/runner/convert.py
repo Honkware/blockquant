@@ -1,0 +1,303 @@
+"""ExLlamaV3 conversion argv builder, layer progress tap, and drafter conversion."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+from blockquant.runner.config import emit_event
+
+_LAYER_RE = re.compile(r"layers\.(\d+)")
+
+
+def build_convert_argv(
+    *,
+    model_dir: Path,
+    out_dir: Path,
+    work_dir: Path,
+    bpw: float,
+    codebook: str,
+    gpu_count: int = 1,
+    head_bits: int | None = None,
+    vision_bits: int | None = None,
+    mtp_bits: float | None = None,
+    ngram_bits: int | None = None,
+    hq: int | None = None,
+    cal_rows: int | None = None,
+    cal_cols: int | None = None,
+    sc: bool = False,
+    sc_recipe: Path | None = None,
+    sc_cal: Path | None = None,
+    sc_cal_rows: int = 250,
+    sc_cal_cols: int = 2048,
+) -> list[str]:
+    """Construct the argv list for exllamav3.conversion.convert_model."""
+    argv = [
+        "convert",
+        "-i",
+        str(model_dir),
+        "-o",
+        str(out_dir),
+        "-w",
+        str(work_dir),
+        "-b",
+        str(bpw),
+        "--codebook",
+        codebook,
+        "--parallel_mode",
+    ]
+    if sc_recipe is not None:
+        argv += [
+            "-rcp",
+            str(sc_recipe),
+            "-cd",
+            str(sc_cal),
+            "--cal_rows",
+            str(sc_cal_rows),
+            "--cal_cols",
+            str(sc_cal_cols),
+        ]
+    elif sc_cal is not None:
+        # Trace-only self-calibration: pass the trace corpus and let --bits allocate.
+        argv += [
+            "-cd",
+            str(sc_cal),
+            "--cal_rows",
+            str(sc_cal_rows),
+            "--cal_cols",
+            str(sc_cal_cols),
+        ]
+    if gpu_count > 1:
+        argv += ["-d", ",".join(str(i) for i in range(gpu_count))]
+    if head_bits is not None:
+        argv += ["--head_bits", str(int(head_bits))]
+    if vision_bits is not None:
+        argv += ["-vb", str(int(vision_bits))]
+    if mtp_bits is not None:
+        argv += ["-mb", f"{float(mtp_bits):g}"]
+    if ngram_bits:
+        argv += ["-ngb", str(int(ngram_bits))]
+    if hq:
+        argv += ["-hq", str(int(hq))]
+    # SC already emitted cal_rows/cal_cols matching its trace file.
+    if not sc:
+        if cal_rows is not None:
+            argv += ["--cal_rows", str(int(cal_rows))]
+        if cal_cols is not None:
+            argv += ["--cal_cols", str(int(cal_cols))]
+    return argv
+
+
+def _model_total_layers(model_dir: Path) -> int:
+    """Read text backbone layer count from config.json, skipping vision_config."""
+    try:
+        with open(model_dir / "config.json", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return 0
+
+    for scope in (cfg.get("text_config"), cfg):
+        if isinstance(scope, dict):
+            for k in ("num_hidden_layers", "num_layers", "n_layer", "n_layers"):
+                v = scope.get(k)
+                if isinstance(v, int) and v > 0:
+                    return v
+
+    def _find(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k == "vision_config":
+                    continue
+                if k in ("num_hidden_layers", "num_layers") and isinstance(v, int):
+                    return v
+                r = _find(v)
+                if r:
+                    return r
+        return None
+
+    return _find(cfg) or 0
+
+
+class _LayerTap:
+    """Pass stdout through while tracking the highest quantized layer index."""
+
+    def __init__(self, real, lstate: dict[str, int]):
+        self._real = real
+        self._lstate = lstate
+
+    def write(self, s: str):
+        self._real.write(s)
+        if "Quantized" in s and "layers." in s:
+            for mm in _LAYER_RE.finditer(s):
+                n = int(mm.group(1))
+                if n > self._lstate["layer"]:
+                    self._lstate["layer"] = n
+
+    def flush(self):
+        self._real.flush()
+
+    def __getattr__(self, a: str):
+        return getattr(self._real, a)
+
+
+def run_convert_variant(
+    *,
+    variant: str,
+    model_dir: Path,
+    argv: list[str],
+    parser,
+    prepare,
+    exl_main,
+    events_path: Path | None = None,
+) -> float:
+    """Run exllamav3 conversion for one variant and return elapsed seconds."""
+    print(f"[quantize] {variant} bpw ...", flush=True)
+    emit_event("stage_start", "quantize", variant=variant, pct=0, msg="starting", events_path=events_path)
+    t_quant = time.time()
+    old_argv = sys.argv
+    sys.argv = argv
+    try:
+        args = parser.parse_args()
+    finally:
+        sys.argv = old_argv
+
+    in_args, job_state, ok, err = prepare(args)
+    if not ok:
+        raise RuntimeError(f"prepare failed: {err}")
+
+    total_layers = _model_total_layers(model_dir)
+    lstate = {"layer": 0}
+    q_done = threading.Event()
+
+    def _quant_progress():
+        last = -1
+        t_first = None
+        while not q_done.wait(15):
+            n = lstate["layer"]
+            if not total_layers or n == 0:
+                print(f"[progress] quantize {variant} 0% (preparing)", flush=True)
+                emit_event(
+                    "progress",
+                    "quantize",
+                    variant=variant,
+                    pct=0,
+                    layer=0,
+                    layers=total_layers or None,
+                    msg="preparing",
+                    events_path=events_path,
+                )
+                continue
+            if t_first is None:
+                t_first = time.time()
+            if n == last:
+                continue
+            pct = min(99, int(n / total_layers * 100))
+            eta_str = ""
+            eta_s = None
+            el = time.time() - t_first
+            if el > 0:
+                rem = (total_layers - n) * (el / n)
+                eta_s = round(rem, 1)
+                eta_str = f" eta {int(rem // 60)}m" if rem >= 60 else f" eta {int(rem)}s"
+            print(
+                f"[progress] quantize {variant} {pct}% (layer {n}/{total_layers}){eta_str}",
+                flush=True,
+            )
+            emit_event(
+                "progress",
+                "quantize",
+                variant=variant,
+                pct=pct,
+                layer=n,
+                layers=total_layers,
+                eta_s=eta_s,
+                msg=f"layer {n}/{total_layers}",
+                events_path=events_path,
+            )
+            last = n
+
+    qt = threading.Thread(target=_quant_progress, daemon=True)
+    qt.start()
+    old_stdout = sys.stdout
+    sys.stdout = _LayerTap(old_stdout, lstate)
+    try:
+        exl_main(in_args, job_state)
+    finally:
+        sys.stdout = old_stdout
+        q_done.set()
+        qt.join(timeout=2)
+
+    quant_secs = round(time.time() - t_quant, 1)
+    print(f"[quantize] {variant} complete ({quant_secs / 60:.1f}m)", flush=True)
+    emit_event(
+        "stage_done",
+        "quantize",
+        variant=variant,
+        pct=100,
+        layer=total_layers or None,
+        layers=total_layers or None,
+        msg=f"{quant_secs / 60:.1f}m",
+        events_path=events_path,
+    )
+    return quant_secs
+
+
+def _quant_drafter(
+    draft_id: str,
+    *,
+    base_model: str,
+    api,
+    owner: str,
+    hf_token: str,
+    quant_root: Path,
+    parser,
+    prepare,
+    exl_main,
+    bits: float = 4.0,
+) -> str | None:
+    """Quantize a speculative-decoding drafter and publish it (best-effort)."""
+    from huggingface_hub import snapshot_download
+
+    try:
+        src, out, wd = (quant_root / f"drafter-{k}" for k in ("src", "out", "work"))
+        print(f"[drafter] {draft_id} ...", flush=True)
+        snapshot_download(repo_id=draft_id, local_dir=str(src), token=hf_token or None)
+        old = sys.argv
+        sys.argv = ["convert", "-i", str(src), "-o", str(out), "-w", str(wd), "-b", f"{bits:g}"]
+        try:
+            args = parser.parse_args()
+        finally:
+            sys.argv = old
+        in_args, job_state, ok, err = prepare(args)
+        if not ok:
+            raise RuntimeError(f"prepare failed: {err}")
+        exl_main(in_args, job_state)
+        name = draft_id.split("/")[-1]
+        repo_id = f"{owner}/{name}-exl3-{bits:.1f}bpw"
+        (out / "README.md").write_text(
+            "---\n"
+            f"base_model: {draft_id}\n"
+            "base_model_relation: quantized\n"
+            "library_name: exllamav3\n"
+            "tags:\n- exl3\n- draft-model\n"
+            "---\n\n"
+            f"# {name} EXL3 {bits:.1f}bpw\n\n"
+            f"[`{draft_id}`](https://huggingface.co/{draft_id}) at {bits:g} bits per weight, a "
+            f"speculative-decoding drafter for [`{base_model}`](https://huggingface.co/{base_model}). "
+            "Point TabbyAPI's `draft_model` at it, or exllamav3's `-dm`.\n",
+            encoding="utf-8",
+        )
+        api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True, private=False)
+        api.upload_folder(folder_path=str(out), repo_id=repo_id, repo_type="model")
+        print(f"[drafter] done -> https://huggingface.co/{repo_id}", flush=True)
+        return repo_id
+    except Exception as e:
+        print(f"[drafter] WARN skipped ({type(e).__name__}: {e})", flush=True)
+        return None
+    finally:
+        for d in ("src", "out", "work"):
+            shutil.rmtree(quant_root / f"drafter-{d}", ignore_errors=True)

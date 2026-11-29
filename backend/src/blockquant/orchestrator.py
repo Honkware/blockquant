@@ -1,0 +1,632 @@
+"""Workload-agnostic RemoteJobRunner orchestrating ComputeBackend lifecycles."""
+from __future__ import annotations
+
+import io
+import json
+import logging
+import re
+import shlex
+import tarfile
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from blockquant.providers.base import (
+    BootstrapError,
+    ComputeBackend,
+    ComputeSpec,
+    InstanceHandle,
+    PreemptedRun,
+)
+
+log = logging.getLogger(__name__)
+
+DEFAULT_MAX_RUNTIME_S = 8 * 3600
+DEFAULT_STALL_TIMEOUT_S = 60 * 60
+
+_TERMINAL_SUCCESS_KINDS = frozenset({"done", "complete"})
+_TERMINAL_ERROR_KINDS = frozenset({"failed", "error", "fatal"})
+
+# Shell wrapper recording child exit status and container cgroup OOM counter.
+OOM_RUNNER_SCRIPT = r"""#!/bin/sh
+# Run the remote workload and record its exit status + cgroup OOM counter.
+oom_count() {
+    if [ -r /sys/fs/cgroup/memory.events ]; then
+        awk '$1=="oom_kill"{print $2}' /sys/fs/cgroup/memory.events 2>/dev/null
+    elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then
+        awk '$1=="oom_kill"{print $2}' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null
+    fi
+}
+mem_limit() {
+    for p in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+        [ -r "$p" ] && { cat "$p" 2>/dev/null; return; }
+    done
+}
+before=$(oom_count); before=${before:-0}
+"$@"
+rc=$?
+after=$(oom_count); after=${after:-0}
+delta=$((after - before))
+echo "[exit] code=$rc oom_kills=$delta mem_limit=$(mem_limit)"
+exit $rc
+"""
+
+
+@dataclass
+class JobRunSpec:
+    job_id: str
+    run_id: str
+    workload: str
+    compute: ComputeSpec
+    runner_config: dict[str, Any]
+    keep_instance: bool = False
+    max_runtime_s: int = DEFAULT_MAX_RUNTIME_S
+    stall_timeout_s: int = DEFAULT_STALL_TIMEOUT_S
+    poll_interval_s: float = 10.0
+    heartbeat_interval_s: float = 60.0
+    lease_renew_interval_s: float = 30.0
+    ready_timeout_s: int = 600
+    extra_env: dict[str, str] = field(default_factory=dict)
+    entrypoint_module: str = "blockquant.runner.cli"
+    stage_runner: bool = True
+    wrap_with_oom_runner: bool = True
+
+
+@dataclass
+class RunOutcome:
+    status: str  # "complete" | "failed" | "cancelled" | "stalled" | "max_runtime"
+    handle: InstanceHandle | None = None
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    events_seen: int = 0
+    wall_time_s: float = 0.0
+    estimated_cost_usd: float = 0.0
+    final_log_tail: str = ""
+
+
+def build_runner_bundle() -> bytes:
+    """Build a deterministic in-memory .tar.gz carrying blockquant.runner and runtime dependencies."""
+    pkg_dir = Path(__file__).resolve().parent
+    templates_dir = pkg_dir.parents[1] / "templates"
+    buf = io.BytesIO()
+
+    def _add_file(tf: tarfile.TarFile, src: Path, arcname: str) -> None:
+        data = src.read_bytes()
+        info = tarfile.TarInfo(name=arcname)
+        info.size = len(data)
+        info.mtime = 0
+        info.mode = 0o644
+        tf.addfile(info, io.BytesIO(data))
+
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for fname in ("__init__.py", "cards.py", "weights.py"):
+            src = pkg_dir / fname
+            if src.is_file():
+                _add_file(tf, src, f"blockquant/{fname}")
+
+        card_tpl = templates_dir / "card_template.md"
+        if card_tpl.is_file():
+            _add_file(tf, card_tpl, "blockquant/card_template.md")
+
+        for sub in ("runner", "selfcal"):
+            sub_dir = pkg_dir / sub
+            if not sub_dir.is_dir():
+                continue
+            for f in sorted(sub_dir.rglob("*")):
+                if not f.is_file():
+                    continue
+                if "__pycache__" in f.parts or f.suffix == ".pyc":
+                    continue
+                rel = f.relative_to(pkg_dir).as_posix()
+                _add_file(tf, f, f"blockquant/{rel}")
+
+    return buf.getvalue()
+
+
+def _diagnose_failure(log_lines: list[str]) -> str:
+    """Extract a concise failure reason from the tail of the remote log."""
+    text = "\n".join(log_lines)
+    oom = re.search(r"\[exit\] code=(\d+) oom_kills=(\d+)", text)
+    if oom:
+        code, kills = int(oom.group(1)), int(oom.group(2))
+        if kills > 0:
+            return f"Remote process OOM-killed (exit {code}, oom_kills={kills})"
+        if code == 139:
+            return "Remote process segfaulted (exit 139)"
+        if code != 0:
+            return f"Remote process exited with code {code}"
+    if "cuda out of memory" in text.lower() or "outofmemoryerror" in text.lower():
+        return "CUDA out of memory during remote run"
+    for line in reversed(log_lines):
+        s = line.strip()
+        if s.startswith(("[fatal]", "[joberror]")):
+            return s
+    for line in reversed(log_lines):
+        s = line.strip()
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):", s):
+            return s
+    return "Remote workload exited without producing a result file"
+
+
+class RemoteJobRunner:
+    """Lifecycle orchestrator executing blockquant.runner workloads on any ComputeBackend."""
+
+    def __init__(
+        self,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_handle: Callable[[InstanceHandle], None] | None = None,
+        on_lease_renew: Callable[[], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+        _now: Callable[[], float] = time.monotonic,
+        _wall: Callable[[], float] = time.time,
+        _sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        self._on_event = on_event
+        self._on_handle = on_handle
+        self._on_lease_renew = on_lease_renew
+        self._cancel_event = cancel_event
+        self._is_cancelled_cb = is_cancelled
+        self._now = _now
+        self._wall = _wall
+        self._custom_sleep = _sleep
+
+    def _cancelled(self) -> bool:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return True
+        if self._is_cancelled_cb is not None and self._is_cancelled_cb():
+            return True
+        return False
+
+    def _wait(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        if self._custom_sleep is not None:
+            self._custom_sleep(seconds)
+        elif self._cancel_event is not None:
+            self._cancel_event.wait(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:
+                log.exception("on_event callback failed")
+
+    def _lifecycle_event(self, stage: str, msg: str = "", **extra: Any) -> dict[str, Any]:
+        ev = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._wall())),
+            "kind": "lifecycle",
+            "stage": stage,
+            "msg": msg,
+        }
+        ev.update(extra)
+        return ev
+
+    def run(self, backend: ComputeBackend, spec: JobRunSpec) -> RunOutcome:
+        if self._cancelled():
+            self._emit(self._lifecycle_event("cancelled", "Cancelled before provisioning"))
+            return RunOutcome(status="cancelled")
+
+        handle: InstanceHandle | None = None
+        t_provisioned = self._now()
+        events_seen = 0
+        recent_logs: deque[str] = deque(maxlen=300)
+
+        try:
+            self._emit(self._lifecycle_event("provisioning", f"Provisioning on {backend.name}"))
+            handle = backend.provision(spec.compute)
+            t_provisioned = self._now()
+            if self._on_handle is not None:
+                self._on_handle(handle)
+
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Cancelled after provisioning"))
+                return RunOutcome(status="cancelled", handle=handle)
+
+            handle = backend.wait_ready(handle, timeout_s=spec.ready_timeout_s)
+            if self._on_handle is not None:
+                self._on_handle(handle)
+
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Cancelled before bootstrap"))
+                return RunOutcome(status="cancelled", handle=handle)
+
+            self._emit(self._lifecycle_event("bootstrapping", f"Bootstrapping {handle.instance_id}"))
+            if not backend.bootstrap(handle):
+                raise BootstrapError(f"Bootstrap failed on {backend.name}:{handle.instance_id}")
+
+            if self._on_lease_renew is not None:
+                self._on_lease_renew()
+
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Cancelled before launch"))
+                return RunOutcome(status="cancelled", handle=handle)
+
+            work_root = backend.work_root(handle).rstrip("/") or "/quant"
+            config_path = f"{work_root}/bq-config.json"
+            result_path = f"{work_root}/bq-result.json"
+            events_path = f"{work_root}/bq-events.jsonl"
+            log_path = f"{work_root}/bq.log"
+            pid_path = f"{work_root}/bq-runner.pid"
+            wrapper_path = f"{work_root}/bq-run.sh"
+            bundle_dir = f"{work_root}/bq-pkg"
+            bundle_tar = f"{work_root}/bq-bundle.tar.gz"
+
+            backend.exec(
+                handle,
+                f"mkdir -p {shlex.quote(work_root)} && "
+                f"rm -f {shlex.quote(result_path)} {shlex.quote(events_path)} "
+                f"{shlex.quote(log_path)} {shlex.quote(pid_path)}",
+                timeout_s=60,
+            )
+
+            if spec.stage_runner:
+                bundle_bytes = build_runner_bundle()
+                backend.upload_bytes(handle, bundle_bytes, bundle_tar, mode=0o600)
+                ex = backend.exec(
+                    handle,
+                    f"rm -rf {shlex.quote(bundle_dir)} && mkdir -p {shlex.quote(bundle_dir)} && "
+                    f"tar -xzf {shlex.quote(bundle_tar)} -C {shlex.quote(bundle_dir)} && "
+                    f"rm -f {shlex.quote(bundle_tar)}",
+                    timeout_s=120,
+                )
+                if ex.code != 0:
+                    raise BootstrapError(f"Failed to stage runner bundle: {ex.stderr[:240]}")
+                pythonpath = f"{bundle_dir}:/opt/blockquant"
+            else:
+                pythonpath = "/opt/blockquant"
+
+            # Keep secrets inside the 0600 JSON config only, never in spawn_detached env or argv.
+            payload_cfg = dict(spec.runner_config)
+            payload_cfg.setdefault("job_id", spec.job_id)
+            if backend.name == "runpod" and not spec.keep_instance:
+                payload_cfg.setdefault("pod_id", handle.instance_id)
+                if getattr(backend, "api_key", None):
+                    payload_cfg.setdefault("runpod_api_key", backend.api_key)
+            else:
+                payload_cfg.pop("pod_id", None)
+                payload_cfg.pop("runpod_api_key", None)
+            if spec.keep_instance:
+                payload_cfg["keep_pod"] = True
+
+            backend.upload_bytes(
+                handle,
+                json.dumps(payload_cfg).encode("utf-8"),
+                config_path,
+                mode=0o600,
+            )
+
+            remote_py = str(handle.metadata.get("remote_python") or "python")
+            inner_cmd = f"{shlex.quote(remote_py)} -X faulthandler -m {shlex.quote(spec.entrypoint_module)}"
+            if spec.wrap_with_oom_runner:
+                backend.upload_bytes(
+                    handle,
+                    OOM_RUNNER_SCRIPT.encode("utf-8"),
+                    wrapper_path,
+                    mode=0o700,
+                )
+                launch_cmd = f"sh {shlex.quote(wrapper_path)} {inner_cmd}"
+            else:
+                launch_cmd = inner_cmd
+
+            run_env = {
+                "BQ_WORK_ROOT": work_root,
+                "BQ_CONFIG_PATH": config_path,
+                "BQ_RESULT_PATH": result_path,
+                "BQ_EVENTS_PATH": events_path,
+                "BQ_PROVIDER": backend.name,
+                "PYTHONPATH": pythonpath,
+                "PYTHONUNBUFFERED": "1",
+            }
+            for k, v in spec.extra_env.items():
+                run_env[str(k)] = str(v)
+
+            pid = backend.spawn_detached(
+                handle,
+                launch_cmd,
+                log_path,
+                pid_path,
+                env=run_env,
+            )
+            self._emit(
+                self._lifecycle_event(
+                    "running",
+                    f"Launched {spec.workload} on {handle.instance_id}",
+                    instance_id=handle.instance_id,
+                    pid=pid,
+                )
+            )
+
+            events_offset = 0
+            events_partial = ""
+            log_offset = 0
+            t_start = self._now()
+            last_activity = t_start
+            last_heartbeat = t_start
+            last_lease = t_start
+            terminal_success_seen = False
+            terminal_error_msg: str | None = None
+            consecutive_stopped = 0
+
+            def _record_terminal(evt: dict[str, Any]) -> None:
+                nonlocal terminal_success_seen, terminal_error_msg
+                kind = evt.get("kind")
+                stage = evt.get("stage")
+                if kind in _TERMINAL_ERROR_KINDS or stage == "fatal":
+                    terminal_error_msg = str(evt.get("msg") or "Remote runner reported fatal error")
+                elif kind in _TERMINAL_SUCCESS_KINDS or stage == "done":
+                    terminal_success_seen = True
+
+            def _drain_events(*, flush_partial: bool = False) -> None:
+                nonlocal events_offset, events_partial, events_seen, last_activity
+                try:
+                    chunk = backend.tail_log(handle, events_path, offset_bytes=events_offset)
+                except Exception:
+                    return
+                if chunk.next_offset > events_offset or chunk.text:
+                    events_offset = chunk.next_offset
+                    last_activity = self._now()
+                buf = events_partial + chunk.text
+                if buf:
+                    # Split strictly on LF so RFC-8259 JSON strings containing U+2028/U+2029 stay intact.
+                    parts = buf.split("\n")
+                    lines = parts[:-1]
+                    events_partial = parts[-1]
+                    for line in lines:
+                        s = line.rstrip("\r").strip()
+                        if not s:
+                            continue
+                        try:
+                            evt = json.loads(s)
+                            if not isinstance(evt, dict):
+                                evt = {"ts": self._wall(), "kind": "log", "stage": "runner", "msg": s}
+                        except json.JSONDecodeError:
+                            evt = {"ts": self._wall(), "kind": "log", "stage": "runner", "msg": s}
+                        events_seen += 1
+                        self._emit(evt)
+                        _record_terminal(evt)
+                if flush_partial and events_partial.strip():
+                    s = events_partial.rstrip("\r").strip()
+                    events_partial = ""
+                    try:
+                        evt = json.loads(s)
+                        if isinstance(evt, dict):
+                            events_seen += 1
+                            self._emit(evt)
+                            _record_terminal(evt)
+                    except json.JSONDecodeError:
+                        pass
+
+            def _drain_raw_log() -> None:
+                nonlocal log_offset, last_activity, terminal_success_seen
+                try:
+                    chunk = backend.tail_log(handle, log_path, offset_bytes=log_offset)
+                except Exception:
+                    return
+                if chunk.next_offset > log_offset or chunk.text:
+                    log_offset = chunk.next_offset
+                    last_activity = self._now()
+                if chunk.text:
+                    for line in chunk.text.splitlines():
+                        recent_logs.append(line)
+                        if "[done]" in line:
+                            terminal_success_seen = True
+
+            def _process_alive() -> bool:
+                if pid is not None:
+                    check_cmd = f"kill -0 {int(pid)} 2>/dev/null && echo running || echo done"
+                else:
+                    check_cmd = (
+                        f"p=$(cat {shlex.quote(pid_path)} 2>/dev/null); "
+                        '[ -n "$p" ] && kill -0 "$p" 2>/dev/null && echo running || echo done'
+                    )
+                try:
+                    res = backend.exec(handle, check_cmd, timeout_s=30)
+                    return "running" in res.stdout
+                except Exception:
+                    # Treat transient exec errors as still running to tolerate transport blips.
+                    return True
+
+            while True:
+                self._wait(spec.poll_interval_s)
+                now = self._now()
+
+                if self._cancelled():
+                    self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                    return self._finalize_outcome(
+                        "cancelled", handle, t_provisioned, events_seen, recent_logs
+                    )
+
+                _drain_events()
+                _drain_raw_log()
+
+                if self._on_lease_renew is not None and (now - last_lease) >= spec.lease_renew_interval_s:
+                    self._on_lease_renew()
+                    last_lease = now
+
+                if (now - last_heartbeat) >= spec.heartbeat_interval_s:
+                    try:
+                        backend.heartbeat(handle)
+                    except Exception:
+                        log.debug("heartbeat failed for %s", handle.instance_id, exc_info=True)
+                    last_heartbeat = now
+
+                if not backend.is_alive(handle):
+                    if terminal_success_seen or terminal_error_msg is not None:
+                        break
+                    self._emit(
+                        self._lifecycle_event(
+                            "preempted",
+                            f"Instance {handle.instance_id} terminated before completion",
+                            instance_id=handle.instance_id,
+                            last_offset=events_offset,
+                        )
+                    )
+                    raise PreemptedRun(
+                        f"Instance {handle.instance_id} terminated before completion",
+                        handle=handle,
+                        last_offset=events_offset,
+                    )
+
+                if terminal_success_seen or terminal_error_msg is not None:
+                    break
+
+                if _process_alive():
+                    consecutive_stopped = 0
+                else:
+                    consecutive_stopped += 1
+                    if consecutive_stopped >= 2:
+                        break
+
+                if (now - t_start) > spec.max_runtime_s:
+                    self._emit(self._lifecycle_event("max_runtime", "Run exceeded max runtime"))
+                    return self._finalize_outcome(
+                        "max_runtime",
+                        handle,
+                        t_provisioned,
+                        events_seen,
+                        recent_logs,
+                        error=f"Exceeded max runtime of {spec.max_runtime_s}s",
+                    )
+
+                if (now - last_activity) > spec.stall_timeout_s:
+                    self._emit(self._lifecycle_event("stalled", "Run stalled with no output"))
+                    return self._finalize_outcome(
+                        "stalled",
+                        handle,
+                        t_provisioned,
+                        events_seen,
+                        recent_logs,
+                        error=f"Stalled for more than {spec.stall_timeout_s}s",
+                    )
+
+            # Final drain and result fetch.
+            alive_at_end = backend.is_alive(handle)
+            if alive_at_end:
+                _drain_events(flush_partial=True)
+                _drain_raw_log()
+
+            result_obj: dict[str, Any] | None = None
+            if alive_at_end:
+                try:
+                    raw_result = backend.download_bytes(handle, result_path)
+                    parsed = json.loads(raw_result.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        result_obj = parsed
+                except FileNotFoundError:
+                    result_obj = None
+                except Exception as exc:
+                    log.warning("Could not read result file %s: %s", result_path, exc)
+
+            if result_obj is not None:
+                st = str(result_obj.get("status") or "").lower()
+                if st in ("complete", "ok", "success"):
+                    return self._finalize_outcome(
+                        "complete",
+                        handle,
+                        t_provisioned,
+                        events_seen,
+                        recent_logs,
+                        result=result_obj,
+                    )
+                return self._finalize_outcome(
+                    "failed",
+                    handle,
+                    t_provisioned,
+                    events_seen,
+                    recent_logs,
+                    result=result_obj,
+                    error=str(result_obj.get("error") or "Remote run reported failure"),
+                )
+
+            if not alive_at_end:
+                if terminal_error_msg is not None:
+                    return self._finalize_outcome(
+                        "failed",
+                        handle,
+                        t_provisioned,
+                        events_seen,
+                        recent_logs,
+                        error=terminal_error_msg,
+                    )
+                if terminal_success_seen:
+                    return self._finalize_outcome(
+                        "complete",
+                        handle,
+                        t_provisioned,
+                        events_seen,
+                        recent_logs,
+                    )
+                raise PreemptedRun(
+                    f"Instance {handle.instance_id} terminated without result file",
+                    handle=handle,
+                    last_offset=events_offset,
+                )
+
+            return self._finalize_outcome(
+                "failed",
+                handle,
+                t_provisioned,
+                events_seen,
+                recent_logs,
+                error=terminal_error_msg or _diagnose_failure(list(recent_logs)),
+            )
+        finally:
+            if handle is not None:
+                wall_s = max(0.0, self._now() - t_provisioned)
+                cost_usd = round((wall_s / 3600.0) * float(handle.cost_per_hour or 0.0), 4)
+                if not spec.keep_instance:
+                    try:
+                        backend.terminate(handle)
+                    except Exception:
+                        log.exception("Failed to terminate instance %s", handle.instance_id)
+                    self._emit(
+                        self._lifecycle_event(
+                            "terminated",
+                            f"Terminated {handle.instance_id}",
+                            instance_id=handle.instance_id,
+                            cost_usd=cost_usd,
+                        )
+                    )
+                else:
+                    self._emit(
+                        self._lifecycle_event(
+                            "kept",
+                            f"Kept instance {handle.instance_id}",
+                            instance_id=handle.instance_id,
+                            cost_usd=cost_usd,
+                        )
+                    )
+
+    def _finalize_outcome(
+        self,
+        status: str,
+        handle: InstanceHandle | None,
+        t_provisioned: float,
+        events_seen: int,
+        recent_logs: deque[str],
+        *,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> RunOutcome:
+        wall_s = max(0.0, self._now() - t_provisioned)
+        rate = float(handle.cost_per_hour or 0.0) if handle is not None else 0.0
+        cost = round((wall_s / 3600.0) * rate, 4)
+        return RunOutcome(
+            status=status,
+            handle=handle,
+            result=result,
+            error=error,
+            events_seen=events_seen,
+            wall_time_s=round(wall_s, 2),
+            estimated_cost_usd=cost,
+            final_log_tail="\n".join(recent_logs),
+        )

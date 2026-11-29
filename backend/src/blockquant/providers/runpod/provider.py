@@ -1034,8 +1034,10 @@ class RunPodProvider(Provider):
     # Card renderer + template shipped next to quant.py so the in-pod script
     # can produce the polished README. parents[2] is the blockquant package;
     # parents[4] is the backend/ root that holds templates/.
-    _CARDS_PATH = Path(__file__).resolve().parents[2] / "cards.py"
-    _WEIGHTS_PATH = Path(__file__).resolve().parents[2] / "weights.py"
+    _PKG_DIR = Path(__file__).resolve().parents[2]
+    _RUNNER_DIR = _PKG_DIR / "runner"
+    _CARDS_PATH = _PKG_DIR / "cards.py"
+    _WEIGHTS_PATH = _PKG_DIR / "weights.py"
     _TEMPLATE_PATH = Path(__file__).resolve().parents[4] / "templates" / "card_template.md"
     _FLASH_PATCH = Path(__file__).resolve().parents[5] / "docker" / "patch_flash_attn.py"
     _CAL_DATA_FETCH = Path(__file__).resolve().parents[5] / "docker" / "fetch_cal_data.py"
@@ -1171,6 +1173,29 @@ class RunPodProvider(Provider):
                                f"{script_dir}/card_template.md")
         except Exception as exc:
             logger.warning(f"Could not ship card renderer to pod: {exc}")
+
+        # Stage blockquant/ and blockquant/runner/ next to the thin quant.py shim.
+        self.run(instance_id, f"mkdir -p {script_dir}/blockquant/runner")
+        for fname in ("__init__.py", "cards.py", "weights.py"):
+            src = self._PKG_DIR / fname
+            if src.is_file():
+                self._upload_bytes(instance_id, src.read_bytes(), f"{script_dir}/blockquant/{fname}")
+        if self._TEMPLATE_PATH.is_file():
+            try:
+                self._upload_bytes(
+                    instance_id,
+                    self._TEMPLATE_PATH.read_bytes(),
+                    f"{script_dir}/blockquant/card_template.md",
+                )
+            except Exception as exc:
+                logger.warning(f"Could not ship blockquant card template to pod: {exc}")
+        if self._RUNNER_DIR.is_dir():
+            for py_file in sorted(self._RUNNER_DIR.glob("*.py")):
+                self._upload_bytes(
+                    instance_id,
+                    py_file.read_bytes(),
+                    f"{script_dir}/blockquant/runner/{py_file.name}",
+                )
 
         # 3. Fire-and-forget. setsid so the process survives our SSH channel.
         # Under the runner, so a kill from outside still says how it ended.

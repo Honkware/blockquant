@@ -64,12 +64,12 @@ def test_an_index_naming_missing_files_falls_back_to_what_is_there():
 
 
 def test_the_pod_downloads_only_the_picked_files():
-    src = (ROOT / "src/blockquant/remote/quant.py").read_text()
-    main = src[src.index("def main() -> int:"):]
-    assert "allow_patterns=_files," in main
+    src = (ROOT / "src/blockquant/runner/hub.py").read_text()
+    dl = src[src.index("def download_base_model"):]
+    assert "allow_patterns=_files," in dl
     # Pinned before the listing, so the kl-only pod lists the base it scores.
-    assert main.index('base_revision = (_bq.get("base_model") or {}).get("revision")') \
-        < main.index("repo_weights(model_id, hf_token, subfolder or \"\", base_revision)")
+    assert dl.index('base_revision = (_bq.get("base_model") or {}).get("revision")') \
+        < dl.index("repo_weights(")
 
 
 def test_weights_py_reaches_the_pod_and_the_image():

@@ -1,29 +1,13 @@
-"""The preprocessor config a VL quant has to ship, and why it must be real.
-
-Loaded by AST because remote/quant.py imports the exllamav3 stack at module
-scope and none of it is needed here.
-"""
-import ast
+"""The preprocessor config a VL quant has to ship, and why it must be real."""
 import json
+import math
+import sys
+from pathlib import Path
 
-import pytest
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
 
-SRC = "src/blockquant/remote/quant.py"
-
-WANT = ("_CLIP_MEAN_STD", "_HALF_MEAN_STD", "_VL_PREP_FAMILIES", "_VL_PREP_FALLBACK",
-        "_vision_preprocessor_config", "_image_processor_block")
-
-
-@pytest.fixture
-def prep():
-    tree = ast.parse(open(SRC).read())
-    body = [n for n in tree.body
-            if (isinstance(n, ast.FunctionDef) and n.name in WANT)
-            or (isinstance(n, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id in WANT for t in n.targets))]
-    ns = {"json": json, "Path": __import__("pathlib").Path}
-    exec(compile(ast.Module(body=body, type_ignores=[]), SRC, "exec"), ns)
-    return ns["_vision_preprocessor_config"]
+from blockquant.runner.sanitize import _vision_preprocessor_config as prep  # noqa: E402
 
 
 def _model(tmp_path, config, processor=None):
@@ -44,22 +28,19 @@ QWEN3_5 = {
 }
 
 
-def test_a_text_only_model_gets_nothing(prep, tmp_path):
-    """No vision_config means exllamav3 never opens the file. Don't ship one."""
+def test_a_text_only_model_gets_nothing(tmp_path):
     prep(_model(tmp_path, {"architectures": ["Qwen3ForCausalLM"]}))
     assert not (tmp_path / "preprocessor_config.json").exists()
 
 
-def test_a_model_that_ships_its_own_keeps_it(prep, tmp_path):
+def test_a_model_that_ships_its_own_keeps_it(tmp_path):
     d = _model(tmp_path, QWEN3_5)
     (d / "preprocessor_config.json").write_text('{"size": {"shortest_edge": 336}}')
     prep(d)
     assert _written(d)["size"]["shortest_edge"] == 336
 
 
-def test_the_models_own_processor_config_wins_over_our_derivation(prep, tmp_path):
-    """A Qwen3-VL repo carries the real numbers in processor_config.json even
-    when the split-out file is missing. Hoist those rather than guess."""
+def test_the_models_own_processor_config_wins_over_our_derivation(tmp_path):
     real = {"size": {"shortest_edge": 65536, "longest_edge": 16777216},
             "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
             "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
@@ -68,12 +49,12 @@ def test_the_models_own_processor_config_wins_over_our_derivation(prep, tmp_path
     assert _written(tmp_path) == real
 
 
-def test_a_half_written_processor_config_is_not_trusted(prep, tmp_path):
+def test_a_half_written_processor_config_is_not_trusted(tmp_path):
     prep(_model(tmp_path, QWEN3_5, {"image_processor": {"patch_size": 16}}))
-    assert _written(tmp_path)["size"]["shortest_edge"] == 65536  # derived, not copied
+    assert _written(tmp_path)["size"]["shortest_edge"] == 65536
 
 
-def test_qwen3_derivation_matches_what_qwen_ships(prep, tmp_path):
+def test_qwen3_derivation_matches_what_qwen_ships(tmp_path):
     prep(_model(tmp_path, QWEN3_5))
     assert _written(tmp_path) == {
         "size": {"shortest_edge": 65536, "longest_edge": 16777216},
@@ -83,7 +64,7 @@ def test_qwen3_derivation_matches_what_qwen_ships(prep, tmp_path):
     }
 
 
-def test_qwen2_5_derivation_matches_what_qwen_ships(prep, tmp_path):
+def test_qwen2_5_derivation_matches_what_qwen_ships(tmp_path):
     prep(_model(tmp_path, {
         "model_type": "qwen2_5_vl",
         "vision_config": {"model_type": "qwen2_5_vl", "patch_size": 14,
@@ -94,7 +75,7 @@ def test_qwen2_5_derivation_matches_what_qwen_ships(prep, tmp_path):
     assert cfg["image_mean"][0] == 0.48145466
 
 
-def test_glm4v_gets_the_processor_type_exllamav3_asserts_on(prep, tmp_path):
+def test_glm4v_gets_the_processor_type_exllamav3_asserts_on(tmp_path):
     prep(_model(tmp_path, {
         "model_type": "glm4v",
         "vision_config": {"model_type": "glm4v", "patch_size": 14,
@@ -105,7 +86,7 @@ def test_glm4v_gets_the_processor_type_exllamav3_asserts_on(prep, tmp_path):
     assert cfg["size"] == {"shortest_edge": 12544, "longest_edge": 9633792}
 
 
-def test_an_unknown_family_still_gets_a_loadable_budget(prep, tmp_path):
+def test_an_unknown_family_still_gets_a_loadable_budget(tmp_path):
     prep(_model(tmp_path, {
         "model_type": "somethingnew",
         "vision_config": {"patch_size": 14, "spatial_merge_size": 2},
@@ -113,16 +94,7 @@ def test_an_unknown_family_still_gets_a_loadable_budget(prep, tmp_path):
     assert _written(tmp_path)["size"]["longest_edge"] == 12845056
 
 
-def test_what_we_write_survives_smart_resize(prep, tmp_path):
-    """The bug the 56px stub caused, as arithmetic.
-
-    exllamav3 reads size->shortest/longest_edge as min_pixels/max_pixels --
-    total pixels, not edge lengths -- and qwen2_smart_resize floors the image
-    to a multiple of patch*merge under that ceiling. At 56 total pixels a
-    1024x1024 image resolves to 0x0 and PIL raises "height and width must be
-    > 0". A real ceiling leaves at least one merged token in each direction.
-    """
-    import math
+def test_what_we_write_survives_smart_resize(tmp_path):
     prep(_model(tmp_path, QWEN3_5))
     cfg = _written(tmp_path)
     factor = cfg["patch_size"] * cfg["merge_size"]

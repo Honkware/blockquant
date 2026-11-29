@@ -1,89 +1,70 @@
-"""Nested helpers in main() must import `cards` themselves.
-
-main() imports cards late, inside a try near the end. That single statement
-makes `cards` a LOCAL of main for the whole function, so any nested function
-reading it gets an unassigned free variable and raises NameError when called --
-which happens at _publish, i.e. after the model is downloaded, calibrated,
-measured and quantized. The first SC run died there and its pod was reaped with
-the finished quant on it.
-
-quant.py cannot import cards at module scope: in the repo it is
-blockquant.cards, on the pod it is flat beside this file.
-"""
+"""Nested helpers across blockquant.runner must not read late-imported locals."""
 import ast
 from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).resolve().parent.parent / "src/blockquant/remote/quant.py"
+RUNNER_DIR = Path(__file__).resolve().parent.parent / "src/blockquant/runner"
 
 
-def _main_fn():
-    for node in ast.walk(ast.parse(SRC.read_text())):
-        if isinstance(node, ast.FunctionDef) and node.name == "main":
-            return node
-    pytest.fail("no main() in quant.py")
-
-
-def _imports_cards(fn) -> bool:
-    return any(isinstance(n, ast.Import) and any(a.name == "cards" for a in n.names)
-               for n in ast.walk(fn))
-
-
-def _reads_cards(fn) -> bool:
-    return any(isinstance(n, ast.Name) and n.id == "cards" and isinstance(n.ctx, ast.Load)
-               for n in ast.walk(fn))
-
-
-def test_main_shadows_cards_so_this_check_is_needed():
-    # If main() ever stops importing cards locally the hazard is gone and this
-    # whole module can go; until then, it is real.
-    assert _imports_cards(_main_fn()), "main() no longer imports cards; drop this test"
-
-
-def test_every_nested_helper_that_uses_cards_imports_it():
-    main = _main_fn()
-    bad = []
-    for node in main.body:
-        for inner in ast.walk(node):
-            if (isinstance(inner, ast.FunctionDef)
-                    and _reads_cards(inner) and not _imports_cards(inner)):
-                bad.append(inner.name)
-    assert not bad, (
-        f"{bad} read `cards` without importing it; main()'s late import makes it a "
-        f"local, so these NameError at call time -- after the quant is built")
-
-
-def test_no_nested_helper_relies_on_a_name_main_imports():
-    """The same trap for every name, not just `cards`.
-
-    Any `import X` in main()'s body makes X a local of main for the whole
-    function. A nested helper reading X therefore gets a free variable that is
-    unassigned until that line runs -- and these helpers are called from the
-    middle of main, long before its tail. The rule is simply: if you use a name
-    main imports, import it yourself.
-    """
-    main = _main_fn()
-    imported = {a.asname or a.name.split(".")[0]
-                for n in ast.walk(main) if isinstance(n, ast.Import) for a in n.names}
-    bad = []
-    for node in main.body:
-        for fn in ast.walk(node):
-            if not isinstance(fn, ast.FunctionDef):
+def _local_import_names(fn: ast.FunctionDef) -> set[str]:
+    names: set[str] = set()
+    for node in fn.body:
+        for child in ast.walk(node):
+            if isinstance(child, ast.FunctionDef):
                 continue
-            own = {a.asname or a.name.split(".")[0]
-                   for n in ast.walk(fn) if isinstance(n, ast.Import) for a in n.names}
-            used = {n.id for n in ast.walk(fn)
-                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-            for name in sorted(used & imported - own):
-                bad.append(f"{fn.name} reads {name}")
-    assert not bad, (
-        "nested helpers read names main() imports, so they resolve to unassigned "
-        f"locals at call time: {bad}")
+            if isinstance(child, ast.Import):
+                for a in child.names:
+                    names.add(a.asname or a.name.split(".")[0])
+            elif isinstance(child, ast.ImportFrom):
+                for a in child.names:
+                    names.add(a.asname or a.name)
+    return names
+
+
+def test_no_nested_helper_relies_on_a_late_imported_local_name():
+    bad = []
+    for py_file in sorted(RUNNER_DIR.rglob("*.py")):
+        tree = ast.parse(py_file.read_text())
+        for outer in ast.walk(tree):
+            if not isinstance(outer, ast.FunctionDef):
+                continue
+            outer_imports = _local_import_names(outer)
+            if not outer_imports:
+                continue
+            for node in outer.body:
+                for inner in ast.walk(node):
+                    if not isinstance(inner, ast.FunctionDef) or inner is outer:
+                        continue
+                    own = _local_import_names(inner)
+                    used = {
+                        n.id
+                        for n in ast.walk(inner)
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                    }
+                    # Only flag names imported strictly AFTER the inner def.
+                    late = {
+                        a.asname or (a.name.split(".")[0] if isinstance(n, ast.Import) else a.name)
+                        for n in ast.walk(outer)
+                        if isinstance(n, (ast.Import, ast.ImportFrom))
+                        and n.lineno > inner.lineno
+                        for a in n.names
+                    }
+                    for name in sorted(used & late - own):
+                        bad.append(f"{py_file.name}:{outer.name}.{inner.name} reads late import {name}")
+    assert not bad, f"nested helpers read late-imported locals: {bad}"
+
+
+def test_cards_is_not_shadowed_inside_runner_cli():
+    tree = ast.parse((RUNNER_DIR / "cli.py").read_text())
+    for fn in tree.body:
+        if isinstance(fn, ast.FunctionDef) and fn.name in ("run_job", "main"):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Import):
+                    assert all(a.name != "cards" for a in node.names), f"{fn.name} shadows cards"
 
 
 def test_the_scoping_really_does_raise():
-    """Proves the hazard rather than asserting it: same shape, run for real."""
     src = (
         "def main():\n"
         "    def publish():\n"

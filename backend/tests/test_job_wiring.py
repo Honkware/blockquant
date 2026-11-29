@@ -1,12 +1,4 @@
-"""The launcher, the provider and the pod script have to agree.
-
-Each of these is a keyword the previous layer spells out by hand, and a
-mismatch is invisible until a pod is up: run_pipeline() gained --sc and
---donor-repo at the launcher and quant.py read them at the pod, but the
-provider in between never grew the parameters, so every SC job rented a card,
-bootstrapped, and died on a TypeError. The same shape ate a job once before
-(_resolve_arch). Nothing here needs a GPU, so it can fail in CI instead.
-"""
+"""The launcher, the provider, and the runner config have to agree."""
 import ast
 import inspect
 import sys
@@ -17,7 +9,9 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-QUANT = ROOT / "src/blockquant/remote/quant.py"
+from blockquant.runner.config import RunnerConfig  # noqa: E402
+
+RUNNER_CONFIG_SRC = ROOT / "src/blockquant/runner/config.py"
 CALLERS = [ROOT / "scripts/run_runpod_job.py"]
 
 
@@ -39,7 +33,6 @@ def _cfg_keys() -> set[str]:
     """Keys the provider puts in the pod's config JSON."""
     src = (ROOT / "src/blockquant/providers/runpod/provider.py").read_text()
     for node in ast.walk(ast.parse(src)):
-        # `cfg: dict = {...}` is an AnnAssign, not an Assign.
         tgt = node.target if isinstance(node, ast.AnnAssign) else \
             (node.targets[0] if isinstance(node, ast.Assign) and node.targets else None)
         if (getattr(tgt, "id", "") == "cfg" and isinstance(getattr(node, "value", None), ast.Dict)):
@@ -58,12 +51,11 @@ def test_callers_pass_only_what_run_pipeline_takes(caller):
 @pytest.mark.parametrize("key", ["sc", "donor_repo", "head_bits", "vision_bits",
                                  "subfolder", "gpu_count", "codebook"])
 def test_what_the_pod_reads_is_what_the_provider_sends(key):
-    # cfg.get("x") in quant.py is the pod's only view of the request.
     reads = {n.args[0].value
-             for n in ast.walk(ast.parse(QUANT.read_text()))
+             for n in ast.walk(ast.parse(RUNNER_CONFIG_SRC.read_text()))
              if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                  and n.func.attr == "get" and getattr(n.func.value, "id", "") == "cfg"
                  and n.args and isinstance(n.args[0], ast.Constant))}
-    if key not in reads:
-        pytest.skip(f"quant.py does not read {key}")
-    assert key in _cfg_keys(), f"quant.py reads cfg[{key!r}], the provider never sends it"
+    assert key in RunnerConfig.__dataclass_fields__, f"RunnerConfig missing field {key!r}"
+    assert key in reads, f"RunnerConfig.from_dict does not read {key!r}"
+    assert key in _cfg_keys(), f"runner reads cfg[{key!r}], the provider never sends it"
