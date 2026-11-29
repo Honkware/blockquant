@@ -280,7 +280,7 @@ class CreateCatBenchRequest(BaseModel):
     max_gb: float = Field(default=64.0, gt=0.0, le=128.0)
     min_vram: int | None = Field(default=None, ge=8, le=192)
     max_price: float | None = Field(default=None, gt=0.0, le=20.0)
-    size_gb: float | None = Field(default=None, ge=0.0)
+    size_gb: float | None = Field(default=None, gt=0.0)
     format: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
 

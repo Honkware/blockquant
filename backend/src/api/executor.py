@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -43,6 +44,34 @@ def _sanitize_handle_metadata(meta: dict[str, Any] | None) -> dict[str, Any]:
             continue
         out[str(k)] = v
     return out
+
+
+def _safe_positive_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return int(value) if math.isfinite(value) and value > 0 else default
+    if isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+            return int(parsed) if math.isfinite(parsed) and parsed > 0 else default
+        except ValueError:
+            return default
+    return default
+
+
+def _safe_positive_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) and value > 0 else default
+    if isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+            return parsed if math.isfinite(parsed) and parsed > 0 else default
+        except ValueError:
+            return default
+    return default
 
 
 class JobExecutor:
@@ -330,7 +359,7 @@ class JobExecutor:
 
             quote = job.get("quote") or {}
             cfg = job.get("config") or {}
-            gpu_count = int(cfg.get("gpu_count") or quote.get("gpu_count") or 1)
+            gpu_count = _safe_positive_int(cfg.get("gpu_count")) or _safe_positive_int(quote.get("gpu_count")) or 1
             supports_resume = bool(backend.capabilities().supports_spot_resume)
 
             ckpt_repo = (
@@ -428,15 +457,15 @@ class JobExecutor:
                     extra_env: dict[str, str] = {}
                     if cfg.get("size_gb") is not None:
                         spec_metadata["size_gb"] = cfg.get("size_gb")
-                    max_price = float(cfg.get("max_price") or 2.60)
+                    max_price = _safe_positive_float(cfg.get("max_price"), 2.60)
                     compute_spec = ComputeSpec(
                         job_id=job_id,
                         run_id=cur_run_id,
                         gpu_type=quote.get("gpu_type"),
                         gpu_count=1,
-                        min_vram_gb=max(int(cfg.get("min_vram") or 24), int(quote.get("min_vram_gb") or 24)),
-                        min_disk_gb=int(quote.get("container_disk_gb") or 60),
-                        min_ram_gb=int(quote.get("min_ram_gb") or cfg.get("min_ram_gb") or 16),
+                        min_vram_gb=max(_safe_positive_int(cfg.get("min_vram"), 24), _safe_positive_int(quote.get("min_vram_gb"), 24)),
+                        min_disk_gb=_safe_positive_int(quote.get("container_disk_gb"), 60),
+                        min_ram_gb=_safe_positive_int(quote.get("min_ram_gb")) or _safe_positive_int(cfg.get("min_ram_gb")) or 16,
                         cloud_type=str(quote.get("cloud_type") or "ALL"),
                         max_price_per_hour=max_price,
                         metadata=spec_metadata,
@@ -473,8 +502,8 @@ class JobExecutor:
                             spec_metadata[meta_k] = cfg.get(meta_k)
 
                     max_price = pod_price_cap(
-                        cfg.get("max_price"),
-                        cfg.get("size_gb"),
+                        _safe_positive_float(cfg.get("max_price")) or None,
+                        _safe_positive_float(cfg.get("size_gb")) or None,
                         gpu_count=gpu_count,
                         sc=bool(cfg.get("sc")),
                     )
@@ -484,9 +513,9 @@ class JobExecutor:
                         run_id=cur_run_id,
                         gpu_type=quote.get("gpu_type"),
                         gpu_count=gpu_count,
-                        min_vram_gb=max(int(cfg.get("min_vram") or 24), int(quote.get("min_vram_gb") or 0)),
-                        min_disk_gb=int(quote.get("container_disk_gb") or 120),
-                        min_ram_gb=int(quote.get("min_ram_gb") or cfg.get("min_ram_gb") or 16),
+                        min_vram_gb=max(_safe_positive_int(cfg.get("min_vram"), 24), _safe_positive_int(quote.get("min_vram_gb"), 0)),
+                        min_disk_gb=_safe_positive_int(quote.get("container_disk_gb"), 120),
+                        min_ram_gb=_safe_positive_int(quote.get("min_ram_gb")) or _safe_positive_int(cfg.get("min_ram_gb")) or 16,
                         cloud_type=str(quote.get("cloud_type") or "ALL"),
                         max_price_per_hour=max_price,
                         metadata=spec_metadata,
