@@ -565,6 +565,14 @@ class RemoteJobRunner:
                         events_seen,
                         recent_logs,
                     )
+                self._emit(
+                    self._lifecycle_event(
+                        "preempted",
+                        f"Instance {handle.instance_id} terminated without result file",
+                        instance_id=handle.instance_id,
+                        last_offset=events_offset,
+                    )
+                )
                 raise PreemptedRun(
                     f"Instance {handle.instance_id} terminated without result file",
                     handle=handle,
@@ -579,6 +587,10 @@ class RemoteJobRunner:
                 recent_logs,
                 error=terminal_error_msg or _diagnose_failure(list(recent_logs)),
             )
+        except PreemptedRun as exc:
+            if handle is not None and exc.handle is None:
+                exc.handle = handle
+            raise
         finally:
             if handle is not None:
                 wall_s = max(0.0, self._now() - t_provisioned)

@@ -361,6 +361,167 @@ def recommend_container_disk_gb(
     return max(int(floor_gb), int(math.ceil(needed / 10.0) * 10))
 
 
+COLAB_MAX_GPU_COUNT = 1
+COLAB_L4_MAX_PARAMS_B = 14.0
+COLAB_MAX_VRAM_GB = 80
+COLAB_MAX_DISK_GB = 200
+COLAB_MAX_RAM_GB = 83
+COLAB_GPU_PROFILES: dict[str, dict[str, Any]] = {
+    "L4": {
+        "gpu_type": "NVIDIA L4",
+        "gpu_name": "NVIDIA L4",
+        "vram_gb": 24,
+        "max_disk_gb": 170,
+        "max_ram_gb": 53,
+        "speed": 0.7,
+        "max_params_b": COLAB_L4_MAX_PARAMS_B,
+    },
+    "A100": {
+        "gpu_type": "NVIDIA A100-SXM4-40GB",
+        "gpu_name": "NVIDIA A100 40GB",
+        "vram_gb": 40,
+        "max_disk_gb": 200,
+        "max_ram_gb": 83,
+        "speed": 1.1,
+        "max_params_b": None,
+    },
+    "H100": {
+        "gpu_type": "NVIDIA H100 80GB HBM3",
+        "gpu_name": "NVIDIA H100 80GB",
+        "vram_gb": 80,
+        "max_disk_gb": 200,
+        "max_ram_gb": 83,
+        "speed": 2.5,
+        "max_params_b": None,
+    },
+}
+
+
+def recommend_min_ram_gb(size_gb: float | None, *, sc: bool = False) -> int:
+    """Estimate minimum host system RAM needed to hold model weights and conversion buffers."""
+    gb = float(size_gb or 0.0)
+    if gb <= 0:
+        return 24 if sc else 16
+    if sc:
+        return max(24, int(math.ceil(gb * 1.35 + 12.0)))
+    return max(16, int(math.ceil(gb * 1.15 + 8.0)))
+
+
+def estimate_params_b_from_size(
+    size_gb: float | None,
+    params_b: float | None = None,
+) -> float | None:
+    """Return explicit params_b when positive, else infer approximate FP16 parameter count."""
+    if params_b is not None:
+        try:
+            val = float(params_b)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    gb = float(size_gb or 0.0)
+    if gb > 0:
+        return round(gb / 2.0, 2)
+    return None
+
+
+def evaluate_colab_eligibility(
+    *,
+    model_id: str = "",
+    size_gb: float = 0.0,
+    params_b: float | None = None,
+    gpu_count: int = 1,
+    min_vram: int = MIN_VRAM_GB,
+    min_disk_gb: int | None = None,
+    min_ram_gb: int | None = None,
+    sc: bool = False,
+    kl: bool = True,
+    colab_pool: Any | None = None,
+    colab_backend: Any | None = None,
+) -> dict[str, Any]:
+    """Determine whether a job fits Google Colab hardware caps and has an eligible pool account."""
+    if int(gpu_count) > COLAB_MAX_GPU_COUNT:
+        return {
+            "eligible": False,
+            "reason": f"Colab supports single-GPU runtimes only (requested gpu_count={gpu_count})",
+        }
+
+    req_vram = vram_floor(size_gb=size_gb, sc=sc, kl=kl, gpu_count=1, min_vram=min_vram)
+    req_disk = (
+        int(min_disk_gb)
+        if min_disk_gb is not None
+        else recommend_container_disk_gb(size_gb, ["4.0"], sc=sc, floor_gb=50)
+    )
+    req_ram = int(min_ram_gb) if min_ram_gb is not None else recommend_min_ram_gb(size_gb, sc=sc)
+    eff_params_b = estimate_params_b_from_size(size_gb, params_b)
+
+    if req_vram > COLAB_MAX_VRAM_GB:
+        return {
+            "eligible": False,
+            "reason": f"Required VRAM ({req_vram} GB) exceeds Colab single-GPU cap ({COLAB_MAX_VRAM_GB} GB)",
+        }
+    if req_disk > COLAB_MAX_DISK_GB:
+        return {
+            "eligible": False,
+            "reason": f"Required disk ({req_disk} GB) exceeds Colab disk cap ({COLAB_MAX_DISK_GB} GB)",
+        }
+    if req_ram > COLAB_MAX_RAM_GB:
+        return {
+            "eligible": False,
+            "reason": f"Required host RAM ({req_ram} GB) exceeds Colab High-RAM cap ({COLAB_MAX_RAM_GB} GB)",
+        }
+
+    chosen_tier: str | None = None
+    for tier_name in ("L4", "A100", "H100"):
+        prof = COLAB_GPU_PROFILES[tier_name]
+        if req_vram > prof["vram_gb"]:
+            continue
+        if req_disk > prof["max_disk_gb"]:
+            continue
+        if req_ram > prof["max_ram_gb"]:
+            continue
+        cap_b = prof["max_params_b"]
+        if cap_b is not None and eff_params_b is not None and eff_params_b > cap_b:
+            continue
+        chosen_tier = tier_name
+        break
+
+    if chosen_tier is None:
+        return {
+            "eligible": False,
+            "reason": "Model requirements exceed all supported Colab GPU profiles (L4, A100, H100)",
+        }
+
+    pool_available = False
+    pool_reason = "No Colab accounts configured"
+    if colab_pool is not None:
+        st = colab_pool.pool_status()
+        pool_available = bool(st.get("available"))
+        pool_reason = st.get("reason") or pool_reason
+    elif colab_backend is not None:
+        qs = colab_backend.quota_status()
+        pool_available = bool(qs.available)
+        pool_reason = str((qs.details or {}).get("reason") or "Colab quota unavailable")
+
+    if not pool_available:
+        return {"eligible": False, "reason": pool_reason}
+
+    prof = COLAB_GPU_PROFILES[chosen_tier]
+    return {
+        "eligible": True,
+        "colab_tier": chosen_tier,
+        "gpu_type": prof["gpu_type"],
+        "gpu_name": prof["gpu_name"],
+        "vram_gb": prof["vram_gb"],
+        "min_vram_gb": req_vram,
+        "speed": prof["speed"],
+        "min_disk_gb": req_disk,
+        "min_ram_gb": req_ram,
+        "params_b": eff_params_b,
+    }
+
+
+
 def retry_min_vram(errors: list[str], prev: int | None = None) -> int | None:
     """Bump min_vram to the next VRAM tier when a previous failure indicates OOM."""
     joined = " ".join(errors or []).lower()
@@ -455,6 +616,7 @@ def quote_job(
     model_id: str,
     variants: list[str],
     size_gb: float = 0.0,
+    params_b: float | None = None,
     is_moe: bool = False,
     sc: bool = False,
     sc_lite: bool = False,
@@ -468,6 +630,7 @@ def quote_job(
     runpod_gpus: list[dict[str, Any]] | None = None,
     runpod_balance: float | None = None,
     colab_eligibility_fn: Callable[..., dict[str, Any]] | None = None,
+    colab_pool: Any | None = None,
     variants_to_run: list[str] | None = None,
     already_uploaded: list[str] | None = None,
     vocab_size: int | None = None,
@@ -482,6 +645,14 @@ def quote_job(
     done_variants = list(already_uploaded or [])
     n_run = max(1, len(run_variants))
     disk_gb = recommend_container_disk_gb(size_gb, run_variants or req_variants, vocab_size=vocab_size, sc=sc)
+    colab_disk_gb = recommend_container_disk_gb(
+        size_gb,
+        run_variants or req_variants,
+        vocab_size=vocab_size,
+        sc=sc,
+        floor_gb=50,
+    )
+    min_ram_gb = recommend_min_ram_gb(size_gb, sc=sc)
     runtime_h = pod_runtime_hours(
         sc=sc,
         sc_lite=sc_lite,
@@ -501,10 +672,26 @@ def quote_job(
             colab_info = colab_eligibility_fn(
                 model_id=model_id,
                 size_gb=size_gb,
+                params_b=params_b,
                 gpu_count=gpu_count,
                 min_vram=min_vram,
-                min_disk_gb=disk_gb,
+                min_disk_gb=colab_disk_gb,
+                min_ram_gb=min_ram_gb,
                 sc=sc,
+                kl=kl,
+            )
+        elif colab_pool is not None:
+            colab_info = evaluate_colab_eligibility(
+                model_id=model_id,
+                size_gb=size_gb,
+                params_b=params_b,
+                gpu_count=gpu_count,
+                min_vram=min_vram,
+                min_disk_gb=colab_disk_gb,
+                min_ram_gb=min_ram_gb,
+                sc=sc,
+                kl=kl,
+                colab_pool=colab_pool,
             )
         else:
             colab_info = {"eligible": False, "reason": "No Colab accounts configured"}
@@ -525,6 +712,13 @@ def quote_job(
                 "cloud_type": None,
                 "gpu_count": int(gpu_count),
                 "vram_gb": None,
+                "min_vram_gb": vram_floor(
+                    size_gb=size_gb,
+                    sc=sc,
+                    kl=kl,
+                    gpu_count=gpu_count,
+                    min_vram=min_vram,
+                ),
                 "hourly_usd": None,
                 "fallback_gpu_type": None,
                 "fallback_cloud_type": None,
@@ -536,7 +730,8 @@ def quote_job(
                 "kl_split": False,
                 "kl_gpu_type": None,
                 "kl_vram_floor": None,
-                "container_disk_gb": disk_gb,
+                "container_disk_gb": colab_disk_gb,
+                "min_ram_gb": min_ram_gb,
                 "pod_runtime_hours": runtime_h,
                 "variants_requested": req_variants,
                 "variants_to_run": run_variants,
@@ -579,9 +774,14 @@ def quote_job(
             "requires_runpod_spend_ack": False,
             "gpu_type": colab_info.get("gpu_type"),
             "gpu_name": colab_info.get("gpu_name") or colab_info.get("gpu_type"),
+            "colab_tier": colab_info.get("colab_tier"),
             "cloud_type": "COLAB",
             "gpu_count": 1,
             "vram_gb": colab_info.get("vram_gb"),
+            "min_vram_gb": int(
+                colab_info.get("min_vram_gb")
+                or vram_floor(size_gb=size_gb, sc=sc, kl=kl, gpu_count=1, min_vram=min_vram)
+            ),
             "hourly_usd": 0.0,
             "fallback_gpu_type": None,
             "fallback_cloud_type": None,
@@ -593,7 +793,8 @@ def quote_job(
             "kl_split": False,
             "kl_gpu_type": None,
             "kl_vram_floor": None,
-            "container_disk_gb": disk_gb,
+            "container_disk_gb": int(colab_info.get("min_disk_gb") or colab_disk_gb),
+            "min_ram_gb": int(colab_info.get("min_ram_gb") or min_ram_gb),
             "pod_runtime_hours": runtime_h,
             "variants_requested": req_variants,
             "variants_to_run": run_variants,
@@ -712,6 +913,13 @@ def quote_job(
         "cloud_type": cloud_type,
         "gpu_count": int(gpu_count),
         "vram_gb": vram_gb,
+        "min_vram_gb": vram_floor(
+            size_gb=size_gb,
+            sc=sc,
+            kl=(kl and split is None),
+            gpu_count=gpu_count,
+            min_vram=min_vram,
+        ),
         "hourly_usd": hourly_usd,
         "fallback_gpu_type": fallback_gpu_type,
         "fallback_cloud_type": fallback_cloud_type,
@@ -724,6 +932,7 @@ def quote_job(
         "kl_gpu_type": kl_gpu_type,
         "kl_vram_floor": kl_vram_floor,
         "container_disk_gb": disk_gb,
+        "min_ram_gb": min_ram_gb,
         "pod_runtime_hours": runtime_h,
         "variants_requested": req_variants,
         "variants_to_run": run_variants,

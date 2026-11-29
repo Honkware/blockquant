@@ -276,6 +276,16 @@ class ComputeBackend(ABC):
         """Return default working root directory for this backend."""
         return "/quant"
 
+    def cooldown_account(
+        self,
+        account_id: str,
+        duration_s: float,
+        *,
+        reason: str = "",
+    ) -> None:
+        """Place a provider pool account in cooldown after preemption or quota loss."""
+        return None
+
     def close(self) -> None:
         """Release any backend-owned HTTP or transport pools."""
         return None
@@ -285,3 +295,4 @@ class ComputeBackend(ABC):
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+

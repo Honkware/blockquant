@@ -14,6 +14,7 @@ def _make_client():
         db_path=":memory:",
         api_token="api-cli-tok",
         admin_token="adm-cli-tok",
+        secret_key="cli-secret-key-for-colab",
         backends={},
         preflight_fn=lambda model_id, **kw: {
             "model_id": model_id,
@@ -26,7 +27,7 @@ def _make_client():
     return app, TestClient(app)
 
 
-def test_cli_health_preflight_quote_jobs_settings_and_colab_stub(capsys):
+def test_cli_health_preflight_quote_jobs_settings_and_colab_remote_api(capsys):
     app, client = _make_client()
     try:
         rc = cli_main(["--json", "health"], client=client)
@@ -85,13 +86,110 @@ def test_cli_health_preflight_quote_jobs_settings_and_colab_stub(capsys):
         assert rc == 0
         assert json.loads(capsys.readouterr().out)["max_variants"] == 8
 
-        # Colab placeholder exits 2 with clear stderr note.
-        rc = cli_main(["colab", "list-accounts"], client=client)
-        assert rc == 2
-        assert "PR 3" in capsys.readouterr().err
+        # Colab remote API mode: add-account, list-accounts, remove-account (zero token echo).
+        rc = cli_main(
+            [
+                "--admin-token",
+                "adm-cli-tok",
+                "--json",
+                "colab",
+                "add-account",
+                "--label",
+                "ops-primary",
+                "--refresh-token",
+                "rt-secret-cli-remote",
+                "--tier",
+                "pro_plus",
+                "--cu-balance",
+                "95.0",
+            ],
+            client=client,
+        )
+        assert rc == 0
+        add_out = capsys.readouterr().out
+        assert "rt-secret-cli-remote" not in add_out
+        assert "encrypted_credentials" not in add_out
+        added = json.loads(add_out)
+        acc_id = added["id"]
+        assert added["label"] == "ops-primary"
+        assert added["tier"] == "pro_plus"
+
+        rc = cli_main(["--admin-token", "adm-cli-tok", "--json", "colab", "list-accounts"], client=client)
+        assert rc == 0
+        list_out = capsys.readouterr().out
+        assert "rt-secret-cli-remote" not in list_out
+        assert "encrypted_credentials" not in list_out
+        listed = json.loads(list_out)
+        assert len(listed["accounts"]) == 1
+        assert listed["accounts"][0]["id"] == acc_id
+
+        rc = cli_main(["--admin-token", "adm-cli-tok", "--json", "colab", "remove-account", acc_id], client=client)
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["deleted"] is True
     finally:
         client.close()
         app.state.db.close()
+
+
+def test_cli_colab_local_db_mode(tmp_path, capsys):
+    db_file = tmp_path / "local_colab.db"
+
+    # Missing secret key fails closed with exit 1.
+    rc = cli_main(
+        [
+            "--json",
+            "colab",
+            "--db-path",
+            str(db_file),
+            "--secret-key",
+            "",
+            "add-account",
+            "--label",
+            "local-1",
+            "--refresh-token",
+            "rt-local-secret",
+        ]
+    )
+    assert rc == 1
+    assert "BLOCKQUANT_SECRET_KEY" in capsys.readouterr().err
+
+    # Valid secret key enrolls, lists, and removes cleanly with zero secret output.
+    rc = cli_main(
+        [
+            "--json",
+            "colab",
+            "--db-path",
+            str(db_file),
+            "--secret-key",
+            "local-secret-pass",
+            "add-account",
+            "--label",
+            "local-1",
+            "--refresh-token",
+            "rt-local-secret",
+            "--tier",
+            "enterprise",
+        ]
+    )
+    assert rc == 0
+    out_add = capsys.readouterr().out
+    assert "rt-local-secret" not in out_add
+    assert "encrypted_credentials" not in out_add
+    acc_id = json.loads(out_add)["id"]
+
+    rc = cli_main(
+        ["--json", "colab", "--db-path", str(db_file), "list-accounts"]
+    )
+    assert rc == 0
+    out_list = capsys.readouterr().out
+    assert "rt-local-secret" not in out_list
+    assert len(json.loads(out_list)["accounts"]) == 1
+
+    rc = cli_main(
+        ["--json", "colab", "--db-path", str(db_file), "remove-account", acc_id]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] is True
 
 
 def test_cli_handles_httpx_request_error_cleanly(capsys):
@@ -109,4 +207,5 @@ def test_cli_handles_httpx_request_error_cleanly(capsys):
         assert "connection refused" in err
     finally:
         broken_client.close()
+
 

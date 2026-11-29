@@ -379,3 +379,44 @@ def test_jsonl_preserves_unicode_line_and_paragraph_separators():
     assert progress_events[0]["msg"] == msg_with_seps
     assert not any(e.get("kind") == "log" for e in events)
 
+
+def test_remote_job_runner_uses_colab_venv_python_and_forwards_checkpoint_env():
+    class _ColabLikeBackend(FakeBackend):
+        name = "colab"
+
+        def work_root(self, handle: InstanceHandle) -> str:
+            return "/content/bq"
+
+        def bootstrap(self, handle: InstanceHandle) -> bool:
+            handle.metadata["remote_python"] = "/content/.bq-venv/bin/python"
+            return True
+
+    backend = _ColabLikeBackend()
+    backend.event_chunks = ['{"kind":"complete","stage":"done","pct":100}\n']
+    backend.files["/content/bq/bq-result.json"] = b'{"status":"complete","outputs":[]}'
+
+    spec = _spec(
+        extra_env={
+            "BQ_CHECKPOINT_REPO": "honkware/bq-checkpoints",
+            "BQ_CHECKPOINT_PREFIX": "jobs/job-1",
+        }
+    )
+    out = RemoteJobRunner(_sleep=lambda _: None).run(backend, spec)
+    assert out.status == "complete"
+    assert len(backend.spawned) == 1
+    spawned = backend.spawned[0]
+    cmd = spawned["cmd"]
+    log_path = spawned["log_path"]
+    pid_path = spawned["pid_path"]
+    env = spawned["env"]
+    assert "/content/.bq-venv/bin/python -X faulthandler -m blockquant.runner.cli" in cmd
+    assert log_path == "/content/bq/bq.log"
+    assert pid_path == "/content/bq/bq-runner.pid"
+    assert env["BQ_WORK_ROOT"] == "/content/bq"
+    assert env["BQ_PROVIDER"] == "colab"
+    assert env["BQ_CHECKPOINT_REPO"] == "honkware/bq-checkpoints"
+    assert env["BQ_CHECKPOINT_PREFIX"] == "jobs/job-1"
+    assert "HF_TOKEN" not in env
+    assert "hf-test-secret" not in json.dumps(env)
+
+

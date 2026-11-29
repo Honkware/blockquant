@@ -203,6 +203,26 @@ _RUN_SCALAR_FIELDS = frozenset(
         "ended_at",
     }
 )
+_ACCOUNT_JSON_FIELDS = {
+    "metadata": "metadata_json",
+}
+_ACCOUNT_SCALAR_FIELDS = frozenset(
+    {
+        "label",
+        "email",
+        "tier",
+        "encrypted_credentials",
+        "token_expires_at",
+        "cu_balance",
+        "cu_burn_rate",
+        "max_concurrency",
+        "active_count",
+        "cooldown_until",
+        "disabled",
+        "last_error",
+        "last_checked_at",
+    }
+)
 
 
 def _loads(raw: str | None, default: Any) -> Any:
@@ -848,6 +868,33 @@ class Database:
             cur = conn.execute("DELETE FROM leases WHERE expires_at <= ?", (ts,))
             return cur.rowcount
 
+    def consume_lease(
+        self,
+        lease_key: str,
+        *,
+        kind: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        with self.transaction() as conn:
+            if kind is not None:
+                conn.execute("DELETE FROM leases WHERE kind = ? AND expires_at <= ?", (kind, ts))
+                row = conn.execute(
+                    "SELECT * FROM leases WHERE lease_key = ? AND kind = ? AND expires_at > ?",
+                    (lease_key, kind, ts),
+                ).fetchone()
+            else:
+                conn.execute("DELETE FROM leases WHERE lease_key = ? AND expires_at <= ?", (lease_key, ts))
+                row = conn.execute(
+                    "SELECT * FROM leases WHERE lease_key = ? AND expires_at > ?",
+                    (lease_key, ts),
+                ).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM leases WHERE lease_key = ?", (lease_key,))
+        return self._row_to_lease(row)
+
+
     def upsert_provider_account(self, account: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
         acc_id = str(account.get("id") or uuid.uuid4().hex[:16])
@@ -927,7 +974,45 @@ class Database:
         row = self._read_one("SELECT * FROM provider_accounts WHERE id = ?", (account_id,))
         return self._row_to_account(row) if row is not None else None
 
-    def delete_provider_account(self, account_id: str) -> bool:
+    def update_provider_account(self, account_id: str, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_provider_account(account_id)
+        sets: list[str] = []
+        params: list[Any] = []
+        for k, v in fields.items():
+            if k in _ACCOUNT_JSON_FIELDS:
+                sets.append(f"{_ACCOUNT_JSON_FIELDS[k]} = ?")
+                params.append(_dumps(v))
+            elif k in _ACCOUNT_SCALAR_FIELDS:
+                sets.append(f"{k} = ?")
+                if k == "disabled":
+                    params.append(1 if v else 0)
+                elif k in ("max_concurrency", "active_count") and v is not None:
+                    params.append(max(0, int(v)))
+                else:
+                    params.append(v)
+            else:
+                raise ValueError(f"Unknown provider_account update field: {k!r}")
+        sets.append("updated_at = ?")
+        params.append(time.time())
+        params.append(account_id)
         with self.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE provider_accounts SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM provider_accounts WHERE id = ?", (account_id,)).fetchone()
+        return self._row_to_account(row) if row is not None else None
+
+    def delete_provider_account(self, account_id: str) -> bool:
+        lease_prefix = f"colab:account:{account_id}:"
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM leases WHERE kind = 'colab_account' AND substr(lease_key, 1, ?) = ?",
+                (len(lease_prefix), lease_prefix),
+            )
             cur = conn.execute("DELETE FROM provider_accounts WHERE id = ?", (account_id,))
             return cur.rowcount > 0
+

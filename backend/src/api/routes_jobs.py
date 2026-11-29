@@ -64,6 +64,12 @@ def _safe_positive_float(value: Any) -> float:
     return 0.0
 
 
+def _safe_positive_int(value: Any) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+        return int(value)
+    return 0
+
+
 def _runpod_catalog_and_balance(request: Request, gpu_count: int) -> tuple[list[dict[str, Any]], float | None]:
     rp = request.app.state.backends.get("runpod")
     if rp is None:
@@ -107,6 +113,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=f"Too many variants ({len(payload.variants)}); max is {max_v}")
 
     size_gb = float(payload.size_gb or 0.0)
+    params_b = payload.params_b
     is_moe = bool(payload.is_moe) if payload.is_moe is not None else False
     has_vision = False
     default_vb = None
@@ -122,6 +129,8 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
             sc=payload.sc,
         )
         size_gb = float(pf.get("size_gb") or 0.0)
+        if params_b is None and pf.get("params_b") is not None:
+            params_b = pf.get("params_b")
         is_moe = bool(pf.get("is_moe", is_moe))
         has_vision = bool(pf.get("has_vision", False))
         default_vb = pf.get("default_vision_bits")
@@ -158,6 +167,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
         model_id=payload.model_id,
         variants=payload.variants,
         size_gb=size_gb,
+        params_b=params_b,
         is_moe=is_moe,
         sc=payload.sc,
         sc_lite=payload.sc_lite,
@@ -201,6 +211,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         model_id=payload.model_id,
         variants=list(payload.variants),
         size_gb=size_gb,
+        params_b=payload.params_b,
         is_moe=payload.is_moe,
         sc=payload.sc,
         sc_lite=payload.sc_lite,
@@ -283,7 +294,9 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "donor_bpw": payload.donor_bpw,
             "gpu_count": payload.gpu_count,
             "min_vram": payload.min_vram,
+            "min_ram_gb": quote.get("min_ram_gb"),
             "size_gb": size_gb,
+            "params_b": payload.params_b,
             "is_moe": payload.is_moe,
             "kl_eval": settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval,
             "kl_rows": payload.kl_rows,
@@ -516,7 +529,7 @@ def retry_job(
     executor = request.app.state.executor
     new_id = uuid.uuid4().hex[:16]
 
-    old = db.get_job(job_id)
+    old = db.get_job(job_id, include_runs=True)
     if old is None:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
     if old.get("retried_as"):
@@ -536,7 +549,23 @@ def retry_job(
     remaining = [v for v in all_variants if v not in succeeded] or all_variants
 
     errors = [e for e in (old.get("error"),) if e]
-    bumped_vram = retry_min_vram(errors, prev=old_cfg.get("min_vram"))
+    bumped_vram: int | None = None
+    if retry_min_vram(errors, prev=None) is not None:
+        old_runs = old.get("runs") if isinstance(old.get("runs"), list) else []
+        last_run_vram = 0
+        for run in reversed(old_runs):
+            if isinstance(run, dict):
+                rv = _safe_positive_int(run.get("vram_gb"))
+                if rv:
+                    last_run_vram = rv
+                    break
+        effective_prev = max(
+            _safe_positive_int(old_cfg.get("min_vram")),
+            _safe_positive_int(old_quote.get("min_vram_gb")),
+            _safe_positive_int(old_quote.get("vram_gb")),
+            last_run_vram,
+        )
+        bumped_vram = retry_min_vram(errors, prev=effective_prev or None)
     new_cfg = dict(old_cfg)
     new_cfg["variants"] = remaining
     if bumped_vram is not None:
@@ -556,7 +585,7 @@ def retry_job(
     kl_split = bool(settings.get("kl_split", True))
     needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
     donor_bpw = old_cfg.get("donor_bpw") or old_quote.get("donor_bpw")
-    provider_req = old.get("provider_requested") or "auto"
+    provider_req = (old.get("provider_requested") or "auto").strip().lower()
 
     gpus, balance = _runpod_catalog_and_balance(request, gpu_count)
     qfn = request.app.state.quote_fn or quote_job
@@ -564,6 +593,7 @@ def retry_job(
         model_id=old["model_id"],
         variants=remaining,
         size_gb=size_gb,
+        params_b=old_cfg.get("params_b"),
         is_moe=bool(old_cfg.get("is_moe", False)),
         sc=bool(old_cfg.get("sc", False)),
         sc_lite=bool(old_cfg.get("sc_lite", False)),
@@ -579,6 +609,13 @@ def retry_job(
         colab_eligibility_fn=request.app.state.colab_eligibility_fn,
         already_uploaded=already_uploaded,
     )
+
+    if provider_req == "colab":
+        if not new_quote.get("eligible", False) or new_quote.get("provider_selected") != "colab":
+            raise HTTPException(
+                status_code=503,
+                detail=new_quote.get("fallback_reason") or new_quote.get("error") or "Colab backend is unavailable",
+            )
 
     with db.transaction() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

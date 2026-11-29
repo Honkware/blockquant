@@ -14,15 +14,37 @@ from blockquant.db import TERMINAL_JOB_STATUSES, Database
 from blockquant.orchestrator import JobRunSpec, RemoteJobRunner
 from blockquant.planner import pod_price_cap
 from blockquant.preflight import default_codebook_for_model
-from blockquant.providers.base import ComputeBackend, ComputeSpec, InstanceHandle, PreemptedRun
+from blockquant.providers.base import (
+    ComputeBackend,
+    ComputeSpec,
+    InstanceHandle,
+    PreemptedRun,
+    QuotaExhaustedError,
+)
+from blockquant.runner.checkpoint import normalize_checkpoint_prefix
 
 log = logging.getLogger(__name__)
 
 LEASE_TTL_S = 300.0
+DEFAULT_MAX_PREEMPTION_RESUMES = 5
+DEFAULT_PREEMPTION_COOLDOWN_S = 900.0
+DEFAULT_PREEMPTION_BACKOFF_S = 2.0
+_SECRET_METADATA_TOKENS = ("token", "secret", "password", "credential", "key")
+
+
+def _sanitize_handle_metadata(meta: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip secret keys before persisting handle metadata to SQLite or SSE."""
+    out: dict[str, Any] = {}
+    for k, v in (meta or {}).items():
+        low = str(k).lower()
+        if any(tok in low for tok in _SECRET_METADATA_TOKENS):
+            continue
+        out[str(k)] = v
+    return out
 
 
 class JobExecutor:
-    """Runs queued/approved jobs in background threads with cancellation and lease cleanup."""
+    """Runs queued/approved jobs in background threads with cancellation and preemption resume."""
 
     def __init__(
         self,
@@ -31,11 +53,39 @@ class JobExecutor:
         event_bus: EventBus,
         backends: dict[str, ComputeBackend],
         runner_factory: Callable[..., Any] | None = None,
+        max_preemption_resumes: int | None = None,
+        preemption_cooldown_s: float | None = None,
+        preemption_backoff_s: float | None = None,
+        checkpoint_repo: str | None = None,
     ) -> None:
         self._db = db
         self._bus = event_bus
         self._backends = backends
         self._runner_factory = runner_factory or self._default_runner_factory
+        self._max_preemption_resumes = (
+            int(os.environ.get("BLOCKQUANT_MAX_PREEMPTION_RESUMES", DEFAULT_MAX_PREEMPTION_RESUMES))
+            if max_preemption_resumes is None
+            else max(0, int(max_preemption_resumes))
+        )
+        self._preemption_cooldown_s = (
+            float(os.environ.get("BLOCKQUANT_COLAB_COOLDOWN_S", DEFAULT_PREEMPTION_COOLDOWN_S))
+            if preemption_cooldown_s is None
+            else max(0.0, float(preemption_cooldown_s))
+        )
+        self._preemption_backoff_s = (
+            float(os.environ.get("BLOCKQUANT_PREEMPTION_BACKOFF_S", DEFAULT_PREEMPTION_BACKOFF_S))
+            if preemption_backoff_s is None
+            else max(0.0, float(preemption_backoff_s))
+        )
+        self._checkpoint_repo = (
+            (checkpoint_repo or "").strip()
+            if checkpoint_repo is not None
+            else (
+                os.environ.get("BLOCKQUANT_CHECKPOINT_REPO")
+                or os.environ.get("BQ_CHECKPOINT_REPO")
+                or ""
+            ).strip()
+        )
         self._lock = threading.Lock()
         self._cancels: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -155,6 +205,7 @@ class JobExecutor:
                             vram_gb=int(run.get("vram_gb") or 0),
                             cost_per_hour=float(run.get("cost_per_hour") or 0.0),
                             account_id=run.get("account_id"),
+                            metadata=dict(run.get("metadata") or {}),
                         ),
                     )
                 )
@@ -216,9 +267,25 @@ class JobExecutor:
         if cur_run and cur_run.get("status") in ("provisioning", "bootstrapping", "running"):
             self._db.update_run(run_id, status=status, ended_at=ended_at or time.time())
 
+    def _fail_pre_run_if_queued(self, job_id: str, err: str) -> None:
+        now = time.time()
+        ok, _, ev = self._db.transition_job_status_with_event(
+            job_id,
+            ("queued",),
+            "failed",
+            event_kind="status",
+            event_payload={"status": "failed", "error": err},
+            stage="fatal",
+            error=err,
+            failed_at=now,
+        )
+        if ok and ev is not None:
+            self._bus.publish_threadsafe(job_id, ev)
+
     def _run_worker(self, job_id: str, cancel_ev: threading.Event) -> None:
         job: dict[str, Any] | None = None
         run_id: str | None = None
+        resumes = 0
         try:
             job = self._db.get_job(job_id)
             if job is None:
@@ -228,15 +295,9 @@ class JobExecutor:
             if provider_req == "colab":
                 # Hard invariant: explicit provider=colab can never execute on another backend.
                 if provider_name != "colab":
-                    now = time.time()
-                    err = "Explicit provider='colab' cannot execute on RunPod"
-                    self.update_status_atomic(
+                    self._fail_pre_run_if_queued(
                         job_id,
-                        status="failed",
-                        payload={"error": err},
-                        stage="fatal",
-                        error=err,
-                        failed_at=now,
+                        "Explicit provider='colab' cannot execute on RunPod",
                     )
                     return
             elif provider_name == "auto":
@@ -244,15 +305,9 @@ class JobExecutor:
 
             backend = self._backends.get(provider_name)
             if backend is None:
-                now = time.time()
-                err = f"Compute backend {provider_name!r} is not configured"
-                self.update_status_atomic(
+                self._fail_pre_run_if_queued(
                     job_id,
-                    status="failed",
-                    payload={"error": err},
-                    stage="fatal",
-                    error=err,
-                    failed_at=now,
+                    f"Compute backend {provider_name!r} is not configured",
                 )
                 return
 
@@ -265,188 +320,341 @@ class JobExecutor:
                 return
             self.emit_and_persist(job_id, "status", {"status": "running", "provider": provider_name}, stage="init")
 
-            existing_runs = self._db.list_runs(job_id)
-            run_id = uuid.uuid4().hex[:16]
             quote = job.get("quote") or {}
             cfg = job.get("config") or {}
             gpu_count = int(cfg.get("gpu_count") or quote.get("gpu_count") or 1)
-            self._db.create_run(
-                {
-                    "id": run_id,
-                    "job_id": job_id,
-                    "attempt": len(existing_runs) + 1,
-                    "provider": provider_name,
-                    "gpu_type": quote.get("gpu_type"),
-                    "gpu_count": gpu_count,
-                    "vram_gb": quote.get("vram_gb"),
-                    "cloud_type": quote.get("cloud_type") or "ALL",
-                    "estimated_cost_usd": quote.get("high_usd"),
-                    "status": "provisioning",
-                }
+            supports_resume = bool(backend.capabilities().supports_spot_resume)
+
+            ckpt_repo = (
+                str(cfg.get("checkpoint_repo") or "").strip()
+                or self._checkpoint_repo
+                or (os.environ.get("BLOCKQUANT_CHECKPOINT_REPO") or os.environ.get("BQ_CHECKPOINT_REPO") or "").strip()
+            )
+            ckpt_prefix = next(
+                (
+                    p
+                    for p in (
+                        normalize_checkpoint_prefix(cfg.get("checkpoint_prefix")),
+                        normalize_checkpoint_prefix(os.environ.get("BQ_CHECKPOINT_PREFIX")),
+                        normalize_checkpoint_prefix(f"jobs/{job_id}"),
+                    )
+                    if p
+                ),
+                "",
             )
 
-            def _on_handle(handle: InstanceHandle) -> None:
-                with self._lock:
-                    self._handles[job_id] = handle
-                cur = self._db.get_job(job_id)
-                is_terminal = cancel_ev.is_set() or (cur is not None and cur["status"] in TERMINAL_JOB_STATUSES)
-                run_updates: dict[str, Any] = {
-                    "instance_id": handle.instance_id,
-                    "gpu_type": handle.gpu_type,
-                    "gpu_count": handle.gpu_count,
-                    "vram_gb": handle.vram_gb,
-                    "cost_per_hour": handle.cost_per_hour,
-                    "account_id": handle.account_id,
-                    "cloud_type": handle.metadata.get("cloud_type"),
-                }
-                if not is_terminal:
-                    run_updates["status"] = "running"
-                self._db.update_run(run_id, **run_updates)
+            while True:
+                cur_job = self._db.get_job(job_id)
+                if cancel_ev.is_set() or (cur_job is not None and cur_job["status"] in TERMINAL_JOB_STATUSES):
+                    return
 
-            def _on_event(evt: dict[str, Any]) -> None:
-                kind = str(evt.get("kind") or "log")
-                stage = evt.get("stage")
-                self.emit_and_persist(job_id, kind, evt, run_id=run_id, stage=stage)
-
-            runner_cfg = dict(cfg)
-            runner_cfg.setdefault("model_id", job["model_id"])
-            runner_cfg.setdefault("variants", cfg.get("variants") or ["4.0"])
-            cb = str(runner_cfg.get("codebook") or "").strip().lower()
-            if not cb or cb == "auto":
-                runner_cfg["codebook"] = default_codebook_for_model(bool(runner_cfg.get("is_moe", False)))
-            if not runner_cfg.get("hf_token") and os.environ.get("HF_TOKEN"):
-                runner_cfg["hf_token"] = os.environ["HF_TOKEN"]
-
-            gpu_type_ids = list(dict.fromkeys(g for g in (quote.get("gpu_type"), quote.get("fallback_gpu_type")) if g))
-            spec_metadata: dict[str, Any] = {}
-            if gpu_type_ids:
-                spec_metadata["gpu_type_ids"] = gpu_type_ids
-            max_price = pod_price_cap(
-                cfg.get("max_price"),
-                cfg.get("size_gb"),
-                gpu_count=gpu_count,
-                sc=bool(cfg.get("sc")),
-            )
-
-            compute_spec = ComputeSpec(
-                job_id=job_id,
-                run_id=run_id,
-                gpu_type=quote.get("gpu_type"),
-                gpu_count=gpu_count,
-                min_vram_gb=int(cfg.get("min_vram") or 24),
-                min_disk_gb=int(quote.get("container_disk_gb") or 120),
-                cloud_type=str(quote.get("cloud_type") or "ALL"),
-                max_price_per_hour=max_price,
-                metadata=spec_metadata,
-            )
-            run_spec = JobRunSpec(
-                job_id=job_id,
-                run_id=run_id,
-                workload=job.get("kind") or "quant",
-                compute=compute_spec,
-                runner_config=runner_cfg,
-            )
-
-            runner = self._runner_factory(
-                on_event=_on_event,
-                on_handle=_on_handle,
-                on_lease_renew=lambda: self._renew_job_leases(job),
-                cancel_event=cancel_ev,
-            )
-            outcome = runner.run(backend, run_spec)
-            end_ts = time.time()
-            # Do not overwrite an explicit operator stop that already finalized the job.
-            cur_job = self._db.get_job(job_id)
-            if cur_job and cur_job["status"] in TERMINAL_JOB_STATUSES:
-                self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
-                return
-
-            if outcome.status == "complete":
-                ok, _, ev = self._db.transition_job_status_with_event(
-                    job_id,
-                    ("queued", "running", "interrupted"),
-                    "completed",
-                    event_kind="status",
-                    event_payload={"status": "completed", "cost_usd": outcome.estimated_cost_usd},
-                    run_id=run_id,
-                    stage="done",
-                    result=outcome.result,
-                    completed_at=end_ts,
+                self._renew_job_leases(job)
+                existing_runs = self._db.list_runs(job_id)
+                attempt = len(existing_runs) + 1
+                run_id = uuid.uuid4().hex[:16]
+                self._db.create_run(
+                    {
+                        "id": run_id,
+                        "job_id": job_id,
+                        "attempt": attempt,
+                        "provider": provider_name,
+                        "gpu_type": quote.get("gpu_type"),
+                        "gpu_count": gpu_count,
+                        "vram_gb": quote.get("vram_gb"),
+                        "cloud_type": quote.get("cloud_type") or "ALL",
+                        "estimated_cost_usd": quote.get("high_usd"),
+                        "status": "provisioning",
+                    }
                 )
-                if ok:
+
+                attempt_state: dict[str, Any] = {
+                    "handle": None,
+                    "preempted_emitted": False,
+                }
+                cur_run_id = run_id
+
+                def _on_handle(handle: InstanceHandle, _rid: str = cur_run_id, _st: dict[str, Any] = attempt_state) -> None:
+                    _st["handle"] = handle
+                    with self._lock:
+                        self._handles[job_id] = handle
+                    cur = self._db.get_job(job_id)
+                    is_terminal = cancel_ev.is_set() or (cur is not None and cur["status"] in TERMINAL_JOB_STATUSES)
+                    run_updates: dict[str, Any] = {
+                        "instance_id": handle.instance_id,
+                        "gpu_type": handle.gpu_type,
+                        "gpu_count": handle.gpu_count,
+                        "vram_gb": handle.vram_gb,
+                        "cost_per_hour": handle.cost_per_hour,
+                        "account_id": handle.account_id,
+                        "cloud_type": handle.metadata.get("cloud_type"),
+                        "metadata": _sanitize_handle_metadata(handle.metadata),
+                    }
+                    if not is_terminal:
+                        run_updates["status"] = "running"
+                    self._db.update_run(_rid, **run_updates)
+
+                def _on_event(evt: dict[str, Any], _rid: str = cur_run_id, _st: dict[str, Any] = attempt_state) -> None:
+                    kind = str(evt.get("kind") or "log")
+                    stage = evt.get("stage")
+                    if stage == "preempted":
+                        _st["preempted_emitted"] = True
+                    self.emit_and_persist(job_id, kind, evt, run_id=_rid, stage=stage)
+
+                runner_cfg = dict(cfg)
+                runner_cfg.setdefault("model_id", job["model_id"])
+                runner_cfg.setdefault("variants", cfg.get("variants") or ["4.0"])
+                cb = str(runner_cfg.get("codebook") or "").strip().lower()
+                if not cb or cb == "auto":
+                    runner_cfg["codebook"] = default_codebook_for_model(bool(runner_cfg.get("is_moe", False)))
+                if not runner_cfg.get("hf_token") and os.environ.get("HF_TOKEN"):
+                    runner_cfg["hf_token"] = os.environ["HF_TOKEN"]
+                extra_env: dict[str, str] = {}
+                if ckpt_repo:
+                    runner_cfg["checkpoint_repo"] = ckpt_repo
+                    runner_cfg["checkpoint_prefix"] = ckpt_prefix
+                    extra_env["BQ_CHECKPOINT_REPO"] = ckpt_repo
+                    extra_env["BQ_CHECKPOINT_PREFIX"] = ckpt_prefix
+
+                gpu_type_ids = list(dict.fromkeys(g for g in (quote.get("gpu_type"), quote.get("fallback_gpu_type")) if g))
+                spec_metadata: dict[str, Any] = {
+                    "resume_attempt": resumes,
+                }
+                if gpu_type_ids:
+                    spec_metadata["gpu_type_ids"] = gpu_type_ids
+                for meta_k in ("params_b", "size_gb", "sc"):
+                    if cfg.get(meta_k) is not None:
+                        spec_metadata[meta_k] = cfg.get(meta_k)
+                if quote.get("colab_tier"):
+                    spec_metadata["colab_tier"] = quote.get("colab_tier")
+
+                max_price = pod_price_cap(
+                    cfg.get("max_price"),
+                    cfg.get("size_gb"),
+                    gpu_count=gpu_count,
+                    sc=bool(cfg.get("sc")),
+                )
+
+                compute_spec = ComputeSpec(
+                    job_id=job_id,
+                    run_id=cur_run_id,
+                    gpu_type=quote.get("gpu_type"),
+                    gpu_count=gpu_count,
+                    min_vram_gb=max(int(cfg.get("min_vram") or 24), int(quote.get("min_vram_gb") or 0)),
+                    min_disk_gb=int(quote.get("container_disk_gb") or 120),
+                    min_ram_gb=int(quote.get("min_ram_gb") or cfg.get("min_ram_gb") or 16),
+                    cloud_type=str(quote.get("cloud_type") or "ALL"),
+                    max_price_per_hour=max_price,
+                    metadata=spec_metadata,
+                )
+                run_spec = JobRunSpec(
+                    job_id=job_id,
+                    run_id=cur_run_id,
+                    workload=job.get("kind") or "quant",
+                    compute=compute_spec,
+                    runner_config=runner_cfg,
+                    extra_env=extra_env,
+                )
+
+                runner = self._runner_factory(
+                    on_event=_on_event,
+                    on_handle=_on_handle,
+                    on_lease_renew=lambda: self._renew_job_leases(job),
+                    cancel_event=cancel_ev,
+                )
+
+                try:
+                    outcome = runner.run(backend, run_spec)
+                except PreemptedRun as exc:
+                    end_ts = time.time()
+                    with self._lock:
+                        self._handles.pop(job_id, None)
+                    preempted_handle = exc.handle or attempt_state["handle"]
+                    acct_id = preempted_handle.account_id if preempted_handle is not None else None
+                    inst_id = preempted_handle.instance_id if preempted_handle is not None else None
+
                     self._db.update_run(
-                        run_id,
-                        status="completed",
-                        actual_cost_usd=outcome.estimated_cost_usd,
-                        result=outcome.result,
+                        cur_run_id,
+                        status="preempted",
+                        error=str(exc),
                         ended_at=end_ts,
                     )
-                    if ev is not None:
-                        self._bus.publish_threadsafe(job_id, ev)
+
+                    cur_after = self._db.get_job(job_id)
+                    if cancel_ev.is_set() or (cur_after is not None and cur_after["status"] in TERMINAL_JOB_STATUSES):
+                        return
+
+                    if acct_id:
+                        try:
+                            backend.cooldown_account(
+                                acct_id,
+                                self._preemption_cooldown_s,
+                                reason=str(exc),
+                            )
+                        except Exception:
+                            log.warning("Failed to set cooldown for account %s", acct_id, exc_info=True)
+
+                    if not attempt_state["preempted_emitted"]:
+                        self.emit_and_persist(
+                            job_id,
+                            "lifecycle",
+                            {
+                                "kind": "lifecycle",
+                                "stage": "preempted",
+                                "run_id": cur_run_id,
+                                "attempt": attempt,
+                                "account_id": acct_id,
+                                "instance_id": inst_id,
+                                "msg": str(exc),
+                            },
+                            run_id=cur_run_id,
+                            stage="preempted",
+                        )
+
+                    can_resume = supports_resume and resumes < self._max_preemption_resumes
+                    pool_has_quota = False
+                    if can_resume:
+                        try:
+                            pool_has_quota = bool(backend.quota_status().available)
+                        except Exception:
+                            pool_has_quota = False
+
+                    if not can_resume or not pool_has_quota:
+                        if not supports_resume:
+                            reason = str(exc)
+                        elif resumes >= self._max_preemption_resumes:
+                            reason = f"Preempted after exhausting max resume attempts ({self._max_preemption_resumes})"
+                        else:
+                            reason = "Preempted and no eligible Colab accounts remain in pool"
+                        ok_i, _, ev_i = self._db.transition_job_status_with_event(
+                            job_id,
+                            ("queued", "running", "interrupted"),
+                            "interrupted",
+                            event_kind="status",
+                            event_payload={"status": "interrupted", "error": reason},
+                            run_id=cur_run_id,
+                            stage="preempted",
+                            error=reason,
+                        )
+                        if ok_i and ev_i is not None:
+                            self._bus.publish_threadsafe(job_id, ev_i)
+                        return
+
+                    resumes += 1
+                    self.emit_and_persist(
+                        job_id,
+                        "lifecycle",
+                        {
+                            "kind": "lifecycle",
+                            "stage": "resuming",
+                            "attempt": attempt + 1,
+                            "prev_run_id": cur_run_id,
+                            "prev_account_id": acct_id,
+                            "checkpoint_repo": ckpt_repo or None,
+                            "checkpoint_prefix": ckpt_prefix if ckpt_repo else None,
+                            "msg": f"Preempted on attempt {attempt}; resuming on next eligible account",
+                        },
+                        run_id=cur_run_id,
+                        stage="resuming",
+                    )
+                    if self._preemption_backoff_s > 0:
+                        if cancel_ev.wait(self._preemption_backoff_s):
+                            return
+                    continue
+                except QuotaExhaustedError as exc:
+                    if resumes > 0:
+                        end_ts = time.time()
+                        reason = f"Resumed attempt failed due to exhausted quota: {exc}"
+                        self._db.update_run(cur_run_id, status="failed", error=str(exc), ended_at=end_ts)
+                        ok_q, _, ev_q = self._db.transition_job_status_with_event(
+                            job_id,
+                            ("queued", "running", "interrupted"),
+                            "interrupted",
+                            event_kind="status",
+                            event_payload={"status": "interrupted", "error": reason},
+                            run_id=cur_run_id,
+                            stage="preempted",
+                            error=reason,
+                        )
+                        if ok_q and ev_q is not None:
+                            self._bus.publish_threadsafe(job_id, ev_q)
+                        return
+                    raise
+
+                end_ts = time.time()
+                # Do not overwrite an explicit operator stop that already finalized the job.
+                cur_job = self._db.get_job(job_id)
+                if cur_job and cur_job["status"] in TERMINAL_JOB_STATUSES:
+                    self._finalize_run_if_active(cur_run_id, status="stopped", ended_at=end_ts)
+                    return
+
+                if outcome.status == "complete":
+                    ok, _, ev = self._db.transition_job_status_with_event(
+                        job_id,
+                        ("queued", "running", "interrupted"),
+                        "completed",
+                        event_kind="status",
+                        event_payload={"status": "completed", "cost_usd": outcome.estimated_cost_usd},
+                        run_id=cur_run_id,
+                        stage="done",
+                        result=outcome.result,
+                        completed_at=end_ts,
+                    )
+                    if ok:
+                        self._db.update_run(
+                            cur_run_id,
+                            status="completed",
+                            actual_cost_usd=outcome.estimated_cost_usd,
+                            result=outcome.result,
+                            ended_at=end_ts,
+                        )
+                        if ev is not None:
+                            self._bus.publish_threadsafe(job_id, ev)
+                    else:
+                        self._finalize_run_if_active(cur_run_id, status="stopped", ended_at=end_ts)
+                elif outcome.status == "cancelled":
+                    ok, _, ev = self._db.transition_job_status_with_event(
+                        job_id,
+                        ("queued", "running", "interrupted"),
+                        "stopped",
+                        event_kind="status",
+                        event_payload={"status": "stopped"},
+                        run_id=cur_run_id,
+                        stage="done",
+                        stopped_at=end_ts,
+                    )
+                    self._finalize_run_if_active(cur_run_id, status="stopped", ended_at=end_ts)
+                    if ok:
+                        self._db.update_run(cur_run_id, actual_cost_usd=outcome.estimated_cost_usd)
+                        if ev is not None:
+                            self._bus.publish_threadsafe(job_id, ev)
                 else:
-                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
-            elif outcome.status == "cancelled":
-                ok, _, ev = self._db.transition_job_status_with_event(
-                    job_id,
-                    ("queued", "running", "interrupted"),
-                    "stopped",
-                    event_kind="status",
-                    event_payload={"status": "stopped"},
-                    run_id=run_id,
-                    stage="done",
-                    stopped_at=end_ts,
-                )
-                self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
-                if ok:
-                    self._db.update_run(run_id, actual_cost_usd=outcome.estimated_cost_usd)
-                    if ev is not None:
-                        self._bus.publish_threadsafe(job_id, ev)
-            else:
-                err_msg = outcome.error or f"Run ended with status {outcome.status}"
-                ok, _, ev = self._db.transition_job_status_with_event(
-                    job_id,
-                    ("queued", "running", "interrupted"),
-                    "failed",
-                    event_kind="status",
-                    event_payload={"status": "failed", "error": err_msg},
-                    run_id=run_id,
-                    stage="fatal",
-                    error=err_msg,
-                    result=outcome.result,
-                    failed_at=end_ts,
-                )
-                if ok:
-                    self._db.update_run(
-                        run_id,
-                        status="failed",
+                    err_msg = outcome.error or f"Run ended with status {outcome.status}"
+                    ok, _, ev = self._db.transition_job_status_with_event(
+                        job_id,
+                        ("queued", "running", "interrupted"),
+                        "failed",
+                        event_kind="status",
+                        event_payload={"status": "failed", "error": err_msg},
+                        run_id=cur_run_id,
+                        stage="fatal",
                         error=err_msg,
-                        actual_cost_usd=outcome.estimated_cost_usd,
                         result=outcome.result,
-                        ended_at=end_ts,
+                        failed_at=end_ts,
                     )
-                    if ev is not None:
-                        self._bus.publish_threadsafe(job_id, ev)
-                else:
-                    self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
-        except PreemptedRun as exc:
-            end_ts = time.time()
-            ok, _, ev = self._db.transition_job_status_with_event(
-                job_id,
-                ("queued", "running", "interrupted"),
-                "interrupted",
-                event_kind="status",
-                event_payload={"status": "interrupted", "error": str(exc)},
-                run_id=run_id,
-                stage="preempted",
-                error=str(exc),
-            )
-            if ok:
-                if run_id is not None:
-                    self._db.update_run(run_id, status="preempted", error=str(exc), ended_at=end_ts)
-                if ev is not None:
-                    self._bus.publish_threadsafe(job_id, ev)
-            elif run_id is not None:
-                self._finalize_run_if_active(run_id, status="stopped", ended_at=end_ts)
+                    if ok:
+                        self._db.update_run(
+                            cur_run_id,
+                            status="failed",
+                            error=err_msg,
+                            actual_cost_usd=outcome.estimated_cost_usd,
+                            result=outcome.result,
+                            ended_at=end_ts,
+                        )
+                        if ev is not None:
+                            self._bus.publish_threadsafe(job_id, ev)
+                    else:
+                        self._finalize_run_if_active(cur_run_id, status="stopped", ended_at=end_ts)
+                break
         except Exception as exc:
             end_ts = time.time()
             err_msg = f"{type(exc).__name__}: {exc}"

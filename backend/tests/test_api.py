@@ -1125,3 +1125,765 @@ def test_stop_job_does_not_overwrite_terminal_completed_status():
         assert app.state.db.acquire_lease("quanter:quanter-race", "other-job", "quanter", 60.0) is True
 
 
+def test_colab_oauth_start_callback_csrf_and_admin_accounts_crud():
+    def _oauth_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "oauth-at-secret-1",
+                "refresh_token": "oauth-rt-secret-1",
+                "expires_in": 3600,
+                "email": "colab-ops@example.com",
+            },
+        )
+
+    oauth_http = httpx.Client(transport=httpx.MockTransport(_oauth_handler))
+    try:
+        app = create_app(
+            db_path=":memory:",
+            api_token="api-tok",
+            admin_token="adm-tok",
+            secret_key="oauth-api-secret-key",
+            oauth_client=oauth_http,
+            colab_oauth_client_id="google-cid-123",
+            colab_oauth_client_secret="google-csec-456",
+            colab_oauth_token_url="https://oauth.test/token",
+            colab_oauth_state_ttl_s=60.0,
+            backends={},
+        )
+        with TestClient(app) as client:
+            # Non-admin token rejected on /auth/colab/start and /api/v1/colab/accounts.
+            assert client.get("/auth/colab/start", headers=_auth("api-tok")).status_code == 403
+            assert client.get("/api/v1/colab/accounts", headers=_auth("api-tok")).status_code == 403
+            assert client.post(
+                "/api/v1/colab/accounts",
+                headers=_auth("api-tok"),
+                json={"label": "nope", "refresh_token": "rt-x"},
+            ).status_code == 403
+
+            # Admin starts OAuth flow -> returns auth_url with offline/consent/state.
+            start = client.get(
+                "/auth/colab/start",
+                headers=_auth("adm-tok"),
+                params={"label": "oauth-acc", "tier": "pro_plus"},
+            )
+            assert start.status_code == 200
+            start_body = start.json()
+            state = start_body["state"]
+            assert "access_type=offline" in start_body["auth_url"]
+            assert "prompt=consent" in start_body["auth_url"]
+            assert f"state={state}" in start_body["auth_url"]
+
+            # Missing or forged state fails with HTTP 400.
+            assert client.get("/auth/colab/callback", params={"code": "abc"}).status_code == 400
+            assert client.get("/auth/colab/callback", params={"state": "forged", "code": "abc"}).status_code == 400
+
+            # Valid callback enrolls encrypted account and never echoes tokens or ciphertext.
+            cb = client.get("/auth/colab/callback", params={"state": state, "code": "auth-code-1"})
+            assert cb.status_code == 200
+            cb_text = cb.text
+            assert "oauth-rt-secret-1" not in cb_text
+            assert "oauth-at-secret-1" not in cb_text
+            assert "encrypted_credentials" not in cb_text
+            cb_acc = cb.json()["account"]
+            assert cb_acc["label"] == "oauth-acc"
+            assert cb_acc["tier"] == "pro_plus"
+
+            # Replaying the exact same state fails with HTTP 400 (single-use CSRF token).
+            replay = client.get("/auth/colab/callback", params={"state": state, "code": "auth-code-2"})
+            assert replay.status_code == 400
+
+            # Expired state fails with HTTP 400.
+            app.state.db.acquire_lease(
+                "colab:oauth_state:expired-state",
+                owner_id="oauth",
+                kind="colab_oauth_state",
+                ttl_s=1.0,
+                now=1.0,
+            )
+            assert client.get("/auth/colab/callback", params={"state": "expired-state", "code": "c"}).status_code == 400
+
+            # Admin account CRUD returns sanitized metadata only.
+            created = client.post(
+                "/api/v1/colab/accounts",
+                headers=_auth("adm-tok"),
+                json={"label": "manual-acc", "refresh_token": "manual-rt-secret", "tier": "enterprise", "cu_balance": 150.0},
+            )
+            assert created.status_code == 201
+            assert "manual-rt-secret" not in created.text
+            assert "encrypted_credentials" not in created.text
+            manual_id = created.json()["id"]
+
+            listed = client.get("/api/v1/colab/accounts", headers=_auth("adm-tok"))
+            assert listed.status_code == 200
+            assert "manual-rt-secret" not in listed.text
+            assert "oauth-rt-secret-1" not in listed.text
+            assert len(listed.json()["accounts"]) == 2
+
+            deleted = client.delete(f"/api/v1/colab/accounts/{manual_id}", headers=_auth("adm-tok"))
+            assert deleted.status_code == 200
+            assert deleted.json()["deleted"] is True
+            assert client.delete(f"/api/v1/colab/accounts/{manual_id}", headers=_auth("adm-tok")).status_code == 404
+    finally:
+        oauth_http.close()
+
+
+def test_cross_account_colab_preemption_resume_and_pool_exhaustion():
+    from blockquant.db import Database
+    from blockquant.providers.base import PreemptedRun
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db = Database(":memory:")
+    pool = ColabAccountPool(db, secret_key="resume-secret-key")
+    acc_a = pool.enroll_account(
+        label="acct-a",
+        refresh_token="rt-a",
+        access_token="at-a",
+        token_expiry=time.time() + 3600,
+        tier="pro_plus",
+        cu_balance=100.0,
+    )
+    acc_b = pool.enroll_account(
+        label="acct-b",
+        refresh_token="rt-b",
+        access_token="at-b",
+        token_expiry=time.time() + 3600,
+        tier="pro",
+        cu_balance=80.0,
+    )
+
+    class _FakeColabResumeBackend(ColabBackend):
+        def __init__(self, p: ColabAccountPool) -> None:
+            super().__init__(p)
+            self.seq = 0
+
+        def provision(self, spec: ComputeSpec) -> InstanceHandle:
+            self.seq += 1
+            account, lease_key = self._pool.acquire_account(owner_id=spec.run_id, ttl_s=120.0)
+            return InstanceHandle(
+                backend="colab",
+                instance_id=f"ep-{self.seq}",
+                gpu_type="NVIDIA A100-SXM4-40GB",
+                gpu_count=1,
+                vram_gb=40,
+                account_id=account["id"],
+                metadata={
+                    "cloud_type": "COLAB",
+                    "lease_owner": spec.run_id,
+                    "lease_key": lease_key,
+                    "proxy_token": "secret-proxy-tok-never-store",
+                },
+            )
+
+        def terminate(self, handle: InstanceHandle) -> bool:
+            owner = str((handle.metadata or {}).get("lease_owner") or "")
+            if handle.account_id and owner:
+                self._pool.release_account(handle.account_id, owner)
+            return True
+
+    backend = _FakeColabResumeBackend(pool)
+    seen_specs: list[Any] = []
+    attempt_counter = [0]
+
+    def _preempt_then_succeed(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                attempt_counter[0] += 1
+                seen_specs.append(spec)
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                try:
+                    if attempt_counter[0] == 1:
+                        raise PreemptedRun("Colab runtime reclaimed", handle=h)
+                    return RunOutcome(
+                        status="complete",
+                        handle=h,
+                        result={"status": "complete", "outputs": [{"variant": "4.0", "hf_repo_id": "honkware/m-4.0bpw"}]},
+                    )
+                finally:
+                    b.terminate(h)
+
+        return _Runner()
+
+    app = create_app(
+        db=db,
+        colab_pool=pool,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": backend, "runpod": _FakeControlBackend()},
+        runner_factory=_preempt_then_succeed,
+        preemption_backoff_s=0.0,
+        preemption_cooldown_s=600.0,
+        checkpoint_repo="honkware/bq-checkpoints",
+    )
+
+    with TestClient(app) as client:
+        # provider=auto selects Colab with zero RunPod spend ack required.
+        r = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "params_b": 7.0,
+                "provider": "auto",
+                "auto_start": True,
+            },
+        )
+        assert r.status_code == 201
+        job = r.json()
+        assert job["provider_selected"] == "colab"
+        assert job["quote"]["fallback_to_runpod"] is False
+
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        final = db.get_job(job["id"], include_runs=True)
+        assert final["status"] == "completed"
+        assert len(final["runs"]) == 2
+        assert final["runs"][0]["status"] == "preempted"
+        assert final["runs"][0]["account_id"] == acc_a["id"]
+        assert final["runs"][1]["status"] == "completed"
+        assert final["runs"][1]["account_id"] == acc_b["id"]
+
+        # Secret proxy_token must NEVER be persisted into job_runs.metadata.
+        for run in final["runs"]:
+            assert "secret-proxy-tok-never-store" not in json.dumps(run)
+            assert "proxy_token" not in (run.get("metadata") or {})
+
+        # Account A was cooled down after preemption.
+        assert pool.get_account(acc_a["id"])["cooldown_until"] is not None
+
+        # Checkpoint coordinates forwarded to both attempts.
+        assert len(seen_specs) == 2
+        assert seen_specs[0].extra_env["BQ_CHECKPOINT_REPO"] == "honkware/bq-checkpoints"
+        assert seen_specs[1].extra_env["BQ_CHECKPOINT_PREFIX"] == f"jobs/{job['id']}"
+
+        # SSE events contain both preempted and resuming lifecycle stages.
+        stages = [ev.get("stage") for ev in db.list_events(job["id"])]
+        assert "preempted" in stages
+        assert "resuming" in stages
+
+    # Exhausted pool after preemption transitions cleanly to interrupted (no tight loop).
+    db2 = Database(":memory:")
+    pool2 = ColabAccountPool(db2, secret_key="resume-exhaust-key")
+    pool2.enroll_account(
+        label="only-acct",
+        refresh_token="rt-only",
+        access_token="at-only",
+        token_expiry=time.time() + 3600,
+        tier="pro",
+        cu_balance=50.0,
+    )
+    be2 = _FakeColabResumeBackend(pool2)
+    always_preempt_calls = [0]
+
+    def _always_preempt(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                always_preempt_calls[0] += 1
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                try:
+                    raise PreemptedRun("Colab preempted", handle=h)
+                finally:
+                    b.terminate(h)
+
+        return _Runner()
+
+    app2 = create_app(
+        db=db2,
+        colab_pool=pool2,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": be2},
+        runner_factory=_always_preempt,
+        preemption_backoff_s=0.0,
+        preemption_cooldown_s=600.0,
+    )
+    with TestClient(app2) as client2:
+        r2 = client2.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "colab",
+                "auto_start": True,
+            },
+        )
+        assert r2.status_code == 201
+        app2.state.executor.wait_for_idle(timeout_s=5.0)
+        j2 = db2.get_job(r2.json()["id"], include_runs=True)
+        assert j2["status"] == "interrupted"
+        assert always_preempt_calls[0] == 1
+        assert j2["runs"][0]["status"] == "preempted"
+    db2.close()
+    db.close()
+
+
+def test_executor_pre_run_fast_fail_guard_does_not_clobber_stopped_job():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={},
+    )
+    db = app.state.db
+    executor = app.state.executor
+    try:
+        db.create_job(
+            {
+                "id": "job-already-stopped",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "status": "stopped",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+            }
+        )
+        # Missing backend fast-fail guard must be conditional on ('queued',) and leave 'stopped' intact.
+        executor._run_worker("job-already-stopped", threading.Event())
+        after = db.get_job("job-already-stopped")
+        assert after is not None
+        assert after["status"] == "stopped"
+        assert db.list_events("job-already-stopped") == []
+    finally:
+        db.close()
+
+
+def test_health_redacts_colab_cu_balance_and_burn_rate_for_non_admin():
+    from blockquant.db import Database
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db = Database(":memory:")
+    try:
+        pool = ColabAccountPool(db, secret_key="health-redact-key")
+        pool.enroll_account(
+            label="ops-colab",
+            refresh_token="rt-health",
+            access_token="at-health",
+            token_expiry=time.time() + 3600.0,
+            tier="pro_plus",
+            cu_balance=88.5,
+            cu_burn_rate=4.2,
+        )
+        app = create_app(
+            db=db,
+            colab_pool=pool,
+            api_token="api-tok",
+            admin_token="adm-tok",
+            backends={"colab": ColabBackend(pool)},
+        )
+        with TestClient(app) as client:
+            for headers in ({}, _auth("api-tok")):
+                resp = client.get("/api/v1/health", headers=headers)
+                assert resp.status_code == 200
+                colab = resp.json()["providers"]["colab"]
+                assert colab["available"] is True
+                assert colab["balance"] is None
+                assert colab["rate_per_hour"] is None
+                assert "total_cu_balance" not in colab["details"]
+                assert "burn_rate" not in colab["details"]
+
+            resp_admin = client.get("/api/v1/health", headers=_auth("adm-tok"))
+            assert resp_admin.status_code == 200
+            colab_admin = resp_admin.json()["providers"]["colab"]
+            assert colab_admin["balance"] == 88.5
+            assert colab_admin["rate_per_hour"] == 4.2
+            assert colab_admin["details"]["total_cu_balance"] == 88.5
+            assert colab_admin["details"]["burn_rate"] == 4.2
+    finally:
+        db.close()
+
+
+def test_create_app_custom_colab_backend_consults_quota_status():
+    class _CustomColabBackend(_FakeControlBackend):
+        name = "colab"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.quota_calls = 0
+
+        def capabilities(self) -> BackendCapabilities:
+            return BackendCapabilities(
+                name="colab",
+                max_gpu_count=1,
+                supports_ssh=False,
+                supports_spot_resume=True,
+                supports_disk_sizing=False,
+                gpu_tiers=("L4", "A100", "H100"),
+                billing_unit="cu",
+            )
+
+        def quota_status(self) -> QuotaStatus:
+            self.quota_calls += 1
+            return QuotaStatus(
+                provider="colab",
+                available=True,
+                unit="cu",
+                balance=50.0,
+                rate_per_hour=2.0,
+                details={"available": True, "total_cu_balance": 50.0, "burn_rate": 2.0},
+            )
+
+    custom_colab = _CustomColabBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": custom_colab, "runpod": _FakeControlBackend()},
+    )
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "params_b": 7.0,
+                "provider": "auto",
+            },
+        )
+        assert r.status_code == 200
+        q = r.json()
+        assert q["provider_selected"] == "colab"
+        assert q["fallback_to_runpod"] is False
+        assert custom_colab.quota_calls >= 1
+
+
+def test_executor_propagates_planner_vram_floor_and_rejects_silent_colab_downgrades():
+    from blockquant.db import Database
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.client import ColabAssignment
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    for case_name, size_gb, params_b, expected_floor, assigned_accel, gpu_line in (
+        ("14b_kl_l4_downgrade", 28.0, 14.0, 34, "L4", "NVIDIA L4, 23034"),
+        ("32b_kl_a100_downgrade", 64.0, 32.0, 74, "A100", "NVIDIA A100-SXM4-40GB, 40960"),
+    ):
+        db = Database(":memory:")
+        try:
+            pool = ColabAccountPool(db, secret_key=f"vram-dg-{case_name}")
+            acc = pool.enroll_account(
+                label="acct",
+                refresh_token="rt",
+                access_token="at",
+                token_expiry=time.time() + 3600.0,
+                tier="pro_plus",
+                cu_balance=100.0,
+            )
+            unassigned: list[str] = []
+
+            class _FakeDowngradeClient:
+                def assign(self, token, *, accelerator, notebook_hash, high_ram=True, refresh_token_cb=None):
+                    return ColabAssignment(
+                        endpoint=f"ep-{case_name}",
+                        proxy_url="https://proxy.local",
+                        proxy_token="ptok",
+                        proxy_token_expires_at=time.time() + 3600.0,
+                        accelerator=assigned_accel,
+                    )
+
+                def unassign(self, endpoint, access_token, refresh_token_cb=None):
+                    unassigned.append(endpoint)
+                    return True
+
+                def proxy_status(self, proxy_url, proxy_token):
+                    return {"ok": True}
+
+                def create_kernel(self, proxy_url, proxy_token, name="python3"):
+                    return "k-1"
+
+                def delete_kernel(self, proxy_url, proxy_token, kernel_id):
+                    return None
+
+                def execute_shell_bytes(self, proxy_url, proxy_token, kernel_id, cmd, timeout_s=300.0, env=None):
+                    if "nvidia-smi" in cmd:
+                        return (gpu_line + "\n").encode("utf-8"), b"", 0
+                    if "df -BG" in cmd:
+                        return b" 200G\n", b"", 0
+                    if "/proc/meminfo" in cmd:
+                        return f"{83 * 1024 * 1024}\n".encode("utf-8"), b"", 0
+                    return b"", b"", 0
+
+            backend = ColabBackend(pool, client=_FakeDowngradeClient(), _sleep=lambda _: None)
+            seen_min_vram: list[int] = []
+
+            def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+                class _Runner:
+                    def run(self, b, spec):
+                        seen_min_vram.append(spec.compute.min_vram_gb)
+                        h = b.provision(spec.compute)
+                        try:
+                            b.wait_ready(h, timeout_s=10)
+                        finally:
+                            b.terminate(h)
+                        return RunOutcome(status="complete", handle=h)
+
+                return _Runner()
+
+            app = create_app(
+                db=db,
+                colab_pool=pool,
+                api_token="api-tok",
+                admin_token="adm-tok",
+                backends={"colab": backend},
+                runner_factory=_runner_factory,
+            )
+            with TestClient(app) as client:
+                created = client.post(
+                    "/api/v1/jobs",
+                    headers=_auth("api-tok"),
+                    json={
+                        "model_id": f"org/{case_name}",
+                        "variants": ["4.0"],
+                        "provider": "auto",
+                        "size_gb": size_gb,
+                        "params_b": params_b,
+                        "kl_eval": True,
+                        "auto_start": True,
+                    },
+                )
+                assert created.status_code == 201
+                body = created.json()
+                assert body["provider_selected"] == "colab"
+                assert body["quote"]["min_vram_gb"] == expected_floor
+                app.state.executor.wait_for_idle(timeout_s=5.0)
+
+                final = db.get_job(body["id"])
+                assert final is not None
+                assert final["status"] == "failed"
+                assert seen_min_vram == [expected_floor]
+                assert pool.get_account(acc["id"])["active_count"] == 0
+                assert f"ep-{case_name}" in unassigned
+        finally:
+            db.close()
+
+
+def test_oom_retry_bumps_from_planner_vram_floor_and_actual_tier():
+    from blockquant.db import Database
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    class _MultiTierRunPod(_FakeControlBackend):
+        def list_gpu_types(self, gpu_count: int = 1) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "NVIDIA H100 80GB HBM3",
+                    "displayName": "H100 80GB",
+                    "memoryInGb": 80,
+                    "communityPrice": 2.19,
+                    "securePrice": 2.49,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+                {
+                    "id": "NVIDIA RTX PRO 6000 Blackwell",
+                    "displayName": "RTX PRO 6000 96GB",
+                    "memoryInGb": 96,
+                    "communityPrice": 1.89,
+                    "securePrice": 2.19,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+            ]
+
+    class _FakeColabTierBackend(_FakeControlBackend):
+        name = "colab"
+
+        def capabilities(self) -> BackendCapabilities:
+            return BackendCapabilities(
+                name="colab",
+                max_gpu_count=1,
+                supports_ssh=False,
+                supports_spot_resume=True,
+                supports_disk_sizing=False,
+                gpu_tiers=("L4", "A100", "H100"),
+                billing_unit="cu",
+            )
+
+        def provision(self, spec: ComputeSpec) -> InstanceHandle:
+            self.provisioned.append(spec)
+            tier = str(spec.metadata.get("colab_tier") or "L4").upper()
+            vram = {"L4": 24, "A100": 40, "H100": 80}.get(tier, 24)
+            return InstanceHandle(
+                backend="colab",
+                instance_id=f"colab-{tier}-{len(self.provisioned)}",
+                gpu_type=spec.gpu_type or tier,
+                vram_gb=vram,
+                cost_per_hour=0.0,
+            )
+
+    fail_message = {"error": "CUDA out of memory during remote run"}
+
+    def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                return RunOutcome(
+                    status="failed",
+                    handle=h,
+                    error=fail_message["error"],
+                    result={"status": "failed", "outputs": []},
+                )
+
+        return _Runner()
+
+    db = Database(":memory:")
+    try:
+        pool = ColabAccountPool(db, secret_key="oom-retry-floor-key")
+        pool.enroll_account(
+            label="pro-acct",
+            refresh_token="rt-1",
+            access_token="at-1",
+            token_expiry=time.time() + 3600.0,
+            tier="pro_plus",
+            cu_balance=100.0,
+        )
+        app = create_app(
+            db=db,
+            colab_pool=pool,
+            api_token="api-tok",
+            admin_token="adm-tok",
+            backends={"colab": _FakeColabTierBackend(), "runpod": _MultiTierRunPod()},
+            runner_factory=_runner_factory,
+        )
+        with TestClient(app) as client:
+            # 14B + KL OOM on Colab A100 (40GB) bumps 40 -> 48 and upgrades to H100 (80GB).
+            j14 = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-14B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 28.0,
+                    "params_b": 14.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j14.status_code == 201
+            assert j14.json()["quote"]["colab_tier"] == "A100"
+            assert j14.json()["quote"]["vram_gb"] == 40
+            assert j14.json()["quote"]["min_vram_gb"] == 34
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r14 = client.post(f"/api/v1/jobs/{j14.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r14.status_code == 201
+            b14 = r14.json()
+            assert b14["config"]["min_vram"] == 48
+            assert b14["provider_selected"] == "colab"
+            assert b14["quote"]["colab_tier"] == "H100"
+            assert b14["quote"]["vram_gb"] == 80
+            assert b14["quote"]["min_vram_gb"] == 48
+
+            # 32B + KL OOM on Colab H100 (80GB) bumps 80 -> 96 and falls back to RunPod with spend ack.
+            j32 = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 64.0,
+                    "params_b": 32.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j32.status_code == 201
+            assert j32.json()["quote"]["colab_tier"] == "H100"
+            assert j32.json()["quote"]["vram_gb"] == 80
+            assert j32.json()["quote"]["min_vram_gb"] == 74
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r32 = client.post(f"/api/v1/jobs/{j32.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r32.status_code == 201
+            b32 = r32.json()
+            assert b32["config"]["min_vram"] == 96
+            assert b32["provider_selected"] == "runpod"
+            assert b32["quote"]["fallback_to_runpod"] is True
+            assert b32["quote"]["requires_runpod_spend_ack"] is True
+            assert b32["quote"]["min_vram_gb"] == 96
+
+            # Explicit provider=colab fails cleanly with 503 when OOM bumps past 80GB cap.
+            j32_colab = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 64.0,
+                    "params_b": 32.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "colab",
+                    "auto_start": True,
+                },
+            )
+            assert j32_colab.status_code == 201
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r32_colab = client.post(f"/api/v1/jobs/{j32_colab.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r32_colab.status_code == 503
+            assert "96 GB" in r32_colab.json()["detail"]
+            assert db.get_job(j32_colab.json()["id"])["retried_as"] is None
+
+            # 7B OOM on Colab L4 (24GB) still bumps 24 -> 32 and upgrades to A100 (40GB).
+            j7 = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 14.0,
+                    "params_b": 7.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j7.status_code == 201
+            assert j7.json()["quote"]["colab_tier"] == "L4"
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r7 = client.post(f"/api/v1/jobs/{j7.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r7.status_code == 201
+            assert r7.json()["config"]["min_vram"] == 32
+            assert r7.json()["quote"]["colab_tier"] == "A100"
+
+            # Non-OOM failure preserves min_vram unchanged.
+            fail_message["error"] = "HF upload failed: HTTP 500"
+            j_non_oom = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-14B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 28.0,
+                    "params_b": 14.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j_non_oom.status_code == 201
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r_non_oom = client.post(f"/api/v1/jobs/{j_non_oom.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r_non_oom.status_code == 201
+            assert r_non_oom.json()["config"]["min_vram"] == 24
+            assert r_non_oom.json()["quote"]["min_vram_gb"] == 34
+            assert r_non_oom.json()["quote"]["colab_tier"] == "A100"
+    finally:
+        db.close()
