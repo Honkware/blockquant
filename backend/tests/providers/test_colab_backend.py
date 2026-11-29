@@ -518,6 +518,73 @@ def test_bootstrap_host_reuse_uv_venv_and_sha256_fail_closed():
             backend_bad.bootstrap(handle_base())
         assert any("rm -f" in c and runtime_pins.EXLLAMAV3_WHEEL_FILENAME in c for c in cmds_bad)
         assert not any("--no-deps" in c for c in cmds_bad)
+
+        # Case 4: Host ABI matches (3.12 + 2.8.0+cu128) but exllamav3 missing -> reuse host Python without uv venv.
+        cmds_abi_reuse: list[str] = []
+
+        def _exec_abi_reuse(h, cmd, timeout_s=300, env=None):
+            cmds_abi_reuse.append(cmd)
+            if "python_abi" in cmd:
+                return ExecResult(
+                    stdout=(
+                        '{"ok": false, "abi_match": true, "python": "/usr/bin/python3.12", '
+                        '"torch": "2.8.0+cu128", "cuda": "12.8", "reason": "missing_exllamav3"}\n'
+                    ),
+                    stderr="",
+                    code=0,
+                )
+            if "sha256sum" in cmd:
+                return ExecResult(stdout=runtime_pins.EXLLAMAV3_WHEEL_SHA256 + "\n", stderr="", code=0)
+            return ExecResult(stdout="ok\n", stderr="", code=0)
+
+        backend_reuse = ColabBackend(pool)
+        backend_reuse.exec = _exec_abi_reuse  # type: ignore[method-assign]
+        h4 = handle_base()
+        assert backend_reuse.bootstrap(h4) is True
+        assert h4.metadata["remote_python"] == "/usr/bin/python3.12"
+        assert h4.metadata["bootstrap_mode"] == "host"
+        joined_reuse = "\n".join(cmds_abi_reuse)
+        assert "uv venv" not in joined_reuse
+        assert f"torch=={runtime_pins.TORCH_VERSION}" not in joined_reuse
+        assert runtime_pins.EXLLAMAV3_WHEEL in joined_reuse
+        assert "--no-deps" in joined_reuse
+        assert runtime_pins.EXLLAMAV3_REF in joined_reuse
+    finally:
+        db.close()
+
+
+def test_hardware_probe_ignores_df_header_1g_blocks():
+    db = Database(":memory:")
+    try:
+        pool, acc = _make_pool(db)
+        backend = ColabBackend(pool)
+
+        def _exec(h, cmd, timeout_s=300, env=None):
+            if "nvidia-smi" in cmd:
+                return ExecResult(stdout="NVIDIA A100-SXM4-40GB, 40960\n", stderr="", code=0)
+            if "df " in cmd:
+                return ExecResult(
+                    stdout=(
+                        "Filesystem     1G-blocks  Used Available Use% Mounted on\n"
+                        "/dev/sda1           255G   20G      235G   8% /content\n"
+                    ),
+                    stderr="",
+                    code=0,
+                )
+            if "/proc/meminfo" in cmd:
+                return ExecResult(stdout=f"{83 * 1024 * 1024}\n", stderr="", code=0)
+            return ExecResult(stdout="", stderr="", code=0)
+
+        backend.exec = _exec  # type: ignore[method-assign]
+        h = InstanceHandle(
+            backend="colab",
+            instance_id="ep-df",
+            gpu_type="A100",
+            account_id=acc["id"],
+            metadata={"min_vram_gb": 40, "min_disk_gb": 50, "min_ram_gb": 32},
+        )
+        backend._probe_hardware_gates(h)
+        assert h.metadata["hw_probe"]["disk_free_gb"] == 235
     finally:
         db.close()
 

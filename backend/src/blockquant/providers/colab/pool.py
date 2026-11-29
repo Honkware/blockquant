@@ -60,31 +60,45 @@ def _sanitize_error_text(text: str | None, max_len: int = 200) -> str | None:
     return cleaned
 
 
-def sanitize_account(row: dict[str, Any]) -> dict[str, Any]:
+class AccountRecord(dict):
+    """Dict-backed account or lease record with attribute access."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+def sanitize_account(row: dict[str, Any]) -> AccountRecord:
     """Return account metadata with encrypted credentials and secrets stripped."""
     disabled = bool(row.get("disabled"))
     active = int(row.get("active_count") or 0)
     cu = row.get("cu_balance")
-    return {
-        "id": row["id"],
-        "provider": row["provider"],
-        "label": row["label"],
-        "email": row.get("email"),
-        "tier": row.get("tier") or "unknown",
-        "cu_balance": cu,
-        "cu_remaining": cu,
-        "cu_burn_rate": row.get("cu_burn_rate"),
-        "active_count": active,
-        "active_runs": active,
-        "max_concurrency": int(row.get("max_concurrency") or 1),
-        "cooldown_until": row.get("cooldown_until"),
-        "enabled": not disabled,
-        "disabled": disabled,
-        "last_error": row.get("last_error"),
-        "last_checked_at": row.get("last_checked_at"),
-        "created_at": row.get("created_at"),
-        "updated_at": row.get("updated_at"),
-    }
+    return AccountRecord(
+        {
+            "id": row["id"],
+            "provider": row["provider"],
+            "label": row["label"],
+            "email": row.get("email"),
+            "tier": row.get("tier") or "unknown",
+            "cu_balance": cu,
+            "cu_remaining": cu,
+            "cu_burn_rate": row.get("cu_burn_rate"),
+            "active_count": active,
+            "active_runs": active,
+            "max_concurrency": int(row.get("max_concurrency") or 1),
+            "cooldown_until": row.get("cooldown_until"),
+            "enabled": not disabled,
+            "disabled": disabled,
+            "healthy": not disabled,
+            "status": "disabled" if disabled else "active",
+            "last_error": row.get("last_error"),
+            "last_checked_at": row.get("last_checked_at"),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+        }
+    )
 
 
 def _lease_key_for(account_id: str, owner_id: str) -> str:
@@ -228,11 +242,14 @@ class ColabAccountPool:
         )
         return sanitize_account(row)
 
-    def list_accounts(self, *, include_disabled: bool = False) -> list[dict[str, Any]]:
+    def add_account(self, **kwargs: Any) -> AccountRecord:
+        return self.enroll_account(**kwargs)
+
+    def list_accounts(self, *, include_disabled: bool = False) -> list[AccountRecord]:
         rows = self._db.list_provider_accounts("colab", include_disabled=include_disabled)
         return [sanitize_account(r) for r in rows]
 
-    def get_account(self, account_id: str) -> dict[str, Any] | None:
+    def get_account(self, account_id: str) -> AccountRecord | None:
         row = self._db.get_provider_account(account_id)
         if row is None or row.get("provider") != "colab":
             return None
@@ -244,11 +261,24 @@ class ColabAccountPool:
             raise BackendError(f"Colab account not found: {account_id}")
         return self.decrypt_credentials(row["encrypted_credentials"])
 
+    def get_refresh_token(self, account_id: str) -> str:
+        return str(self.get_credentials(account_id).get("refresh_token") or "")
+
     def remove_account(self, account_id: str) -> bool:
         row = self._db.get_provider_account(account_id)
         if row is None or row.get("provider") != "colab":
-            return False
-        return self._db.delete_provider_account(account_id)
+            clean = (account_id or "").strip()
+            row = next(
+                (
+                    item
+                    for item in self._db.list_provider_accounts("colab", include_disabled=True)
+                    if item.get("label") == clean
+                ),
+                None,
+            )
+            if row is None:
+                return False
+        return self._db.delete_provider_account(row["id"])
 
     def _live_lease_counts(self, conn: Any, ts: float) -> dict[str, int]:
         rows = conn.execute(
@@ -373,6 +403,191 @@ class ColabAccountPool:
         assert updated is not None
         return sanitize_account(self._db._row_to_account(updated)), lease_key
 
+    def select_account(
+        self,
+        gpu_tier: str | None = None,
+        *,
+        exclude_account_ids: Collection[str] | None = None,
+        min_cu: float = 0.0,
+        now: float | None = None,
+    ) -> AccountRecord | None:
+        ts = self._now() if now is None else float(now)
+        excluded = set(exclude_account_ids or ())
+        prefer_high_tier = (gpu_tier or "").strip().upper() in ("H100", "A100")
+
+        all_rows = self._db.list_provider_accounts("colab", include_disabled=True)
+        if not all_rows:
+            return None
+
+        lease_rows = self._db._read(
+            "SELECT lease_key, metadata_json FROM leases WHERE kind = ? AND expires_at > ?",
+            (COLAB_LEASE_KIND, ts),
+        )
+        live_counts: dict[str, int] = {}
+        for lr in lease_rows:
+            acc_id = _account_id_from_lease_row(lr)
+            if acc_id:
+                live_counts[acc_id] = live_counts.get(acc_id, 0) + 1
+
+        candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        for row in all_rows:
+            acc_id = row["id"]
+            if acc_id in excluded or bool(row.get("disabled")):
+                continue
+            cd = row.get("cooldown_until")
+            if cd is not None and float(cd) > ts:
+                continue
+            live = live_counts.get(acc_id, 0)
+            max_conc = max(1, int(row.get("max_concurrency") or 1))
+            if live >= max_conc:
+                continue
+            cu = row.get("cu_balance")
+            if cu is not None and float(cu) <= float(min_cu):
+                continue
+
+            tier_name = str(row.get("tier") or "unknown").lower()
+            tier_score = TIER_RANK.get(tier_name, 1)
+            high_tier_match = 1 if (prefer_high_tier and tier_name in ("pro_plus", "enterprise")) else 0
+            cu_rank = (1, float(cu)) if cu is not None else (0, 0.0)
+            sort_key = (
+                high_tier_match,
+                tier_score,
+                cu_rank[0],
+                cu_rank[1],
+                -live,
+                -float(row.get("created_at") or 0.0),
+            )
+            candidates.append((sort_key, row))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return sanitize_account(candidates[0][1])
+
+    def acquire_lease(
+        self,
+        account_id: str,
+        *,
+        job_id: str | None = None,
+        owner_id: str | None = None,
+        ttl_s: float = 300.0,
+        now: float | None = None,
+    ) -> AccountRecord:
+        ts = self._now() if now is None else float(now)
+        resolved_owner = (owner_id or job_id or f"lease-{uuid.uuid4().hex[:12]}").strip()
+        expires_at = ts + float(ttl_s)
+
+        with self._db.transaction() as conn:
+            conn.execute(
+                "DELETE FROM leases WHERE kind = ? AND expires_at <= ?",
+                (COLAB_LEASE_KIND, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM provider_accounts WHERE id = ? AND provider = 'colab'",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                raise BackendError(f"Colab account not found: {account_id}")
+            if bool(row["disabled"]):
+                raise QuotaExhaustedError(f"Colab account {account_id} is disabled")
+            cd = row["cooldown_until"]
+            if cd is not None and float(cd) > ts:
+                raise QuotaExhaustedError(f"Colab account {account_id} is in cooldown")
+
+            live_counts = self._live_lease_counts(conn, ts)
+            live = live_counts.get(account_id, 0)
+            max_conc = max(1, int(row["max_concurrency"] or 1))
+            lease_key = _lease_key_for(account_id, resolved_owner)
+            existing = conn.execute(
+                "SELECT 1 FROM leases WHERE lease_key = ? AND expires_at > ?",
+                (lease_key, ts),
+            ).fetchone()
+            if existing is None and live >= max_conc:
+                raise QuotaExhaustedError(f"Colab account {account_id} is at max concurrency")
+
+            meta_json = json.dumps(
+                {"account_id": account_id, "job_id": job_id},
+                separators=(",", ":"),
+            )
+            conn.execute(
+                """
+                INSERT INTO leases (lease_key, owner_id, kind, expires_at, acquired_at, updated_at, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lease_key) DO UPDATE SET
+                    owner_id = excluded.owner_id,
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at,
+                    metadata_json = excluded.metadata_json
+                """,
+                (lease_key, resolved_owner, COLAB_LEASE_KIND, expires_at, ts, ts, meta_json),
+            )
+            new_live = self._live_lease_counts(conn, ts).get(account_id, 0)
+            conn.execute(
+                "UPDATE provider_accounts SET active_count = ?, updated_at = ? WHERE id = ?",
+                (new_live, ts, account_id),
+            )
+
+        return AccountRecord(
+            {
+                "lease_key": lease_key,
+                "account_id": account_id,
+                "owner_id": resolved_owner,
+                "job_id": job_id,
+                "expires_at": expires_at,
+            }
+        )
+
+    def release_lease(
+        self,
+        lease: dict[str, Any] | str,
+        *,
+        owner_id: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = self._now() if now is None else float(now)
+        account_id: str | None = None
+        resolved_owner = owner_id
+        lease_key: str | None = None
+
+        if isinstance(lease, dict):
+            lease_key = str(lease.get("lease_key") or "").strip() or None
+            account_id = str(lease.get("account_id") or "").strip() or None
+            if not resolved_owner:
+                resolved_owner = str(lease.get("owner_id") or lease.get("job_id") or "").strip() or None
+        elif isinstance(lease, str):
+            lease_key = lease.strip() or None
+
+        if not lease_key and account_id and resolved_owner:
+            lease_key = _lease_key_for(account_id, resolved_owner)
+        if not lease_key:
+            return
+
+        with self._db.transaction() as conn:
+            if not account_id:
+                existing = conn.execute(
+                    "SELECT lease_key, metadata_json FROM leases WHERE lease_key = ?",
+                    (lease_key,),
+                ).fetchone()
+                if existing is not None:
+                    account_id = _account_id_from_lease_row(existing)
+            if resolved_owner:
+                conn.execute(
+                    "DELETE FROM leases WHERE lease_key = ? AND owner_id = ?",
+                    (lease_key, resolved_owner),
+                )
+            else:
+                conn.execute("DELETE FROM leases WHERE lease_key = ?", (lease_key,))
+            conn.execute(
+                "DELETE FROM leases WHERE kind = ? AND expires_at <= ?",
+                (COLAB_LEASE_KIND, ts),
+            )
+            if account_id:
+                live = self._live_lease_counts(conn, ts).get(account_id, 0)
+                conn.execute(
+                    "UPDATE provider_accounts SET active_count = ?, updated_at = ? WHERE id = ?",
+                    (live, ts, account_id),
+                )
+
     def renew_account_lease(
         self,
         lease_key: str,
@@ -439,13 +654,23 @@ class ColabAccountPool:
         *,
         error: str | None = None,
         now: float | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> AccountRecord | None:
         ts = self._now() if now is None else float(now)
         fields: dict[str, Any] = {"cooldown_until": ts + max(0.0, float(cooldown_s))}
         if error is not None:
             fields["last_error"] = _sanitize_error_text(error)
         updated = self._db.update_provider_account(account_id, **fields)
         return sanitize_account(updated) if updated is not None else None
+
+    def mark_cooldown(
+        self,
+        account_id: str,
+        seconds: float = 60.0,
+        *,
+        error: str | None = None,
+        now: float | None = None,
+    ) -> AccountRecord | None:
+        return self.set_cooldown(account_id, seconds, error=error, now=now)
 
     def update_quota(
         self,
@@ -455,7 +680,7 @@ class ColabAccountPool:
         cu_burn_rate: float | None = None,
         tier: str | None = None,
         now: float | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> AccountRecord | None:
         ts = self._now() if now is None else float(now)
         fields: dict[str, Any] = {"last_checked_at": ts}
         if cu_balance is not None:
@@ -471,6 +696,7 @@ class ColabAccountPool:
         return (
             self._oauth_token_url
             or os.environ.get("COLAB_OAUTH_TOKEN_URL")
+            or os.environ.get("GOOGLE_OAUTH_TOKEN_URL")
             or DEFAULT_OAUTH_TOKEN_URL
         ).strip()
 

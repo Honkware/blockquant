@@ -2568,3 +2568,75 @@ def test_safe_positive_int_rejects_fractional_sub_unit_values():
         assert fn("inf", 24) == 24
         assert fn(0, 24) == 24
         assert fn(-4, 24) == 24
+
+
+def test_colab_oauth_google_env_fallbacks_and_userinfo_email(monkeypatch):
+    import httpx
+
+    seen_urls: list[str] = []
+
+    def _oauth_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if str(request.url) == "https://oauth.custom.test/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "at-userinfo-secret",
+                    "refresh_token": "rt-userinfo-secret",
+                    "expires_in": 3600,
+                },
+            )
+        if str(request.url) == "https://oauth.custom.test/userinfo":
+            assert request.headers.get("Authorization") == "Bearer at-userinfo-secret"
+            return httpx.Response(200, json={"email": "ops-custom@honkware.test"})
+        return httpx.Response(404)
+
+    monkeypatch.delenv("COLAB_OAUTH_AUTH_URL", raising=False)
+    monkeypatch.delenv("COLAB_OAUTH_TOKEN_URL", raising=False)
+    monkeypatch.delenv("COLAB_OAUTH_USERINFO_URL", raising=False)
+    monkeypatch.setenv("GOOGLE_OAUTH_AUTH_URL", "https://oauth.custom.test/authorize")
+    monkeypatch.setenv("GOOGLE_OAUTH_TOKEN_URL", "https://oauth.custom.test/token")
+    monkeypatch.setenv("GOOGLE_OAUTH_USERINFO_URL", "https://oauth.custom.test/userinfo")
+
+    oauth_http = httpx.Client(transport=httpx.MockTransport(_oauth_handler))
+    try:
+        app = create_app(
+            db_path=":memory:",
+            api_token="api-tok",
+            admin_token="adm-tok",
+            secret_key="oauth-fallback-key",
+            backends={},
+        )
+        app.state.colab_oauth_client_id = "cid-custom"
+        app.state.colab_oauth_client_secret = "csec-custom"
+        app.state.oauth_client = oauth_http
+
+        with TestClient(app) as client:
+            start = client.get(
+                "/auth/colab/start",
+                headers=_auth("adm-tok"),
+                params={"label": "ops-custom"},
+            )
+            assert start.status_code == 200
+            start_body = start.json()
+            assert start_body["url"] == start_body["auth_url"]
+            assert start_body["url"].startswith("https://oauth.custom.test/authorize?")
+
+            cb = client.get(
+                "/auth/colab/callback",
+                params={"state": start_body["state"], "code": "code-123"},
+            )
+            assert cb.status_code == 200
+            body = cb.json()
+            assert body["enrolled"] is True
+            assert body["id"] == body["account"]["id"]
+            assert body["label"] == "ops-custom"
+            assert body["email"] == "ops-custom@honkware.test"
+            assert body["account"]["email"] == "ops-custom@honkware.test"
+            assert "at-userinfo-secret" not in cb.text
+            assert "rt-userinfo-secret" not in cb.text
+            assert "https://oauth.custom.test/token" in seen_urls
+            assert "https://oauth.custom.test/userinfo" in seen_urls
+    finally:
+        oauth_http.close()
+
