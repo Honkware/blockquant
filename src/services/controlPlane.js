@@ -105,7 +105,7 @@ export function createControlPlaneClient(opts = {}) {
   const getTimeoutMs = () => opts.timeoutMs ?? config.BLOCKQUANT_API_TIMEOUT_MS ?? 30_000;
 
   function authHeaders({ admin = false, optional = false } = {}) {
-    const token = admin ? getAdminToken() : (getApiToken() || getAdminToken());
+    const token = admin ? getAdminToken() : optional ? getApiToken() : (getApiToken() || getAdminToken());
     if (!token) {
       if (optional) return {};
       throw new AppError(
@@ -324,9 +324,6 @@ export function createControlPlaneClient(opts = {}) {
                 if (terminalSeen || closed) break;
               }
               if (terminalSeen || closed) break;
-            }
-            if (!terminalSeen && !closed && buf.trim()) {
-              await dispatchFrame(buf);
             }
           } catch (err) {
             if (!closed && !ac.signal.aborted) {

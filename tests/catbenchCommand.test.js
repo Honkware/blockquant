@@ -242,4 +242,52 @@ describe('/catbench over control plane and SSE', () => {
       content: expect.stringContaining('provider:runpod'),
     });
   });
+
+  it('preserves progress message and Stop button when CatBench SSE stream closes non-terminally', async () => {
+    for (const mode of ['running', 'reject']) {
+      vi.clearAllMocks();
+      resetCooldowns();
+      mock.lookup.mockResolvedValue(null);
+      mock.patchJobMetadata.mockResolvedValue({});
+      mock.preflightCatbench.mockResolvedValue({
+        ok: true,
+        model_id: 'Qwen/Qwen3-8B',
+        revision: '',
+        gb: 16.0,
+        format: 'bf16',
+      });
+      mock.createCatbenchJob.mockResolvedValue({
+        id: `cbjob-open-${mode}`,
+        kind: 'catbench',
+        status: 'running',
+        provider_selected: 'colab',
+        quote: { provider_selected: 'colab', colab_tier: 'L4' },
+      });
+      mock.streamCatbenchEvents.mockImplementation((_id, { onError }) => ({
+        close: vi.fn(),
+        done: (async () => {
+          onError?.(Object.assign(new Error('HTTP 401'), { status: 401 }));
+        })(),
+      }));
+      if (mode === 'running') {
+        mock.getCatbenchJob.mockResolvedValue({
+          id: `cbjob-open-${mode}`,
+          kind: 'catbench',
+          status: 'running',
+          result: null,
+        });
+      } else {
+        mock.getCatbenchJob.mockRejectedValue(new Error('unreachable'));
+      }
+
+      const interaction = makeInteraction({ model: 'Qwen/Qwen3-8B' });
+      await handleCatbench(interaction);
+
+      const edits = interaction._replyMsg.edit.mock.calls.map((c) => c[0]);
+      expect(edits).toHaveLength(1); // Only initial progress edit; no failure overwrite.
+      expect(edits[0].components[0].toJSON().components[0].custom_id).toBe(`bq:stop:cbjob-open-${mode}`);
+      expect(interaction.channel.send).not.toHaveBeenCalled();
+      expect(mock.saveRun).not.toHaveBeenCalled();
+    }
+  });
 });

@@ -416,4 +416,66 @@ describe('attachJobStream SSE lifecycle', () => {
     expect(reqCardEdit).toHaveBeenCalledTimes(1);
     expect(mock.patchJobMetadata).toHaveBeenCalledWith('job-sse-11112222', { result_message_id: 'm-2' });
   });
+
+  it('preserves progress UI and Stop button when SSE exits while job is still running or unreachable', async () => {
+    for (const getJobBehavior of ['running', 'reject']) {
+      vi.clearAllMocks();
+      mock.patchJobMetadata.mockResolvedValue({});
+      const sentThreadMsgs = [];
+      const progEdit = vi.fn(async () => {});
+      const progDelete = vi.fn(async () => {});
+      const reqCardEdit = vi.fn(async () => {});
+      const thread = {
+        id: 'th-sse-open',
+        url: 'https://discord.com/channels/guild-1/th-sse-open',
+        send: vi.fn(async (payload) => {
+          sentThreadMsgs.push(payload);
+          return { id: `m-${sentThreadMsgs.length}`, edit: progEdit, delete: progDelete };
+        }),
+      };
+      const channel = {
+        id: 'ch-1',
+        threads: { create: vi.fn(async () => thread) },
+        messages: { fetch: vi.fn(async () => ({ edit: reqCardEdit })) },
+      };
+
+      const job = {
+        id: `job-open-${getJobBehavior}`,
+        kind: 'quant',
+        status: 'running',
+        model_id: 'Qwen/Qwen3-8B',
+        requester_id: 'u1',
+        requester_name: 'alice',
+        provider_selected: 'colab',
+        config: { variants: ['4.0'] },
+        quote: { provider_selected: 'colab', colab_tier: 'A100' },
+        metadata: { channel_id: 'ch-1', card_message_id: 'req-open' },
+        created_at: 1_730_000_000,
+      };
+
+      mock.subscribeJobEvents.mockImplementation((_id, { onError }) => ({
+        close: vi.fn(),
+        done: (async () => {
+          onError?.(Object.assign(new Error('HTTP 401'), { status: 401 }));
+        })(),
+      }));
+
+      if (getJobBehavior === 'running') {
+        mock.getJob.mockResolvedValue({ ...job, status: 'running' });
+      } else {
+        mock.getJob.mockRejectedValue(new Error('network error'));
+      }
+
+      const returned = await attachJobStream({ client: {}, job, channel });
+
+      expect(returned.status).toBe('running');
+      expect(sentThreadMsgs).toHaveLength(1); // Only initial progress card; no false failure card.
+      expect(progDelete).not.toHaveBeenCalled();
+      expect(reqCardEdit).not.toHaveBeenCalled();
+      expect(mock.patchJobMetadata).not.toHaveBeenCalledWith(
+        job.id,
+        expect.objectContaining({ result_message_id: expect.anything() })
+      );
+    }
+  });
 });
