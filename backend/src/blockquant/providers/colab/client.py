@@ -402,9 +402,12 @@ class ColabClient:
             if data.get("consumptionRateHourly") is not None
             else data.get("cu_burn_rate")
         )
+        raw_tier = data.get("proTier") or data.get("subscriptionTier") or data.get("tier")
+        tier = str(raw_tier).strip().lower() if isinstance(raw_tier, str) and raw_tier.strip() else None
         return {
             "cu_balance": float(raw_balance) if raw_balance is not None else None,
             "cu_burn_rate": float(raw_burn) if raw_burn is not None else None,
+            "tier": tier,
             "eligible_gpus": list(data.get("eligibleGpus") or data.get("eligible_gpus") or []),
             "ineligible_gpus": list(data.get("ineligibleGpus") or data.get("ineligible_gpus") or []),
             "assignments_count": int(data.get("assignmentsCount") or data.get("assignments_count") or 0),
