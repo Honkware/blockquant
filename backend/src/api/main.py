@@ -58,6 +58,11 @@ def create_app(
     runner_factory: Callable[..., Any] | None = None,
     preflight_fn: Callable[..., dict[str, Any]] | None = None,
     quote_fn: Callable[..., dict[str, Any]] | None = None,
+    catbench_preflight_fn: Callable[..., dict[str, Any]] | None = None,
+    catbench_quote_fn: Callable[..., dict[str, Any]] | None = None,
+    catbench_store_fn: Callable[..., dict[str, Any]] | None = None,
+    catbench_mirror_dir: str | Path | None = None,
+    catbench_dataset: str | None = None,
     colab_eligibility_fn: Callable[..., dict[str, Any]] | None = None,
     max_preemption_resumes: int | None = None,
     preemption_cooldown_s: float | None = None,
@@ -67,6 +72,7 @@ def create_app(
 ) -> FastAPI:
     """Construct the FastAPI control plane with injectable storage, auth, and backends."""
     owns_db = db is None
+    resolved_db: str | None = None
     if db is None:
         resolved_db = (
             str(db_path)
@@ -77,6 +83,21 @@ def create_app(
             )
         )
         db = Database(resolved_db)
+
+    if catbench_mirror_dir is not None:
+        resolved_cb_mirror = Path(catbench_mirror_dir)
+    elif os.environ.get("CATBENCH_MIRROR_DIR"):
+        resolved_cb_mirror = Path(os.environ["CATBENCH_MIRROR_DIR"])
+    elif resolved_db and resolved_db != ":memory:":
+        resolved_cb_mirror = Path(resolved_db).resolve().parent / "catbench"
+    else:
+        resolved_cb_mirror = Path("data") / "catbench"
+
+    resolved_cb_dataset = (
+        catbench_dataset
+        if catbench_dataset is not None
+        else (os.environ.get("CATBENCH_DATASET") or "").strip()
+    )
 
     owns_pool = colab_pool is None
     pool = colab_pool or ColabAccountPool(
@@ -100,6 +121,9 @@ def create_app(
         preemption_cooldown_s=preemption_cooldown_s,
         preemption_backoff_s=preemption_backoff_s,
         checkpoint_repo=checkpoint_repo,
+        catbench_store_fn=catbench_store_fn,
+        catbench_mirror_dir=resolved_cb_mirror,
+        catbench_dataset=resolved_cb_dataset,
     )
 
     resolved_colab_elig = colab_eligibility_fn
@@ -152,6 +176,11 @@ def create_app(
     )
     fastapi_app.state.preflight_fn = preflight_fn
     fastapi_app.state.quote_fn = quote_fn
+    fastapi_app.state.catbench_preflight_fn = catbench_preflight_fn
+    fastapi_app.state.catbench_quote_fn = catbench_quote_fn
+    fastapi_app.state.catbench_store_fn = catbench_store_fn
+    fastapi_app.state.catbench_mirror_dir = resolved_cb_mirror
+    fastapi_app.state.catbench_dataset = resolved_cb_dataset
     fastapi_app.state.colab_eligibility_fn = resolved_colab_elig
     fastapi_app.state.sse_keepalive_s = float(sse_keepalive_s)
 

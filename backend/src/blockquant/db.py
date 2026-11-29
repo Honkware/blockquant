@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -776,6 +777,9 @@ class Database:
 
     def get_settings(self) -> dict[str, Any]:
         merged = dict(DEFAULT_SETTINGS)
+        env_provider = (os.environ.get("DEFAULT_PROVIDER") or "").strip().lower()
+        if env_provider in ("auto", "colab", "runpod"):
+            merged["default_provider"] = env_provider
         for row in self._read("SELECT key, value_json FROM settings"):
             merged[row["key"]] = _loads(row["value_json"], None)
         return merged

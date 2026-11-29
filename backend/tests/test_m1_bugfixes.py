@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from blockquant.runner import cli as runner_cli  # noqa: E402
 from blockquant.runner import eval_kl, selfcal_runner  # noqa: E402
 
-CATBENCH = ROOT / "src/blockquant/remote/catbench.py"
+CATBENCH = ROOT / "src/blockquant/runner/catbench.py"
 
 
 def _lift(path: Path, names: tuple[str, ...], ns: dict) -> dict:
@@ -288,26 +288,19 @@ def test_publish_quant_uses_search_and_atomic_commit(monkeypatch, tmp_path):
     assert json.loads(ops["config.json"])["quantization_config"]["bits"] == 4
 
 
-def test_catbench_backstop_uses_env_and_rest_delete():
+def test_catbench_runner_omits_backstop_and_kills_sandbox_process_group():
     src = CATBENCH.read_text(encoding="utf-8")
-    ns = _lift(
-        CATBENCH,
-        ("_arm_self_terminate_backstop",),
-        {"os": __import__("os"), "sys": sys, "subprocess": MagicMock(), "print": lambda *a, **k: None},
-    )
-    ns["_arm_self_terminate_backstop"]("pod-1", "rpa_secret_value", 30.0)
-    args, kwargs = ns["subprocess"].Popen.call_args
-    assert "rpa_secret_value" not in " ".join(args[0])
-    assert kwargs["env"]["BQ_KEY"] == "rpa_secret_value"
-    assert kwargs["env"]["BQ_POD"] == "pod-1"
-    assert "rest.runpod.io/v1/pods/" in args[0][2]
+    assert "_arm_self_terminate_backstop" not in src
     assert "os.killpg(proc.pid, signal.SIGKILL)" in src
+    assert "RunnerPaths.from_env()" in src
 
 
-def test_run_catbench_job_omits_runpod_key_from_config():
+def test_run_catbench_job_omits_runpod_key_and_legacy_subclass():
     src = (ROOT / "scripts/run_catbench_job.py").read_text(encoding="utf-8")
     assert '"runpod_api_key"' not in src
     assert '"backstop_seconds"' not in src
+    assert "_CatBenchProvider" not in src
+    assert "sys.path.insert" not in src
 
 
 def test_pod_watchdog_rest_parsing_and_delete(monkeypatch):

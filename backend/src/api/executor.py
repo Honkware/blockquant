@@ -7,9 +7,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from api.events import EventBus
+from blockquant.catbench_store import persist_catbench_result
 from blockquant.db import TERMINAL_JOB_STATUSES, Database
 from blockquant.orchestrator import JobRunSpec, RemoteJobRunner
 from blockquant.planner import pod_price_cap
@@ -57,6 +59,9 @@ class JobExecutor:
         preemption_cooldown_s: float | None = None,
         preemption_backoff_s: float | None = None,
         checkpoint_repo: str | None = None,
+        catbench_store_fn: Callable[..., dict[str, Any]] | None = None,
+        catbench_mirror_dir: str | Path | None = None,
+        catbench_dataset: str = "",
     ) -> None:
         self._db = db
         self._bus = event_bus
@@ -86,6 +91,9 @@ class JobExecutor:
                 or ""
             ).strip()
         )
+        self._catbench_store_fn = catbench_store_fn
+        self._catbench_mirror_dir = Path(catbench_mirror_dir) if catbench_mirror_dir is not None else (Path("data") / "catbench")
+        self._catbench_dataset = (catbench_dataset or "").strip()
         self._lock = threading.Lock()
         self._cancels: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -400,60 +408,97 @@ class JobExecutor:
                         _st["preempted_emitted"] = True
                     self.emit_and_persist(job_id, kind, evt, run_id=_rid, stage=stage)
 
-                runner_cfg = dict(cfg)
-                runner_cfg.setdefault("model_id", job["model_id"])
-                runner_cfg.setdefault("variants", cfg.get("variants") or ["4.0"])
-                cb = str(runner_cfg.get("codebook") or "").strip().lower()
-                if not cb or cb == "auto":
-                    runner_cfg["codebook"] = default_codebook_for_model(bool(runner_cfg.get("is_moe", False)))
-                if not runner_cfg.get("hf_token") and os.environ.get("HF_TOKEN"):
-                    runner_cfg["hf_token"] = os.environ["HF_TOKEN"]
-                extra_env: dict[str, str] = {}
-                if ckpt_repo:
-                    runner_cfg["checkpoint_repo"] = ckpt_repo
-                    runner_cfg["checkpoint_prefix"] = ckpt_prefix
-                    extra_env["BQ_CHECKPOINT_REPO"] = ckpt_repo
-                    extra_env["BQ_CHECKPOINT_PREFIX"] = ckpt_prefix
-
+                is_catbench = job.get("kind") == "catbench"
                 gpu_type_ids = list(dict.fromkeys(g for g in (quote.get("gpu_type"), quote.get("fallback_gpu_type")) if g))
                 spec_metadata: dict[str, Any] = {
                     "resume_attempt": resumes,
                 }
                 if gpu_type_ids:
                     spec_metadata["gpu_type_ids"] = gpu_type_ids
-                for meta_k in ("params_b", "size_gb", "sc"):
-                    if cfg.get(meta_k) is not None:
-                        spec_metadata[meta_k] = cfg.get(meta_k)
                 if quote.get("colab_tier"):
                     spec_metadata["colab_tier"] = quote.get("colab_tier")
 
-                max_price = pod_price_cap(
-                    cfg.get("max_price"),
-                    cfg.get("size_gb"),
-                    gpu_count=gpu_count,
-                    sc=bool(cfg.get("sc")),
-                )
+                if is_catbench:
+                    runner_cfg: dict[str, Any] = {
+                        "job_id": job_id,
+                        "model_id": job["model_id"],
+                        "revision": str(cfg.get("revision") or ""),
+                        "hf_token": str(cfg.get("hf_token") or os.environ.get("HF_TOKEN") or ""),
+                    }
+                    extra_env: dict[str, str] = {}
+                    if cfg.get("size_gb") is not None:
+                        spec_metadata["size_gb"] = cfg.get("size_gb")
+                    max_price = float(cfg.get("max_price") or 2.60)
+                    compute_spec = ComputeSpec(
+                        job_id=job_id,
+                        run_id=cur_run_id,
+                        gpu_type=quote.get("gpu_type"),
+                        gpu_count=1,
+                        min_vram_gb=max(int(cfg.get("min_vram") or 24), int(quote.get("min_vram_gb") or 24)),
+                        min_disk_gb=int(quote.get("container_disk_gb") or 60),
+                        min_ram_gb=int(quote.get("min_ram_gb") or cfg.get("min_ram_gb") or 16),
+                        cloud_type=str(quote.get("cloud_type") or "ALL"),
+                        max_price_per_hour=max_price,
+                        metadata=spec_metadata,
+                    )
+                    run_spec = JobRunSpec(
+                        job_id=job_id,
+                        run_id=cur_run_id,
+                        workload="catbench",
+                        entrypoint_module="blockquant.runner.catbench",
+                        compute=compute_spec,
+                        runner_config=runner_cfg,
+                        extra_env=extra_env,
+                        max_runtime_s=3600,
+                        stall_timeout_s=1200,
+                    )
+                else:
+                    runner_cfg = dict(cfg)
+                    runner_cfg.setdefault("model_id", job["model_id"])
+                    runner_cfg.setdefault("variants", cfg.get("variants") or ["4.0"])
+                    cb = str(runner_cfg.get("codebook") or "").strip().lower()
+                    if not cb or cb == "auto":
+                        runner_cfg["codebook"] = default_codebook_for_model(bool(runner_cfg.get("is_moe", False)))
+                    if not runner_cfg.get("hf_token") and os.environ.get("HF_TOKEN"):
+                        runner_cfg["hf_token"] = os.environ["HF_TOKEN"]
+                    extra_env = {}
+                    if ckpt_repo:
+                        runner_cfg["checkpoint_repo"] = ckpt_repo
+                        runner_cfg["checkpoint_prefix"] = ckpt_prefix
+                        extra_env["BQ_CHECKPOINT_REPO"] = ckpt_repo
+                        extra_env["BQ_CHECKPOINT_PREFIX"] = ckpt_prefix
 
-                compute_spec = ComputeSpec(
-                    job_id=job_id,
-                    run_id=cur_run_id,
-                    gpu_type=quote.get("gpu_type"),
-                    gpu_count=gpu_count,
-                    min_vram_gb=max(int(cfg.get("min_vram") or 24), int(quote.get("min_vram_gb") or 0)),
-                    min_disk_gb=int(quote.get("container_disk_gb") or 120),
-                    min_ram_gb=int(quote.get("min_ram_gb") or cfg.get("min_ram_gb") or 16),
-                    cloud_type=str(quote.get("cloud_type") or "ALL"),
-                    max_price_per_hour=max_price,
-                    metadata=spec_metadata,
-                )
-                run_spec = JobRunSpec(
-                    job_id=job_id,
-                    run_id=cur_run_id,
-                    workload=job.get("kind") or "quant",
-                    compute=compute_spec,
-                    runner_config=runner_cfg,
-                    extra_env=extra_env,
-                )
+                    for meta_k in ("params_b", "size_gb", "sc"):
+                        if cfg.get(meta_k) is not None:
+                            spec_metadata[meta_k] = cfg.get(meta_k)
+
+                    max_price = pod_price_cap(
+                        cfg.get("max_price"),
+                        cfg.get("size_gb"),
+                        gpu_count=gpu_count,
+                        sc=bool(cfg.get("sc")),
+                    )
+
+                    compute_spec = ComputeSpec(
+                        job_id=job_id,
+                        run_id=cur_run_id,
+                        gpu_type=quote.get("gpu_type"),
+                        gpu_count=gpu_count,
+                        min_vram_gb=max(int(cfg.get("min_vram") or 24), int(quote.get("min_vram_gb") or 0)),
+                        min_disk_gb=int(quote.get("container_disk_gb") or 120),
+                        min_ram_gb=int(quote.get("min_ram_gb") or cfg.get("min_ram_gb") or 16),
+                        cloud_type=str(quote.get("cloud_type") or "ALL"),
+                        max_price_per_hour=max_price,
+                        metadata=spec_metadata,
+                    )
+                    run_spec = JobRunSpec(
+                        job_id=job_id,
+                        run_id=cur_run_id,
+                        workload=job.get("kind") or "quant",
+                        compute=compute_spec,
+                        runner_config=runner_cfg,
+                        extra_env=extra_env,
+                    )
 
                 runner = self._runner_factory(
                     on_event=_on_event,
@@ -588,15 +633,50 @@ class JobExecutor:
                     return
 
                 if outcome.status == "complete":
+                    final_result = outcome.result
+                    event_payload: dict[str, Any] = {
+                        "status": "completed",
+                        "cost_usd": round(outcome.estimated_cost_usd, 4),
+                        "provider": provider_name,
+                    }
+                    if is_catbench:
+                        enriched = dict(outcome.result or {})
+                        enriched["wall_seconds"] = round(outcome.wall_time_s)
+                        enriched["cost_usd"] = round(outcome.estimated_cost_usd, 4)
+                        enriched["provider"] = provider_name
+                        if outcome.handle is not None and outcome.handle.gpu_type:
+                            enriched["gpu_type"] = outcome.handle.gpu_type
+                        has_all_artifacts = bool(
+                            enriched.get("svg")
+                            and enriched.get("python_source")
+                            and enriched.get("svg_png_b64")
+                            and enriched.get("python_png_b64")
+                            and not enriched.get("python_error")
+                        )
+                        if self._catbench_store_fn is not None or has_all_artifacts:
+                            store_fn = self._catbench_store_fn or persist_catbench_result
+                            try:
+                                receipt = store_fn(
+                                    enriched,
+                                    mirror_dir=self._catbench_mirror_dir,
+                                    repo=self._catbench_dataset,
+                                    hf_token=os.environ.get("HF_TOKEN", ""),
+                                )
+                                enriched["store_receipt"] = receipt
+                            except Exception:
+                                log.warning("Auto-store failed for CatBench job %s", job_id, exc_info=True)
+                        final_result = enriched
+                        event_payload["wall_seconds"] = enriched["wall_seconds"]
+
                     ok, _, ev = self._db.transition_job_status_with_event(
                         job_id,
                         ("queued", "running", "interrupted"),
                         "completed",
                         event_kind="status",
-                        event_payload={"status": "completed", "cost_usd": outcome.estimated_cost_usd},
+                        event_payload=event_payload,
                         run_id=cur_run_id,
                         stage="done",
-                        result=outcome.result,
+                        result=final_result,
                         completed_at=end_ts,
                     )
                     if ok:
@@ -604,7 +684,7 @@ class JobExecutor:
                             cur_run_id,
                             status="completed",
                             actual_cost_usd=outcome.estimated_cost_usd,
-                            result=outcome.result,
+                            result=final_result,
                             ended_at=end_ts,
                         )
                         if ev is not None:

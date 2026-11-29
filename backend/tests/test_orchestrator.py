@@ -420,3 +420,51 @@ def test_remote_job_runner_uses_colab_venv_python_and_forwards_checkpoint_env():
     assert "hf-test-secret" not in json.dumps(env)
 
 
+def test_catbench_workload_routes_to_catbench_runner_without_runpod_key():
+    import io
+    import tarfile
+
+    from blockquant.orchestrator import build_runner_bundle
+
+    tar_bytes = build_runner_bundle()
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        names = set(tf.getnames())
+    assert "blockquant/runner/catbench.py" in names
+
+    backend = FakeBackend()
+    backend.api_key = "rpa_must_never_enter_catbench"
+    backend.event_chunks = ['{"kind":"complete","stage":"done","pct":100}\n']
+    backend.files["/quant/bq-result.json"] = b'{"status":"complete","model_id":"Qwen/Qwen3-8B"}'
+
+    spec = JobRunSpec(
+        job_id="cb-job-1",
+        run_id="cb-run-1",
+        workload="catbench",
+        compute=ComputeSpec(job_id="cb-job-1", run_id="cb-run-1", gpu_count=1, min_vram_gb=24),
+        runner_config={
+            "model_id": "Qwen/Qwen3-8B",
+            "hf_token": "hf_cb_tok",
+            "runpod_api_key": "rpa_caller_injected",
+            "backstop_seconds": 1800,
+        },
+        extra_env={"RUNPOD_API_KEY": "rpa_env_injected"},
+        poll_interval_s=0.01,
+    )
+    assert spec.entrypoint_module == "blockquant.runner.catbench"
+
+    out = RemoteJobRunner(_sleep=lambda _: None).run(backend, spec)
+    assert out.status == "complete"
+    assert len(backend.spawned) == 1
+    spawned = backend.spawned[0]
+    assert "-m blockquant.runner.catbench" in spawned["cmd"]
+    assert "RUNPOD_API_KEY" not in spawned["env"]
+    assert "rpa_must_never_enter_catbench" not in json.dumps(spawned)
+
+    uploaded_cfg = json.loads(backend.files["/quant/bq-config.json"].decode("utf-8"))
+    assert "runpod_api_key" not in uploaded_cfg
+    assert "pod_id" not in uploaded_cfg
+    assert "backstop_seconds" not in uploaded_cfg
+    assert "rpa_must_never_enter_catbench" not in json.dumps(uploaded_cfg)
+
+
+

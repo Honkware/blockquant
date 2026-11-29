@@ -446,9 +446,17 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                         print(f"[kl] {variant} could not write bq_quality.json: {e}", flush=True)
 
             if cfg.test_prompt:
+                emit_event(
+                    "stage_start",
+                    "testing",
+                    variant=variant,
+                    msg="Running sample prompt",
+                    events_path=events_path,
+                )
                 print(f"[sample] {variant} generating reply ...", flush=True)
                 resp = _sample_generate(out_dir, cfg.test_prompt)
                 if resp:
+                    rec["sample"] = resp
                     b64 = base64.b64encode(resp.encode("utf-8")).decode("ascii")
                     print(f"[sample] {variant} b64 {b64}", flush=True)
 

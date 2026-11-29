@@ -14,8 +14,8 @@ _VALID_PROVIDERS = ("auto", "colab", "runpod")
 def _validate_bit_setting(value: int | None, field_name: str) -> int | None:
     if value is None:
         return None
-    if value < 2 or value > 16 or (9 <= value <= 15):
-        raise ValueError(f"{field_name} must be 2..8 or 16, got {value}")
+    if value < 1 or value > 16 or (9 <= value <= 15):
+        raise ValueError(f"{field_name} must be 1..8 or 16, got {value}")
     return value
 
 
@@ -169,8 +169,8 @@ class CreateJobRequest(BaseModel):
     def _v_mtp_bits(cls, value: float | None) -> float | None:
         if value is None:
             return None
-        if value < 1.0 or value > 8.0:
-            raise ValueError("mtp_bits must be between 1.0 and 8.0")
+        if not (1.0 <= value <= 8.0 or value == 16.0):
+            raise ValueError("mtp_bits must be between 1.0 and 8.0, or 16.0")
         return value
 
     @model_validator(mode="after")
@@ -249,4 +249,58 @@ class EnrollColabAccountRequest(BaseModel):
     cu_balance: float | None = Field(default=None, ge=0.0)
     cu_burn_rate: float | None = Field(default=None, ge=0.0)
     max_concurrency: int = Field(default=1, ge=1, le=8)
+
+
+class CatBenchPreflightRequest(BaseModel):
+    model_id: str
+    revision: str = ""
+    max_gb: float = Field(default=64.0, gt=0.0, le=128.0)
+
+    @model_validator(mode="after")
+    def _v_ref(self) -> CatBenchPreflightRequest:
+        from blockquant.preflight import parse_model_ref
+
+        clean, parsed_rev = parse_model_ref(self.model_id)
+        self.model_id = clean
+        if not self.revision.strip() and parsed_rev:
+            self.revision = parsed_rev
+        else:
+            self.revision = self.revision.strip()
+        return self
+
+
+class CreateCatBenchRequest(BaseModel):
+    model_id: str
+    revision: str = ""
+    provider: Literal["auto", "colab", "runpod"] = "auto"
+    requester_id: str = ""
+    requester_name: str = ""
+    is_admin: bool = False
+    ack_runpod_spend: bool = False
+    max_gb: float = Field(default=64.0, gt=0.0, le=128.0)
+    min_vram: int | None = Field(default=None, ge=8, le=192)
+    max_price: float | None = Field(default=None, gt=0.0, le=20.0)
+    size_gb: float | None = Field(default=None, ge=0.0)
+    format: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _v_ref(self) -> CreateCatBenchRequest:
+        from blockquant.preflight import parse_model_ref
+
+        clean, parsed_rev = parse_model_ref(self.model_id)
+        self.model_id = clean
+        if not self.revision.strip() and parsed_rev:
+            self.revision = parsed_rev
+        else:
+            self.revision = self.revision.strip()
+        return self
+
+
+class StoreCatBenchRequest(BaseModel):
+    svg_png_b64: str = Field(min_length=1)
+    python_png_b64: str | None = None
+    display_name: str = ""
+    dry_run: bool = False
+
 

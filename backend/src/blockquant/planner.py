@@ -942,3 +942,267 @@ def quote_job(
         "insufficient_balance": insufficient_balance,
         "error": None,
     }
+
+
+DEFAULT_CATBENCH_MAX_PRICE_USD = 2.60
+
+
+def plan_catbench_pods(
+    gpus: list[dict[str, Any]],
+    *,
+    min_vram_gb: int = MIN_VRAM_GB,
+    max_price: float = DEFAULT_CATBENCH_MAX_PRICE_USD,
+) -> list[dict[str, Any]]:
+    """Rank single-GPU RunPod candidates cheapest-first for bandwidth-bound CatBench runs."""
+    cap = float(max_price or DEFAULT_CATBENCH_MAX_PRICE_USD)
+    candidates: list[dict[str, Any]] = []
+    for gpu in gpus:
+        gid = str(gpu.get("id") or "")
+        mem = int(gpu.get("memoryInGb") or 0)
+        if is_excluded_gpu(gid) or mem < int(min_vram_gb):
+            continue
+        stock = str((gpu.get("lowestPrice") or {}).get("stockStatus") or "").lower()
+        in_stock = stock in ("high", "medium", "low")
+        for cloud, field in (("COMMUNITY", "communityPrice"), ("SECURE", "securePrice")):
+            raw_price = gpu.get(field)
+            if not isinstance(raw_price, (int, float)) or raw_price <= 0:
+                continue
+            hourly = round(float(raw_price), 4)
+            if hourly > cap:
+                continue
+            candidates.append(
+                {
+                    "gpu_type": gid,
+                    "gpu_name": str(gpu.get("displayName") or gid),
+                    "cloud_type": cloud,
+                    "vram_gb": mem,
+                    "hourly_usd": hourly,
+                    "speed": convert_speed(gid),
+                    "in_stock": in_stock,
+                }
+            )
+    candidates.sort(
+        key=lambda c: (
+            0 if c["in_stock"] else 1,
+            c["hourly_usd"],
+            0 if c["cloud_type"] == "COMMUNITY" else 1,
+            -c["vram_gb"],
+        )
+    )
+    return candidates
+
+
+def quote_catbench(
+    *,
+    model_id: str,
+    size_gb: float = 0.0,
+    min_vram: int | None = None,
+    max_price: float | None = None,
+    provider: str = "auto",
+    runpod_gpus: list[dict[str, Any]] | None = None,
+    runpod_balance: float | None = None,
+    colab_eligibility_fn: Callable[..., dict[str, Any]] | None = None,
+    colab_pool: Any | None = None,
+) -> dict[str, Any]:
+    """Compute single-GPU sizing, provider routing, and cost band for a CatBench run."""
+    norm_provider = (provider or "auto").strip().lower()
+    if norm_provider not in ("auto", "colab", "runpod"):
+        raise ValueError(f"Unsupported provider: {provider!r}")
+
+    gb = max(0.0, float(size_gb or 0.0))
+    req_vram = max(int(min_vram or MIN_VRAM_GB), min(80, math.ceil(gb + 8.0)))
+    colab_disk_gb = max(50, int(gb * 2 + 30))
+    runpod_disk_gb = max(60, int(gb * 2 + 30))
+    min_ram_gb = max(16, int(math.ceil(gb * 0.5 + 12.0)))
+    max_price_cap = float(max_price or DEFAULT_CATBENCH_MAX_PRICE_USD)
+    low_h = round(max(0.10, 0.08 + gb / 180.0), 2)
+    high_h = round(max(0.25, 0.18 + gb / 90.0), 2)
+
+    provider_selected: str | None = None
+    fallback_to_runpod = False
+    fallback_reason: str | None = None
+    requires_runpod_spend_ack = False
+    colab_info: dict[str, Any] | None = None
+
+    if norm_provider in ("auto", "colab"):
+        if colab_eligibility_fn is not None:
+            colab_info = colab_eligibility_fn(
+                model_id=model_id,
+                size_gb=gb,
+                params_b=None,
+                gpu_count=1,
+                min_vram=req_vram,
+                min_disk_gb=colab_disk_gb,
+                min_ram_gb=min_ram_gb,
+                sc=False,
+                kl=False,
+            )
+        elif colab_pool is not None:
+            colab_info = evaluate_colab_eligibility(
+                model_id=model_id,
+                size_gb=gb,
+                params_b=None,
+                gpu_count=1,
+                min_vram=req_vram,
+                min_disk_gb=colab_disk_gb,
+                min_ram_gb=min_ram_gb,
+                sc=False,
+                kl=False,
+                colab_pool=colab_pool,
+            )
+        else:
+            colab_info = {"eligible": False, "reason": "No Colab accounts configured"}
+
+        if colab_info.get("eligible"):
+            provider_selected = "colab"
+        elif norm_provider == "colab":
+            return {
+                "model_id": model_id,
+                "eligible": False,
+                "provider_requested": "colab",
+                "provider_selected": None,
+                "fallback_to_runpod": False,
+                "fallback_reason": colab_info.get("reason") or "Colab unavailable",
+                "requires_runpod_spend_ack": False,
+                "gpu_type": None,
+                "gpu_name": None,
+                "cloud_type": None,
+                "gpu_count": 1,
+                "vram_gb": None,
+                "min_vram_gb": req_vram,
+                "hourly_usd": None,
+                "fallback_gpu_type": None,
+                "fallback_cloud_type": None,
+                "low_usd": 0.0,
+                "high_usd": 0.0,
+                "low_hours": 0.0,
+                "high_hours": 0.0,
+                "live_pricing": False,
+                "kl_split": False,
+                "kl_gpu_type": None,
+                "kl_vram_floor": None,
+                "container_disk_gb": colab_disk_gb,
+                "min_ram_gb": min_ram_gb,
+                "pod_runtime_hours": 1.0,
+                "variants_requested": [],
+                "variants_to_run": [],
+                "already_uploaded": [],
+                "needs_donor": False,
+                "donor_bpw": None,
+                "insufficient_balance": False,
+                "error": colab_info.get("reason") or "Colab unavailable",
+            }
+        else:
+            provider_selected = "runpod"
+            fallback_to_runpod = True
+            fallback_reason = colab_info.get("reason") or "No Colab accounts configured"
+            requires_runpod_spend_ack = True
+    else:
+        provider_selected = "runpod"
+
+    if provider_selected == "colab":
+        assert colab_info is not None
+        return {
+            "model_id": model_id,
+            "eligible": True,
+            "provider_requested": norm_provider,
+            "provider_selected": "colab",
+            "fallback_to_runpod": False,
+            "fallback_reason": None,
+            "requires_runpod_spend_ack": False,
+            "gpu_type": colab_info.get("gpu_type"),
+            "gpu_name": colab_info.get("gpu_name") or colab_info.get("gpu_type"),
+            "colab_tier": colab_info.get("colab_tier"),
+            "cloud_type": "COLAB",
+            "gpu_count": 1,
+            "vram_gb": colab_info.get("vram_gb"),
+            "min_vram_gb": int(colab_info.get("min_vram_gb") or req_vram),
+            "hourly_usd": 0.0,
+            "fallback_gpu_type": None,
+            "fallback_cloud_type": None,
+            "low_usd": 0.0,
+            "high_usd": 0.0,
+            "low_hours": low_h,
+            "high_hours": high_h,
+            "live_pricing": False,
+            "kl_split": False,
+            "kl_gpu_type": None,
+            "kl_vram_floor": None,
+            "container_disk_gb": int(colab_info.get("min_disk_gb") or colab_disk_gb),
+            "min_ram_gb": int(colab_info.get("min_ram_gb") or min_ram_gb),
+            "pod_runtime_hours": 1.0,
+            "variants_requested": [],
+            "variants_to_run": [],
+            "already_uploaded": [],
+            "needs_donor": False,
+            "donor_bpw": None,
+            "insufficient_balance": False,
+            "error": None,
+        }
+
+    gpus = list(runpod_gpus or [])
+    pods = plan_catbench_pods(gpus, min_vram_gb=req_vram, max_price=max_price_cap) if gpus else []
+    if pods:
+        primary = pods[0]
+        fallback = pods[1] if len(pods) > 1 else None
+        gpu_type = primary["gpu_type"]
+        gpu_name = primary["gpu_name"]
+        cloud_type = primary["cloud_type"]
+        vram_gb = primary["vram_gb"]
+        hourly_usd = primary["hourly_usd"]
+        fallback_gpu_type = fallback["gpu_type"] if fallback else None
+        fallback_cloud_type = fallback["cloud_type"] if fallback else None
+        low_usd = round(low_h * hourly_usd, 2)
+        high_usd = round(high_h * hourly_usd, 2)
+        live_pricing = True
+    else:
+        est_rate = min(max_price_cap, 1.64 if req_vram > 48 else 0.69)
+        gpu_type = None
+        gpu_name = None
+        cloud_type = "ALL"
+        vram_gb = req_vram
+        hourly_usd = None
+        fallback_gpu_type = None
+        fallback_cloud_type = None
+        low_usd = round(low_h * est_rate, 2)
+        high_usd = round(high_h * max_price_cap, 2)
+        live_pricing = False
+
+    insufficient_balance = bool(runpod_balance is not None and low_usd > float(runpod_balance))
+    return {
+        "model_id": model_id,
+        "eligible": True,
+        "provider_requested": norm_provider,
+        "provider_selected": "runpod",
+        "fallback_to_runpod": fallback_to_runpod,
+        "fallback_reason": fallback_reason,
+        "requires_runpod_spend_ack": requires_runpod_spend_ack,
+        "gpu_type": gpu_type,
+        "gpu_name": gpu_name,
+        "cloud_type": cloud_type,
+        "gpu_count": 1,
+        "vram_gb": vram_gb,
+        "min_vram_gb": req_vram,
+        "hourly_usd": hourly_usd,
+        "fallback_gpu_type": fallback_gpu_type,
+        "fallback_cloud_type": fallback_cloud_type,
+        "low_usd": low_usd,
+        "high_usd": high_usd,
+        "low_hours": low_h,
+        "high_hours": high_h,
+        "live_pricing": live_pricing,
+        "kl_split": False,
+        "kl_gpu_type": None,
+        "kl_vram_floor": None,
+        "container_disk_gb": runpod_disk_gb,
+        "min_ram_gb": min_ram_gb,
+        "pod_runtime_hours": 1.0,
+        "variants_requested": [],
+        "variants_to_run": [],
+        "already_uploaded": [],
+        "needs_donor": False,
+        "donor_bpw": None,
+        "insufficient_balance": insufficient_balance,
+        "error": None,
+    }
+

@@ -304,3 +304,32 @@ def test_remote_entries_survive_a_local_write(store, tmp_path, monkeypatch, caps
     assert store.main() == 0
     models = json.loads((tmp_path / "mirror" / "manifest.json").read_text())["models"]
     assert set(models) == {"kimi-k3", "qwen3-8b"}
+
+
+def test_persist_catbench_result_decodes_base64_pngs(tmp_path):
+    import base64
+    from blockquant.catbench_store import persist_catbench_result
+
+    svg_png = _png(tmp_path, "s.png", size=(32, 24), colour=(10, 20, 30))
+    py_png = _png(tmp_path, "p.png", size=(40, 30), colour=(200, 100, 50))
+    mirror = tmp_path / "mirror"
+    receipt = persist_catbench_result(
+        {
+            "model_id": "Qwen/Qwen3-8B",
+            "svg": "<svg><circle r='5'/></svg>",
+            "python_source": "import matplotlib.pyplot as plt\nplt.plot([0, 1])",
+            "python_png_b64": base64.b64encode(py_png.read_bytes()).decode("ascii"),
+            "loader": "transformers",
+            "engine": "4.57.0",
+            "format": "bf16",
+        },
+        svg_png_b64=base64.b64encode(svg_png.read_bytes()).decode("ascii"),
+        mirror_dir=mirror,
+        dry_run=True,
+    )
+    assert receipt["ok"] is True
+    assert receipt["key"] == "qwen3-8b"
+    assert (mirror / "assets" / "qwen3-8b-svg.jpg").is_file()
+    assert (mirror / "assets" / "qwen3-8b-python.jpg").is_file()
+    assert (mirror / "manifest.json").is_file()
+

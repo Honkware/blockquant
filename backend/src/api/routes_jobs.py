@@ -17,6 +17,8 @@ from api.executor import LEASE_TTL_S
 from api.schemas import (
     ApproveJobRequest,
     CancelJobRequest,
+    CatBenchPreflightRequest,
+    CreateCatBenchRequest,
     CreateJobRequest,
     DenyJobRequest,
     JobMetadataPatch,
@@ -24,16 +26,24 @@ from api.schemas import (
     QuoteRequest,
     RetryJobRequest,
     StopJobRequest,
+    StoreCatBenchRequest,
 )
+from blockquant.catbench_store import persist_catbench_result
 from blockquant.db import TERMINAL_JOB_STATUSES
 from blockquant.planner import (
     MIN_VRAM_GB,
     expand_variants,
     plan_exl3_targets,
+    quote_catbench,
     quote_job,
     retry_min_vram,
 )
-from blockquant.preflight import default_codebook_for_model, inspect_existing_repo, preflight_model
+from blockquant.preflight import (
+    default_codebook_for_model,
+    inspect_existing_repo,
+    preflight_catbench,
+    preflight_model,
+)
 
 router = APIRouter()
 
@@ -138,6 +148,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
 
     variants_to_run = list(payload.variants)
     already_uploaded: list[str] = []
+    conflicts: list[dict[str, Any]] = []
     if payload.check_existing:
         owner = payload.hf_org or os.environ.get("HF_ORG", "")
         plan = plan_exl3_targets(
@@ -157,13 +168,14 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
         )
         variants_to_run = plan["variants_to_run"]
         already_uploaded = plan["already_uploaded"]
+        conflicts = list(plan.get("conflicts") or [])
 
     gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
     kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
     kl_split = settings.get("kl_split", True) if payload.kl_split is None else payload.kl_split
 
     qfn = request.app.state.quote_fn or quote_job
-    return qfn(
+    result = qfn(
         model_id=payload.model_id,
         variants=payload.variants,
         size_gb=size_gb,
@@ -185,6 +197,9 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
         already_uploaded=already_uploaded,
         vocab_size=vocab_size,
     )
+    out = dict(result)
+    out["conflicts"] = conflicts
+    return out
 
 
 def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
@@ -204,27 +219,39 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     if size_gb <= 0.0 and isinstance(payload.quote, dict):
         size_gb = _safe_positive_float(payload.quote.get("size_gb"))
 
-    gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
-    qfn = request.app.state.quote_fn or quote_job
-    kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
-    quote = qfn(
-        model_id=payload.model_id,
-        variants=list(payload.variants),
-        size_gb=size_gb,
-        params_b=payload.params_b,
-        is_moe=payload.is_moe,
-        sc=payload.sc,
-        sc_lite=payload.sc_lite,
-        gpu_count=payload.gpu_count,
-        min_vram=payload.min_vram,
-        kl=bool(kl_eval),
-        kl_split_enabled=bool(settings.get("kl_split", True)),
-        provider=payload.provider,
-        runpod_gpus=gpus,
-        runpod_balance=balance,
-        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-        already_uploaded=list(payload.already_uploaded),
-    )
+    gpus, balance = _runpod_catalog_and_balance(request, 1 if payload.kind == "catbench" else payload.gpu_count)
+    if payload.kind == "catbench":
+        cb_qfn = request.app.state.catbench_quote_fn or quote_catbench
+        quote = cb_qfn(
+            model_id=payload.model_id,
+            size_gb=size_gb,
+            min_vram=payload.min_vram,
+            provider=payload.provider,
+            runpod_gpus=gpus,
+            runpod_balance=balance,
+            colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+        )
+    else:
+        qfn = request.app.state.quote_fn or quote_job
+        kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
+        quote = qfn(
+            model_id=payload.model_id,
+            variants=list(payload.variants),
+            size_gb=size_gb,
+            params_b=payload.params_b,
+            is_moe=payload.is_moe,
+            sc=payload.sc,
+            sc_lite=payload.sc_lite,
+            gpu_count=payload.gpu_count,
+            min_vram=payload.min_vram,
+            kl=bool(kl_eval),
+            kl_split_enabled=bool(settings.get("kl_split", True)),
+            provider=payload.provider,
+            runpod_gpus=gpus,
+            runpod_balance=balance,
+            colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+            already_uploaded=list(payload.already_uploaded),
+        )
 
     if payload.provider == "colab":
         if not quote.get("eligible", False) or quote.get("provider_selected") != "colab":
@@ -346,12 +373,19 @@ def list_jobs(
     model_id: str | None = None,
     requester_id: str | None = None,
     stale: bool = False,
-    stale_older_than_s: int = Query(default=21600, ge=0),
-    remind_every_s: int = Query(default=43200, ge=0),
+    stale_older_than_s: int | None = Query(default=None, ge=0),
+    remind_every_s: int | None = Query(default=None, ge=0),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    jobs, total = request.app.state.db.list_jobs(
+    db = request.app.state.db
+    if stale_older_than_s is None or remind_every_s is None:
+        settings = db.get_settings()
+        if stale_older_than_s is None:
+            stale_older_than_s = int(settings.get("stale_pending_hours", 6)) * 3600
+        if remind_every_s is None:
+            remind_every_s = int(settings.get("reminder_interval_hours", 12)) * 3600
+    jobs, total = db.list_jobs(
         status=status,
         kind=kind,
         model_id=model_id,
@@ -579,8 +613,8 @@ def retry_job(
     # Recompute quote outside the SQLite write transaction so catalog/balance I/O never holds BEGIN IMMEDIATE.
     settings = db.get_settings()
     size_gb = _safe_positive_float(old_cfg.get("size_gb")) or _safe_positive_float(old_quote.get("size_gb"))
-    gpu_count = int(old_cfg.get("gpu_count") or old_quote.get("gpu_count") or 1)
-    min_vram = int(new_cfg.get("min_vram") or MIN_VRAM_GB)
+    gpu_count = _safe_positive_int(old_cfg.get("gpu_count")) or _safe_positive_int(old_quote.get("gpu_count")) or 1
+    min_vram = _safe_positive_int(new_cfg.get("min_vram")) or MIN_VRAM_GB
     kl_eval = settings.get("kl_eval", True) if old_cfg.get("kl_eval") is None else old_cfg.get("kl_eval")
     kl_split = bool(settings.get("kl_split", True))
     needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
@@ -734,10 +768,133 @@ async def job_events(
     return await _stream_job_events(job_id, request, cursor)
 
 
+@router.post("/api/v1/catbench/preflight", dependencies=[Depends(require_api_token)])
+def catbench_preflight_endpoint(
+    payload: CatBenchPreflightRequest,
+    request: Request,
+) -> dict[str, Any]:
+    fn = request.app.state.catbench_preflight_fn or preflight_catbench
+    return fn(
+        payload.model_id,
+        revision=payload.revision,
+        hf_token=os.environ.get("HF_TOKEN", ""),
+        max_gb=payload.max_gb,
+    )
+
+
 @router.post("/api/v1/catbench", status_code=201, dependencies=[Depends(require_api_token)])
-def create_catbench_job(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
-    cb_payload = payload.model_copy(update={"kind": "catbench", "auto_start": True})
-    return _create_job_impl(cb_payload, request)
+def create_catbench_job(payload: CreateCatBenchRequest, request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    executor = request.app.state.executor
+    settings = db.get_settings()
+
+    if settings.get("paused"):
+        raise HTTPException(status_code=409, detail="Job submissions are currently paused")
+
+    size_gb = _safe_positive_float(payload.size_gb) if payload.size_gb is not None else None
+    fmt = payload.format or "bf16"
+    if request.app.state.catbench_preflight_fn is not None or size_gb is None:
+        pf_fn = request.app.state.catbench_preflight_fn or preflight_catbench
+        gate = pf_fn(
+            payload.model_id,
+            revision=payload.revision,
+            hf_token=os.environ.get("HF_TOKEN", ""),
+            max_gb=payload.max_gb,
+        )
+        if not gate.get("ok"):
+            raise HTTPException(
+                status_code=422,
+                detail=gate.get("error") or f"CatBench preflight failed for {payload.model_id}",
+            )
+        if gate.get("gb") is not None:
+            size_gb = float(gate["gb"])
+        fmt = str(gate.get("format") or fmt)
+    elif size_gb > payload.max_gb:
+        raise HTTPException(
+            status_code=422,
+            detail=f"`{payload.model_id}` is ~{size_gb:.0f} GB, above the {payload.max_gb:.0f} GB CatBench limit",
+        )
+
+    eff_size_gb = float(size_gb or 0.0)
+    gpus, balance = _runpod_catalog_and_balance(request, 1)
+    cb_qfn = request.app.state.catbench_quote_fn or quote_catbench
+    quote = cb_qfn(
+        model_id=payload.model_id,
+        size_gb=eff_size_gb,
+        min_vram=payload.min_vram,
+        max_price=payload.max_price,
+        provider=payload.provider,
+        runpod_gpus=gpus,
+        runpod_balance=balance,
+        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
+    )
+
+    if payload.provider == "colab":
+        if not quote.get("eligible", False) or quote.get("provider_selected") != "colab":
+            raise HTTPException(
+                status_code=503,
+                detail=quote.get("fallback_reason") or quote.get("error") or "Colab backend is unavailable",
+            )
+
+    needs_spend_ack = bool(quote.get("requires_runpod_spend_ack")) or (
+        payload.provider == "auto" and quote.get("provider_selected") == "runpod"
+    )
+    if needs_spend_ack and not payload.ack_runpod_spend:
+        reason = quote.get("fallback_reason") or "Colab unavailable"
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"CatBench fell back from Colab to RunPod ({reason}); "
+                "ack_runpod_spend=true is required to start"
+            ),
+        )
+
+    job_id = uuid.uuid4().hex[:16]
+    if not db.acquire_lease("catbench:global", job_id, "catbench", LEASE_TTL_S):
+        raise HTTPException(status_code=409, detail="Another CatBench job is already active")
+
+    try:
+        job_cfg = {
+            "model_id": payload.model_id,
+            "revision": payload.revision,
+            "size_gb": eff_size_gb,
+            "format": fmt,
+            "max_gb": payload.max_gb,
+            "min_vram": payload.min_vram or quote.get("min_vram_gb") or MIN_VRAM_GB,
+            "max_price": payload.max_price,
+            "min_ram_gb": quote.get("min_ram_gb"),
+        }
+        job = db.create_job(
+            {
+                "id": job_id,
+                "kind": "catbench",
+                "status": "queued",
+                "model_id": payload.model_id,
+                "subfolder": "",
+                "requester_id": payload.requester_id,
+                "requester_name": payload.requester_name,
+                "provider_requested": payload.provider,
+                "provider_selected": quote.get("provider_selected"),
+                "config": job_cfg,
+                "quote": quote,
+                "metadata": dict(payload.metadata),
+            }
+        )
+    except Exception:
+        db.release_lease("catbench:global", owner_id=job_id)
+        raise
+
+    executor.emit_and_persist(job_id, "status", {"status": "queued", "kind": "catbench"}, stage="init")
+    executor.start_job(job_id)
+    return job
+
+
+@router.get("/api/v1/catbench/{job_id}", dependencies=[Depends(require_api_token)])
+def get_catbench_job(job_id: str, request: Request) -> dict[str, Any]:
+    job = request.app.state.db.get_job(job_id, include_runs=True)
+    if job is None or job.get("kind") != "catbench":
+        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
+    return job
 
 
 @router.get("/api/v1/catbench/{job_id}/events", dependencies=[Depends(require_api_token)])
@@ -763,3 +920,42 @@ def stop_catbench_job(
     if job is None or job.get("kind") != "catbench":
         raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
     return stop_job(job_id, request, payload)
+
+
+@router.post("/api/v1/catbench/{job_id}/store", dependencies=[Depends(require_api_token)])
+def store_catbench_job(
+    job_id: str,
+    payload: StoreCatBenchRequest,
+    request: Request,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    job = db.get_job(job_id)
+    if job is None or job.get("kind") != "catbench":
+        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
+    if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
+        raise HTTPException(
+            status_code=409,
+            detail=f"CatBench job {job_id!r} is not completed (status={job.get('status')!r})",
+        )
+
+    store_fn = request.app.state.catbench_store_fn or persist_catbench_result
+    receipt = store_fn(
+        job["result"],
+        svg_png_b64=payload.svg_png_b64,
+        python_png_b64=payload.python_png_b64,
+        display_name=payload.display_name,
+        mirror_dir=request.app.state.catbench_mirror_dir,
+        repo=request.app.state.catbench_dataset,
+        hf_token=os.environ.get("HF_TOKEN", ""),
+        dry_run=payload.dry_run,
+    )
+    if not receipt.get("ok"):
+        raise HTTPException(
+            status_code=422,
+            detail=receipt.get("error") or "CatBench result failed store validation",
+        )
+
+    updated_result = dict(job["result"])
+    updated_result["store_receipt"] = receipt
+    db.update_job(job_id, result=updated_result)
+    return receipt
