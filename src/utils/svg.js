@@ -30,33 +30,49 @@ export function extractSvg(text) {
   return m ? m[0] : null;
 }
 
+const DANGEROUS_TAGS =
+  'script|foreignObject|iframe|embed|object|animate|set|animateTransform|animateMotion';
+const DANGEROUS_PAIR_RE = new RegExp(`<(${DANGEROUS_TAGS})\\b[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
+const DANGEROUS_TAG_RE = new RegExp(`<\\/?(?:${DANGEROUS_TAGS})\\b[^>]*\\/?>`, 'gi');
+const MAX_SANITIZE_PASSES = 64;
+
+function trimLeadingControl(str) {
+  let i = 0;
+  while (i < str.length && str.charCodeAt(i) <= 0x20) i += 1;
+  return str.slice(i).trim();
+}
+
 /**
  * Strip the active parts of an SVG: <script>, event handlers, <foreignObject>
- * (arbitrary HTML), and any href that isn't an in-document fragment or an
- * inline data: image. Resvg ignores all of this already (it has no script
- * engine and no network), but a model reply is untrusted input and the SVG may
- * also be handed to something less careful later, so strip it at the door.
+ * (arbitrary HTML), embedded active elements, SMIL animation tags, and any
+ * href that isn't an in-document fragment or an inline raster data: image.
+ * Resvg ignores all of this already (it has no script engine and no network),
+ * but a model reply is untrusted input and the SVG may also be handed to
+ * something less careful later, so strip it at the door and fail closed if
+ * pathological nesting does not converge.
  */
 export function sanitizeSvg(svg) {
   let out = String(svg ?? '');
-  for (let i = 0; i < 10; i += 1) {
+  let converged = false;
+  for (let i = 0; i < MAX_SANITIZE_PASSES; i += 1) {
     const prev = out;
     out = out
-      .replace(/<script\b[\s\S]*?<\/script\s*>/gi, '')
-      .replace(/<\/?script\b[^>]*\/?>/gi, '')
-      .replace(/<foreignObject\b[\s\S]*?<\/foreignObject\s*>/gi, '')
-      .replace(/<\/?foreignObject\b[^>]*\/?>/gi, '')
-      .replace(/([\s/])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ')
+      .replace(DANGEROUS_PAIR_RE, '')
+      .replace(DANGEROUS_TAG_RE, '')
+      .replace(/(?:(?<=[\s"'])|\/)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ')
       .replace(
-        /([\s/])(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
-        (full, _sep, dq, sq, uq) => {
-          const v = (dq ?? sq ?? uq ?? '').trim();
+        /(?:(?<=[\s"'])|\/)(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+        (full, dq, sq, uq) => {
+          const v = trimLeadingControl(dq ?? sq ?? uq ?? '');
           return /^(#|data:image\/(?:png|jpe?g|gif|webp);)/i.test(v) ? full : ' ';
         }
       );
-    if (out === prev) break;
+    if (out === prev) {
+      converged = true;
+      break;
+    }
   }
-  return out;
+  return converged ? out : '';
 }
 
 export const MAX_SVG_BYTES = 512 * 1024;

@@ -36,7 +36,7 @@ export BLOCKQUANT_ADMIN_TOKEN=dev-admin-token
 npm run dev
 ```
 
-On startup, the bot registers guild slash commands, queries `GET /api/v1/jobs?status=queued,running&kind=quant` to re-attach SSE progress streams to any active Discord threads, and starts the hourly stale-approval reminder sweep. Restarting the bot does not interrupt running compute jobs; the control plane owns job execution and replays missed SSE events via `Last-Event-ID`.
+On startup, the bot registers guild slash commands, queries `GET /api/v1/jobs?status=queued,running,interrupted&kind=quant` to re-attach SSE progress streams to any active Discord threads, and starts the hourly stale-approval reminder sweep. Restarting the bot does not interrupt running compute jobs; the control plane owns job execution and replays missed SSE events via `Last-Event-ID`.
 
 ### 3. Check in-flight jobs
 
@@ -44,7 +44,7 @@ On startup, the bot registers guild slash commands, queries `GET /api/v1/jobs?st
 npm run status
 ```
 
-`scripts/status.mjs` queries `GET /api/v1/jobs?status=queued,running` on the control plane and exits 1 if any jobs are active.
+`scripts/status.mjs` queries `GET /api/v1/jobs?status=queued,running,interrupted` on the control plane and exits 1 if any jobs are active.
 
 ## Running the portable runner directly on a local CUDA GPU
 

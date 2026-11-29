@@ -5,6 +5,7 @@ process.env.CLIENT_ID ??= 'test';
 process.env.GUILD_ID ??= 'test';
 
 const { MAX_SVG_BYTES, renderSvgToPng, sanitizeSvg } = await import('../src/utils/svg.js');
+const { applyRedactionRules } = await import('../src/utils/redact.js');
 const { redactText, redactObject } = await import('../src/logger.js');
 const { sanitizeErrorText } = await import('../src/errors/taxonomy.js');
 const { commands } = await import('../src/commands/definitions.js');
@@ -153,6 +154,54 @@ describe('SVG XSS sanitization hardening', () => {
     expect(sanitizeSvg(safe)).toContain('href="#g"');
     expect(sanitizeSvg(safe)).toContain('data:image/png;base64,AAAA');
   });
+
+  it('blocks quote-adjacent handlers/hrefs, SMIL tags, embedded HTML tags, and deep nesting', () => {
+    const buildNested = (openPre, openPost, inner, depth) =>
+      `${openPre.repeat(depth)}${inner}${openPost.repeat(depth)}`;
+
+    const nestedScript11 = `<svg>${buildNested('<scr', 'ipt>', '<script></script>', 11)}alert(1)</script></svg>`;
+    const nestedFo11 = `<svg>${buildNested('<foreign', 'Object>', '<foreignObject></foreignObject>', 11)}<body>hi</body></foreignObject></svg>`;
+    const nestedScript70 = `<svg>${buildNested('<scr', 'ipt>', '<script></script>', 70)}alert(1)</script></svg>`;
+    const nestedFo70 = `<svg>${buildNested('<foreign', 'Object>', '<foreignObject></foreignObject>', 70)}<body>hi</body></foreignObject></svg>`;
+
+    const payloads = [
+      '<svg id="x"onload="alert(1)"><circle r="10"/></svg>',
+      "<svg id='x'onload='alert(1)'><circle r='10'/></svg>",
+      '<svg><a id="x"href="javascript:alert(1)"><rect width="10" height="10"/></a></svg>',
+      '<svg><a href="#ok"xlink:href="javascript:alert(1)"><rect width="10" height="10"/></a></svg>',
+      '<svg><a href="#safe"><animate attributeName="href" to="javascript:alert(1)"/><rect/></a></svg>',
+      '<svg><a href="#safe"><set attributeName="xlink:href" to="javascript:alert(1)"/><rect/></a></svg>',
+      '<svg><animateTransform attributeName="transform"/><animateMotion path="M0,0"/></svg>',
+      '<svg><iframe src="javascript:alert(1)"></iframe></svg>',
+      '<svg><embed src="javascript:alert(1)"/></svg>',
+      '<svg><object data="javascript:alert(1)"></object></svg>',
+      '<svg><a href="\t\u0001javascript:alert(1)"><rect/></a></svg>',
+      nestedScript11,
+      nestedFo11,
+    ];
+
+    for (const raw of payloads) {
+      const clean = sanitizeSvg(raw).toLowerCase();
+      expect(clean).not.toContain('<script');
+      expect(clean).not.toContain('<foreignobject');
+      expect(clean).not.toContain('<iframe');
+      expect(clean).not.toContain('<embed');
+      expect(clean).not.toContain('<object');
+      expect(clean).not.toContain('<animate');
+      expect(clean).not.toContain('<set');
+      expect(clean).not.toMatch(/[\s/"']on[a-z]+\s*=/);
+      expect(clean).not.toContain('javascript:');
+    }
+
+    // Quote-adjacent safe href stays intact while the adjacent xlink:href is stripped.
+    const mixedHref = sanitizeSvg('<svg><a href="#ok"xlink:href="javascript:alert(1)"><rect/></a></svg>');
+    expect(mixedHref).toContain('href="#ok"');
+    expect(mixedHref).not.toContain('javascript:');
+
+    // Pathological nesting exceeding max fixed-point passes fails closed to empty string.
+    expect(sanitizeSvg(nestedScript70)).toBe('');
+    expect(sanitizeSvg(nestedFo70)).toBe('');
+  });
 });
 
 describe('extended secret redaction and Error preservation', () => {
@@ -168,7 +217,7 @@ describe('extended secret redaction and Error preservation', () => {
     ];
 
     for (const [input, leaked] of cases) {
-      for (const fn of [redactText, sanitizeErrorText]) {
+      for (const fn of [applyRedactionRules, redactText, sanitizeErrorText]) {
         const clean = fn(input);
         expect(clean).not.toContain(leaked);
         expect(clean).toContain('[REDACTED]');
@@ -176,8 +225,31 @@ describe('extended secret redaction and Error preservation', () => {
     }
   });
 
-  it('preserves redacted Error properties in redactObject instead of returning {}', () => {
-    const err = Object.assign(new Error('Failed with hf_1234567890abcdefghij1234'), {
+  it('redacts JSON-formatted secret and authorization fields without leaking plaintext', () => {
+    const cases = [
+      ['{"refresh_token":"1//0gFakeRefreshTokenValue","ok":true}', '1//0gFakeRefreshTokenValue'],
+      ['{"api_key":"secret_api_key_value_999","ok":true}', 'secret_api_key_value_999'],
+      ['{"BLOCKQUANT_API_TOKEN":"supersecret_api_987654"}', 'supersecret_api_987654'],
+      ['{"password":"hunter2_super_secret"}', 'hunter2_super_secret'],
+      ['{"authorization":"Basic dXNlcjpwYXNz"}', 'dXNlcjpwYXNz'],
+      ['{"authorization":"raw_header_secret_999"}', 'raw_header_secret_999'],
+    ];
+
+    for (const [input, leaked] of cases) {
+      for (const fn of [applyRedactionRules, redactText, sanitizeErrorText]) {
+        const clean = fn(input);
+        expect(clean).not.toContain(leaked);
+        expect(clean).toContain('[REDACTED]');
+        expect(clean.endsWith('}')).toBe(true);
+      }
+    }
+  });
+
+  it('preserves redacted Error properties and chained or circular cause in redactObject', () => {
+    const rootCause = Object.assign(new Error('Upstream token=secret_inner_val_123'), {
+      code: 'E_UPSTREAM',
+    });
+    const err = Object.assign(new Error('Failed with hf_1234567890abcdefghij1234', { cause: rootCause }), {
       code: 'E_CONN',
       status: 502,
     });
@@ -186,6 +258,16 @@ describe('extended secret redaction and Error preservation', () => {
     expect(out.err.message).toBe('Failed with [REDACTED]');
     expect(out.err.code).toBe('E_CONN');
     expect(out.err.status).toBe(502);
+    expect(out.err.cause).toBeDefined();
+    expect(out.err.cause.code).toBe('E_UPSTREAM');
+    expect(out.err.cause.message).not.toContain('secret_inner_val_123');
+    expect(out.err.cause.message).toContain('[REDACTED]');
+
+    const cyclic = new Error('Cycle with password=cycle_secret_val');
+    cyclic.cause = cyclic;
+    const cyclicOut = redactObject({ err: cyclic });
+    expect(cyclicOut.err.message).not.toContain('cycle_secret_val');
+    expect(cyclicOut.err.cause).toBe('[Circular]');
   });
 });
 
