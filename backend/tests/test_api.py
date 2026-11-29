@@ -3608,3 +3608,132 @@ def test_retry_promotes_uploaded_donor_and_clears_stale_needs_donor():
         assert retried_plain["config"].get("needs_donor") is not True
         assert retried_plain["quote"]["needs_donor"] is False
 
+
+def test_retry_donor_edge_cases_variant_whitespace_and_none_fallback():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+    )
+    db = app.state.db
+    with TestClient(app) as client:
+        # Donor output without a variant key alongside a completed variant must not inject "None".
+        j_no_var = db.create_job(
+            {
+                "id": "job-sc-donor-no-variant",
+                "kind": "quant",
+                "status": "failed",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["3.0", "4.0"],
+                    "sc": True,
+                    "needs_donor": True,
+                    "donor_bpw": "6.0",
+                    "donor_repo": None,
+                    "size_gb": 15.2,
+                },
+                "quote": {"needs_donor": True, "donor_bpw": "6.0", "size_gb": 15.2},
+                "result": {
+                    "outputs": [
+                        {
+                            "donor": True,
+                            "hf_repo_id": "  Honkware/Qwen2.5-7B-Instruct-exl3-6.0bpw  ",
+                        },
+                        {
+                            "variant": None,
+                            "donor": False,
+                            "hf_repo_id": "Honkware/Qwen2.5-7B-Instruct-exl3-extra",
+                        },
+                        {
+                            "variant": "3.0",
+                            "hf_repo_id": "Honkware/Qwen2.5-7B-Instruct-exl3-3.0bpw",
+                        },
+                    ]
+                },
+            }
+        )
+        r1 = client.post(f"/api/v1/jobs/{j_no_var['id']}/retry", headers=_auth("api-tok"))
+        assert r1.status_code == 201
+        b1 = r1.json()
+        assert b1["config"]["donor_repo"] == "Honkware/Qwen2.5-7B-Instruct-exl3-6.0bpw"
+        assert b1["config"]["donor_bpw"] is None
+        assert b1["config"].get("needs_donor") is not True
+        assert b1["quote"]["needs_donor"] is False
+        assert b1["quote"]["donor_bpw"] is None
+        assert b1["config"]["variants"] == ["4.0"]
+        assert b1["config"]["already_uploaded"] == ["3.0"]
+        assert b1["quote"]["already_uploaded"] == ["3.0"]
+
+        # Whitespace-only donor_repo and donor hf_repo_id must neither promote nor clear needs_donor.
+        j_ws = db.create_job(
+            {
+                "id": "job-sc-donor-whitespace",
+                "kind": "quant",
+                "status": "failed",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "sc": True,
+                    "needs_donor": True,
+                    "donor_bpw": "6.0",
+                    "donor_repo": "   ",
+                    "size_gb": 15.2,
+                },
+                "quote": {"needs_donor": True, "donor_bpw": "6.0", "size_gb": 15.2},
+                "result": {
+                    "outputs": [
+                        {
+                            "variant": "6.0",
+                            "donor": True,
+                            "hf_repo_id": "   ",
+                        }
+                    ]
+                },
+            }
+        )
+        r2 = client.post(f"/api/v1/jobs/{j_ws['id']}/retry", headers=_auth("api-tok"))
+        assert r2.status_code == 201
+        b2 = r2.json()
+        assert b2["config"]["donor_repo"] is None
+        assert b2["config"]["donor_bpw"] == "6.0"
+        assert b2["config"].get("already_uploaded", []) == []
+        assert b2["quote"]["already_uploaded"] == []
+        assert b2["quote"]["needs_donor"] is True
+        assert b2["quote"]["donor_bpw"] == "6.0"
+
+        # Explicit None needs_donor and blank donor_bpw in config fall back to the parent quote.
+        j_none = db.create_job(
+            {
+                "id": "job-sc-needs-donor-none",
+                "kind": "quant",
+                "status": "failed",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "sc": True,
+                    "needs_donor": None,
+                    "donor_bpw": "   ",
+                    "donor_repo": None,
+                    "size_gb": 15.2,
+                },
+                "quote": {"needs_donor": True, "donor_bpw": "6.0", "size_gb": 15.2},
+            }
+        )
+        r3 = client.post(f"/api/v1/jobs/{j_none['id']}/retry", headers=_auth("api-tok"))
+        assert r3.status_code == 201
+        b3 = r3.json()
+        assert b3["config"]["donor_repo"] is None
+        assert b3["config"]["donor_bpw"] == "6.0"
+        assert b3["quote"]["needs_donor"] is True
+        assert b3["quote"]["donor_bpw"] == "6.0"
+
