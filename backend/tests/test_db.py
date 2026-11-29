@@ -217,3 +217,34 @@ def test_consume_lease_is_single_use_and_respects_expiry():
     finally:
         db.close()
 
+
+def test_delete_provider_account_uses_exact_lease_prefix():
+    db = Database(":memory:")
+    try:
+        db.upsert_provider_account(
+            {
+                "id": "acct_1",
+                "provider": "colab",
+                "label": "underscore",
+                "tier": "pro",
+                "encrypted_credentials": "enc-1",
+            }
+        )
+        db.upsert_provider_account(
+            {
+                "id": "acctX1",
+                "provider": "colab",
+                "label": "sibling",
+                "tier": "pro",
+                "encrypted_credentials": "enc-2",
+            }
+        )
+        assert db.acquire_lease("colab:account:acct_1:run-1", "run-1", "colab_account", ttl_s=120.0, now=100.0)
+        assert db.acquire_lease("colab:account:acctX1:run-2", "run-2", "colab_account", ttl_s=120.0, now=100.0)
+
+        assert db.delete_provider_account("acct_1") is True
+        assert db.get_lease("colab:account:acct_1:run-1", now=105.0) is None
+        assert db.get_lease("colab:account:acctX1:run-2", now=105.0) is not None
+    finally:
+        db.close()
+

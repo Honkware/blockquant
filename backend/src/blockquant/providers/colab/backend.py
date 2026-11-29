@@ -38,6 +38,8 @@ ACCELERATOR_VRAM_GB = {
     "H100": 80,
 }
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_T4_RE = re.compile(r"(?:^|[^A-Z0-9])T4(?:$|[^A-Z0-9])", re.IGNORECASE)
+_L4_RE = re.compile(r"(?:^|[^A-Z0-9])L4(?:$|[^A-Z0-9])", re.IGNORECASE)
 _VRAM_TOLERANCE_GIB = 1.6
 _RAM_TOLERANCE_GIB = 0.5
 
@@ -88,13 +90,23 @@ def _exceeds_l4_model_cap(params_b: Any, size_gb: Any) -> bool:
 def _nominal_vram_gb(gpu_name: str, vram_mib: int) -> int:
     vram_gib = vram_mib / 1024.0
     upper = gpu_name.upper()
-    if "L4" in upper and 22.0 <= vram_gib <= 24.5:
+    if _L4_RE.search(upper) and 22.0 <= vram_gib <= 24.5:
         return 24
     if ("H100" in upper or "A100" in upper) and 79.0 <= vram_gib <= 81.5:
         return 80
     if "A100" in upper and 39.0 <= vram_gib <= 41.5:
         return 40
     return max(0, int(round(vram_gib)))
+
+
+def _known_assigned_vram_gb(assigned_upper: str) -> int:
+    if _L4_RE.search(assigned_upper):
+        return 24
+    if "H100" in assigned_upper:
+        return 80
+    if "A100" in assigned_upper:
+        return 80 if "80" in assigned_upper else 40
+    return ACCELERATOR_VRAM_GB.get(assigned_upper, 0)
 
 
 def _notebook_hash(job_id: str, run_id: str) -> str:
@@ -200,13 +212,13 @@ class ColabBackend(ComputeBackend):
 
         if spec.gpu_type:
             raw = spec.gpu_type.strip().upper()
-            if re.search(r"\bT4\b", raw):
+            if _T4_RE.search(raw):
                 raise CapacityError("Colab T4 GPUs are unsupported and rejected")
             if "H100" in raw:
                 accel = "H100"
             elif "A100" in raw:
                 accel = "A100"
-            elif re.search(r"\bL4\b", raw):
+            elif _L4_RE.search(raw):
                 accel = "L4"
             else:
                 raise CapacityError(f"Unsupported Colab GPU tier: {spec.gpu_type!r}")
@@ -297,6 +309,10 @@ class ColabBackend(ComputeBackend):
                     high_ram=high_ram,
                     refresh_token_cb=_refresh,
                 )
+            except (AccountAuthError, AccountRefreshError) as exc:
+                self._pool.release_account(acc_id, spec.run_id)
+                last_err = exc
+                continue
             except QuotaExhaustedError as exc:
                 self._pool.release_account(
                     acc_id,
@@ -312,11 +328,27 @@ class ColabBackend(ComputeBackend):
 
             assigned_accel = (assignment.accelerator or accel).strip()
             assigned_upper = assigned_accel.upper()
+            min_vram = int(spec.min_vram_gb or 0)
             downgrade_reason = ""
-            if re.search(r"\bT4\b", assigned_upper):
+            if _T4_RE.search(assigned_upper):
                 downgrade_reason = f"Colab silently downgraded requested {accel} to unsupported T4"
-            elif re.search(r"\bL4\b", assigned_upper) and (over_l4_cap or int(spec.min_vram_gb or 0) > 24):
+            elif _L4_RE.search(assigned_upper) and (over_l4_cap or min_vram > 24):
                 downgrade_reason = f"Colab silently downgraded requested {accel} to L4"
+            elif "A100" in assigned_upper and (
+                ("80" not in assigned_upper and accel == "H100")
+                or ("40GB" in assigned_upper and min_vram > 40)
+                or ("80" not in assigned_upper and min_vram > 40)
+            ):
+                downgrade_reason = (
+                    f"Colab silently downgraded requested {accel} to {assigned_accel} "
+                    f"(insufficient for required {min_vram}GB VRAM)"
+                )
+            else:
+                known_vram = _known_assigned_vram_gb(assigned_upper)
+                if known_vram > 0 and min_vram > known_vram:
+                    downgrade_reason = (
+                        f"Colab assigned {assigned_accel} ({known_vram}GB) < required {min_vram}GB VRAM"
+                    )
 
             if downgrade_reason:
                 try:
@@ -335,7 +367,7 @@ class ColabBackend(ComputeBackend):
                 instance_id=assignment.endpoint,
                 gpu_type=assigned_accel or accel,
                 gpu_count=1,
-                vram_gb=ACCELERATOR_VRAM_GB.get(assigned_upper, 0),
+                vram_gb=_known_assigned_vram_gb(assigned_upper),
                 cost_per_hour=0.0,
                 account_id=acc_id,
                 metadata={
@@ -382,9 +414,9 @@ class ColabBackend(ComputeBackend):
         except ValueError as exc:
             raise CapacityError(f"Unparseable GPU VRAM from nvidia-smi: {first_line!r}") from exc
 
-        if re.search(r"\bT4\b", gpu_name, re.IGNORECASE):
+        if _T4_RE.search(gpu_name):
             raise CapacityError(f"Colab downgraded runtime to unsupported GPU: {gpu_name}")
-        if re.search(r"\bL4\b", gpu_name, re.IGNORECASE) and _exceeds_l4_model_cap(params_b, size_gb):
+        if _L4_RE.search(gpu_name) and _exceeds_l4_model_cap(params_b, size_gb):
             raise CapacityError(f"Colab assigned {gpu_name} for model exceeding 14B L4 limit")
 
         # Real drivers reserve ~0.5-1.5 GiB (L4 reports 23034 MiB, H100 reports 81559 MiB).
@@ -747,19 +779,20 @@ class ColabBackend(ComputeBackend):
                 self._dead_ids.add(inst_id)
             return False
         except BackendError:
-            fails = self._alive_failures.get(inst_id, 0) + 1
-            self._alive_failures[inst_id] = fails
-            if fails >= 3:
-                with self._term_lock:
+            with self._term_lock:
+                fails = self._alive_failures.get(inst_id, 0) + 1
+                self._alive_failures[inst_id] = fails
+                if fails >= 3:
                     self._dead_ids.add(inst_id)
-                return False
+                    return False
             return True
 
         if not alive:
             with self._term_lock:
                 self._dead_ids.add(inst_id)
             return False
-        self._alive_failures.pop(inst_id, None)
+        with self._term_lock:
+            self._alive_failures.pop(inst_id, None)
         return True
 
     def heartbeat(self, handle: InstanceHandle) -> None:
@@ -834,7 +867,8 @@ class ColabBackend(ComputeBackend):
                     self._pool.release_account(handle.account_id, owner)
                 except Exception:
                     pass
-            self._alive_failures.pop(inst_id, None)
+            with self._term_lock:
+                self._alive_failures.pop(inst_id, None)
             with self._exec_locks_guard:
                 self._exec_locks.pop(inst_id, None)
 

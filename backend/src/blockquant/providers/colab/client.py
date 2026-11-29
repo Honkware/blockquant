@@ -52,20 +52,45 @@ def strip_xssi_prefix(text: str) -> str:
     return text
 
 
-def normalize_contents_path(remote_path: str) -> str:
-    """Validate and normalize a Jupyter Contents API path, rejecting traversal."""
-    if not remote_path or "\x00" in remote_path or "\\" in remote_path:
-        raise ValueError(f"Invalid remote path (traversal rejected): {remote_path!r}")
-    raw_parts = remote_path.split("/")
+def _validate_contents_candidate(candidate: str, original: str) -> str:
+    if not candidate or "\x00" in candidate or "\\" in candidate:
+        raise ValueError(f"Invalid remote path (traversal rejected): {original!r}")
+    raw_parts = candidate.split("/")
     if any(part == ".." for part in raw_parts):
-        raise ValueError(f"Invalid remote path (traversal rejected): {remote_path!r}")
+        raise ValueError(f"Invalid remote path (traversal rejected): {original!r}")
     cleaned = [p for p in raw_parts if p and p != "."]
     if not cleaned:
-        raise ValueError(f"Invalid remote path (empty): {remote_path!r}")
+        raise ValueError(f"Invalid remote path (empty): {original!r}")
     normed = posixpath.normpath("/".join(cleaned))
     if normed in (".", "..") or normed.startswith("../") or "/../" in f"/{normed}/":
-        raise ValueError(f"Invalid remote path (traversal rejected): {remote_path!r}")
+        raise ValueError(f"Invalid remote path (traversal rejected): {original!r}")
     return normed.lstrip("/")
+
+
+def normalize_contents_path(remote_path: str) -> str:
+    """Validate and normalize a Jupyter Contents API path, rejecting traversal."""
+    normed = _validate_contents_candidate(remote_path, remote_path)
+
+    for seg in remote_path.split("/"):
+        dec_seg = seg
+        for _ in range(3):
+            nxt = urllib.parse.unquote(dec_seg)
+            if nxt == dec_seg:
+                break
+            dec_seg = nxt
+        if "/" in dec_seg or "\\" in dec_seg or "\x00" in dec_seg or dec_seg == "..":
+            raise ValueError(f"Invalid remote path (traversal rejected): {remote_path!r}")
+
+    decoded = remote_path
+    for _ in range(3):
+        nxt = urllib.parse.unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if decoded != remote_path:
+        _validate_contents_candidate(decoded, remote_path)
+
+    return normed
 
 
 def _encode_contents_path(norm_path: str) -> str:
@@ -123,6 +148,7 @@ class ColabClient:
         ws_connect: Callable[..., Any] | None = None,
         client_agent: str = "vscode",
         request_timeout_s: float = 30.0,
+        post_reply_grace_s: float = 2.0,
         _now: Callable[[], float] = time.monotonic,
         _wall_now: Callable[[], float] = time.time,
         _sleep: Callable[[float], None] = time.sleep,
@@ -138,6 +164,7 @@ class ColabClient:
         self._http = http_client or httpx.Client(timeout=request_timeout_s)
         self._ws_connect = ws_connect or ws_sync_connect
         self._client_agent = client_agent
+        self._post_reply_grace_s = max(0.05, float(post_reply_grace_s))
         self._now = _now
         self._wall_now = _wall_now
         self._sleep = _sleep
@@ -564,6 +591,7 @@ class ColabClient:
         reply: dict[str, Any] = {}
         reply_seen = False
         idle_seen = False
+        post_reply_deadline: float | None = None
 
         try:
             with self._ws_connect(
@@ -575,11 +603,19 @@ class ColabClient:
             ) as ws:
                 ws.send(json.dumps(request_msg))
                 while not (reply_seen and idle_seen):
-                    remaining = deadline - self._now()
-                    if remaining <= 0:
-                        self.interrupt_kernel(proxy_url, proxy_token, kernel_id)
-                        raise BackendTimeoutError(f"Colab kernel execution timed out after {timeout_s}s")
-                    recv_timeout = min(remaining, 0.05) if reply_seen else remaining
+                    now = self._now()
+                    if reply_seen:
+                        assert post_reply_deadline is not None
+                        remaining = post_reply_deadline - now
+                        if remaining <= 0:
+                            break
+                        recv_timeout = remaining
+                    else:
+                        remaining = deadline - now
+                        if remaining <= 0:
+                            self.interrupt_kernel(proxy_url, proxy_token, kernel_id)
+                            raise BackendTimeoutError(f"Colab kernel execution timed out after {timeout_s}s")
+                        recv_timeout = remaining
                     try:
                         raw = ws.recv(timeout=recv_timeout)
                     except TimeoutError as exc:
@@ -617,7 +653,9 @@ class ColabClient:
                         reply = {"status": "error", "ename": ename, "evalue": evalue}
                     elif msg_type == "execute_reply":
                         reply = content
-                        reply_seen = True
+                        if not reply_seen:
+                            reply_seen = True
+                            post_reply_deadline = min(deadline, self._now() + self._post_reply_grace_s)
                     elif msg_type == "status" and content.get("execution_state") == "idle":
                         idle_seen = True
         except BackendTimeoutError:
@@ -686,6 +724,6 @@ class ColabClient:
                 stderr_b = base64.b64decode(payload.get("stderr_b64") or "")
                 return stdout_b, stderr_b, int(payload.get("code", 0))
 
-        if reply.get("status") == "error":
+        if reply.get("status") != "ok" or err:
             return out.encode("utf-8"), err.encode("utf-8"), 1
         return out.encode("utf-8"), err.encode("utf-8"), 0

@@ -1007,10 +1007,11 @@ class Database:
         return self._row_to_account(row) if row is not None else None
 
     def delete_provider_account(self, account_id: str) -> bool:
+        lease_prefix = f"colab:account:{account_id}:"
         with self.transaction() as conn:
             conn.execute(
-                "DELETE FROM leases WHERE kind = 'colab_account' AND lease_key LIKE ?",
-                (f"colab:account:{account_id}:%",),
+                "DELETE FROM leases WHERE kind = 'colab_account' AND substr(lease_key, 1, ?) = ?",
+                (len(lease_prefix), lease_prefix),
             )
             cur = conn.execute("DELETE FROM provider_accounts WHERE id = ?", (account_id,))
             return cur.rowcount > 0
