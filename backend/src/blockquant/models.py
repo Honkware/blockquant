@@ -12,6 +12,8 @@ class QuantFormat(str, Enum):
 
 
 class ProviderName(str, Enum):
+    AUTO = "auto"
+    COLAB = "colab"
     LOCAL = "local"
     RUNPOD = "runpod"
 

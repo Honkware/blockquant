@@ -1,0 +1,381 @@
+"""Unit tests for RemoteJobRunner orchestrator and runner bundle staging."""
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+import threading
+from typing import Any
+
+import pytest
+
+from blockquant.orchestrator import JobRunSpec, RemoteJobRunner, build_runner_bundle
+from blockquant.providers.base import (
+    BackendCapabilities,
+    BackendTimeoutError,
+    BootstrapError,
+    ComputeBackend,
+    ComputeSpec,
+    ExecResult,
+    InstanceHandle,
+    LogChunk,
+    PreemptedRun,
+    QuotaStatus,
+)
+
+
+class FakeBackend(ComputeBackend):
+    name = "runpod"
+
+    def __init__(self, *, work_root_path: str = "/quant"):
+        self._work_root = work_root_path
+        self.api_key = "rpa_backend_secret"
+        self.provisioned: list[ComputeSpec] = []
+        self.terminated: list[str] = []
+        self.heartbeats: list[str] = []
+        self.uploaded: dict[str, tuple[bytes, int | None]] = {}
+        self.spawned: list[dict[str, Any]] = []
+        self.files: dict[str, bytes] = {}
+        self.alive = True
+        self.process_running = True
+        self.bootstrap_ok = True
+        self.fail_wait_ready: Exception | None = None
+        self.fail_spawn: Exception | None = None
+        self.event_chunks: list[str] = []
+        self.log_chunks: list[str] = []
+        self._event_idx = 0
+        self._log_idx = 0
+        self.on_poll_tick = None
+
+    def capabilities(self) -> BackendCapabilities:
+        return BackendCapabilities(
+            name=self.name,
+            max_gpu_count=4,
+            supports_ssh=True,
+            supports_spot_resume=False,
+            supports_disk_sizing=True,
+            gpu_tiers=("24GB", "48GB"),
+            billing_unit="usd",
+        )
+
+    def quota_status(self) -> QuotaStatus:
+        return QuotaStatus(provider=self.name, available=True, unit="usd", balance=50.0, rate_per_hour=0.0)
+
+    def provision(self, spec: ComputeSpec) -> InstanceHandle:
+        self.provisioned.append(spec)
+        return InstanceHandle(
+            backend=self.name,
+            instance_id="inst-1",
+            gpu_type=spec.gpu_type or "NVIDIA A40",
+            gpu_count=spec.gpu_count,
+            vram_gb=48,
+            cost_per_hour=0.8,
+        )
+
+    def wait_ready(self, handle: InstanceHandle, timeout_s: int = 600) -> InstanceHandle:
+        if self.fail_wait_ready is not None:
+            raise self.fail_wait_ready
+        handle.metadata["ssh_host"] = "198.51.100.2"
+        handle.metadata["ssh_port"] = 22022
+        return handle
+
+    def bootstrap(self, handle: InstanceHandle) -> bool:
+        return self.bootstrap_ok
+
+    def is_alive(self, handle: InstanceHandle) -> bool:
+        return self.alive
+
+    def heartbeat(self, handle: InstanceHandle) -> None:
+        self.heartbeats.append(handle.instance_id)
+
+    def exec(self, handle: InstanceHandle, cmd: str, timeout_s: int = 300, env=None) -> ExecResult:
+        if "kill -0" in cmd:
+            return ExecResult(stdout="running\n" if self.process_running else "done\n", stderr="", code=0)
+        return ExecResult(stdout="", stderr="", code=0)
+
+    def spawn_detached(self, handle: InstanceHandle, cmd: str, log_path: str, pid_path: str, env=None) -> int | None:
+        if self.fail_spawn is not None:
+            raise self.fail_spawn
+        self.spawned.append({"cmd": cmd, "log_path": log_path, "pid_path": pid_path, "env": dict(env or {})})
+        return 777
+
+    def upload_bytes(self, handle: InstanceHandle, data: bytes, remote_path: str, mode: int | None = None) -> None:
+        self.uploaded[remote_path] = (data, mode)
+        self.files[remote_path] = data
+
+    def download_bytes(self, handle: InstanceHandle, remote_path: str) -> bytes:
+        if remote_path not in self.files:
+            raise FileNotFoundError(remote_path)
+        return self.files[remote_path]
+
+    def tail_log(self, handle: InstanceHandle, log_path: str, offset_bytes: int = 0) -> LogChunk:
+        if log_path.endswith("bq-events.jsonl"):
+            if self.on_poll_tick is not None:
+                self.on_poll_tick()
+            if self._event_idx < len(self.event_chunks):
+                text = self.event_chunks[self._event_idx]
+                self._event_idx += 1
+                return LogChunk(text=text, next_offset=offset_bytes + len(text.encode("utf-8")))
+            return LogChunk(text="", next_offset=offset_bytes)
+        if self._log_idx < len(self.log_chunks):
+            text = self.log_chunks[self._log_idx]
+            self._log_idx += 1
+            return LogChunk(text=text, next_offset=offset_bytes + len(text.encode("utf-8")))
+        return LogChunk(text="", next_offset=offset_bytes)
+
+    def terminate(self, handle: InstanceHandle) -> bool:
+        self.terminated.append(handle.instance_id)
+        self.alive = False
+        return True
+
+    def work_root(self, handle: InstanceHandle) -> str:
+        return self._work_root
+
+
+def _spec(**overrides) -> JobRunSpec:
+    base = dict(
+        job_id="job-100",
+        run_id="run-1",
+        workload="quant",
+        compute=ComputeSpec(job_id="job-100", run_id="run-1", gpu_type="NVIDIA A40"),
+        runner_config={
+            "model_id": "Qwen/Qwen2.5-7B-Instruct",
+            "variants": ["4.0"],
+            "hf_token": "hf_secret_token",
+        },
+        poll_interval_s=1.0,
+        heartbeat_interval_s=5.0,
+        lease_renew_interval_s=3.0,
+    )
+    base.update(overrides)
+    return JobRunSpec(**base)
+
+
+def test_build_runner_bundle_contains_runtime_and_vendored_selfcal():
+    raw = build_runner_bundle()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        names = set(tf.getnames())
+    assert "blockquant/__init__.py" in names
+    assert "blockquant/cards.py" in names
+    assert "blockquant/card_template.md" in names
+    assert "blockquant/weights.py" in names
+    assert "blockquant/runner/cli.py" in names
+    assert "blockquant/selfcal/VENDOR_MANIFEST.json" in names
+
+
+def test_happy_path_partial_jsonl_events_0600_config_and_secret_hygiene():
+    clock = {"t": 0.0}
+    backend = FakeBackend()
+    # Split a single JSONL line across two ticks, then emit terminal complete.
+    half1 = '{"kind":"progress","stage":"quantize","variant":"4.0","pct":'
+    half2 = '50,"layer":16,"layers":32}\n{"kind":"complete","stage":"done","pct":100}\n'
+    backend.event_chunks = [half1, half2]
+    backend.files["/quant/bq-result.json"] = json.dumps(
+        {"status": "complete", "outputs": [{"variant": "4.0", "hf_repo_id": "Honkware/Qwen2.5-7B-exl3-4.0bpw"}]}
+    ).encode("utf-8")
+
+    events: list[dict] = []
+    handles: list[InstanceHandle] = []
+    leases = []
+
+    def _sleep(sec: float) -> None:
+        clock["t"] += sec
+
+    runner = RemoteJobRunner(
+        on_event=events.append,
+        on_handle=handles.append,
+        on_lease_renew=lambda: leases.append(clock["t"]),
+        _now=lambda: clock["t"],
+        _sleep=_sleep,
+    )
+    outcome = runner.run(backend, _spec())
+
+    assert outcome.status == "complete"
+    assert outcome.result["outputs"][0]["variant"] == "4.0"
+    assert backend.terminated == ["inst-1"]
+    assert len(handles) == 2  # once right after provision, once after wait_ready
+
+    # Config uploaded with 0600 and carries secrets; spawn_detached env/cmd has ZERO secrets.
+    cfg_bytes, cfg_mode = backend.uploaded["/quant/bq-config.json"]
+    assert cfg_mode == 0o600
+    cfg_obj = json.loads(cfg_bytes.decode("utf-8"))
+    assert cfg_obj["hf_token"] == "hf_secret_token"
+    assert cfg_obj["pod_id"] == "inst-1"
+
+    spawn = backend.spawned[0]
+    assert spawn["env"]["BQ_WORK_ROOT"] == "/quant"
+    assert spawn["env"]["BQ_CONFIG_PATH"] == "/quant/bq-config.json"
+    assert spawn["env"]["BQ_RESULT_PATH"] == "/quant/bq-result.json"
+    assert spawn["env"]["BQ_EVENTS_PATH"] == "/quant/bq-events.jsonl"
+    assert spawn["env"]["BQ_PROVIDER"] == "runpod"
+    assert "hf_secret_token" not in json.dumps(spawn)
+    assert "rpa_backend_secret" not in json.dumps(spawn)
+
+    # Partial line reassembled cleanly into 1 progress event + 1 complete event.
+    progress_events = [e for e in events if e.get("kind") == "progress"]
+    assert len(progress_events) == 1
+    assert progress_events[0]["pct"] == 50
+    assert progress_events[0]["layer"] == 16
+    assert len(leases) >= 1
+
+
+def test_guaranteed_finally_terminate_on_errors_and_keep_instance():
+    # Failure in wait_ready must still terminate.
+    b1 = FakeBackend()
+    b1.fail_wait_ready = BackendTimeoutError("ssh timeout")
+    with pytest.raises(BackendTimeoutError):
+        RemoteJobRunner(_sleep=lambda _: None).run(b1, _spec())
+    assert b1.terminated == ["inst-1"]
+
+    # Failure in bootstrap must still terminate.
+    b2 = FakeBackend()
+    b2.bootstrap_ok = False
+    with pytest.raises(BootstrapError):
+        RemoteJobRunner(_sleep=lambda _: None).run(b2, _spec())
+    assert b2.terminated == ["inst-1"]
+
+    # Failure in spawn_detached must still terminate.
+    b3 = FakeBackend()
+    b3.fail_spawn = RuntimeError("ssh drop")
+    with pytest.raises(RuntimeError, match="ssh drop"):
+        RemoteJobRunner(_sleep=lambda _: None).run(b3, _spec())
+    assert b3.terminated == ["inst-1"]
+
+    # keep_instance=True skips termination even on error/completion.
+    b4 = FakeBackend()
+    b4.event_chunks = ['{"kind":"complete","stage":"done"}\n']
+    b4.files["/quant/bq-result.json"] = b'{"status":"complete","outputs":[]}'
+    out = RemoteJobRunner(_sleep=lambda _: None).run(b4, _spec(keep_instance=True))
+    assert out.status == "complete"
+    assert b4.terminated == []
+
+
+def test_preemption_raises_preempted_run_while_clean_self_terminate_completes():
+    # Preempted before any terminal event -> raises PreemptedRun and still calls terminate().
+    b1 = FakeBackend()
+    ticks = {"n": 0}
+
+    def _kill_on_tick2():
+        ticks["n"] += 1
+        if ticks["n"] >= 2:
+            b1.alive = False
+
+    b1.event_chunks = ['{"kind":"progress","stage":"quantize","pct":20}\n']
+    b1.on_poll_tick = _kill_on_tick2
+    with pytest.raises(PreemptedRun) as exc_info:
+        RemoteJobRunner(_sleep=lambda _: None).run(b1, _spec())
+    assert exc_info.value.handle.instance_id == "inst-1"
+    assert exc_info.value.last_offset > 0
+    assert b1.terminated == ["inst-1"]
+
+    # Instance dies AFTER terminal complete event -> completes cleanly, no PreemptedRun.
+    b2 = FakeBackend()
+    b2.event_chunks = ['{"kind":"complete","stage":"done"}\n']
+    b2.on_poll_tick = lambda: setattr(b2, "alive", False)
+    out = RemoteJobRunner(_sleep=lambda _: None).run(b2, _spec())
+    assert out.status == "complete"
+
+
+def test_cancellation_before_provision_and_mid_run():
+    # Cancelled before provision -> zero cloud resources created.
+    cancel_pre = threading.Event()
+    cancel_pre.set()
+    b1 = FakeBackend()
+    out1 = RemoteJobRunner(cancel_event=cancel_pre, _sleep=lambda _: None).run(b1, _spec())
+    assert out1.status == "cancelled"
+    assert b1.provisioned == []
+    assert b1.terminated == []
+
+    # Cancelled mid-run -> stops immediately and terminates instance.
+    cancel_mid = threading.Event()
+    b2 = FakeBackend()
+    ticks = {"n": 0}
+
+    def _sleep_and_cancel(sec: float) -> None:
+        ticks["n"] += 1
+        if ticks["n"] == 2:
+            cancel_mid.set()
+
+    out2 = RemoteJobRunner(cancel_event=cancel_mid, _sleep=_sleep_and_cancel).run(b2, _spec())
+    assert out2.status == "cancelled"
+    assert b2.terminated == ["inst-1"]
+
+
+def test_periodic_heartbeats_lease_renewals_and_bounds():
+    clock = {"t": 0.0}
+    leases = []
+
+    def _advance(sec: float) -> None:
+        clock["t"] += sec
+
+    # Stall timeout trips while heartbeats & leases fire on schedule.
+    b_stall = FakeBackend()
+    out_stall = RemoteJobRunner(
+        on_lease_renew=lambda: leases.append(clock["t"]),
+        _now=lambda: clock["t"],
+        _sleep=_advance,
+    ).run(
+        b_stall,
+        _spec(
+            poll_interval_s=2.0,
+            heartbeat_interval_s=4.0,
+            lease_renew_interval_s=3.0,
+            stall_timeout_s=10,
+            max_runtime_s=100,
+        ),
+    )
+    assert out_stall.status == "stalled"
+    assert len(b_stall.heartbeats) >= 2
+    assert len(leases) >= 3
+    assert b_stall.terminated == ["inst-1"]
+
+    # Max runtime trips even when activity keeps arriving.
+    clock["t"] = 0.0
+    b_max = FakeBackend()
+    b_max.event_chunks = ['{"kind":"heartbeat","stage":"quantize"}\n'] * 20
+    out_max = RemoteJobRunner(_now=lambda: clock["t"], _sleep=_advance).run(
+        b_max,
+        _spec(poll_interval_s=3.0, stall_timeout_s=100, max_runtime_s=8),
+    )
+    assert out_max.status == "max_runtime"
+    assert b_max.terminated == ["inst-1"]
+
+
+def test_fatal_error_event_with_dead_instance_returns_failed():
+    backend = FakeBackend()
+    backend.event_chunks = [
+        '{"kind":"error","stage":"fatal","msg":"CUDA out of memory during convert"}\n'
+    ]
+    # Instance exits right after emitting the fatal event before result download can happen.
+    backend.on_poll_tick = lambda: setattr(backend, "alive", False)
+
+    out = RemoteJobRunner(_sleep=lambda _: None).run(backend, _spec())
+    assert out.status == "failed"
+    assert out.error is not None
+    assert "CUDA out of memory during convert" in out.error
+    assert backend.terminated == ["inst-1"]
+
+
+def test_jsonl_preserves_unicode_line_and_paragraph_separators():
+    backend = FakeBackend()
+    msg_with_seps = "step 1\u2028step 2\u2029done"
+    progress_line = json.dumps(
+        {"kind": "progress", "stage": "quantize", "variant": "4.0", "pct": 42, "msg": msg_with_seps},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    backend.event_chunks = [
+        progress_line + "\n",
+        '{"kind":"complete","stage":"done","pct":100}\n',
+    ]
+    backend.files["/quant/bq-result.json"] = b'{"status":"complete","outputs":[]}'
+
+    events: list[dict[str, Any]] = []
+    out = RemoteJobRunner(on_event=events.append, _sleep=lambda _: None).run(backend, _spec())
+
+    assert out.status == "complete"
+    progress_events = [e for e in events if e.get("kind") == "progress"]
+    assert len(progress_events) == 1
+    assert progress_events[0]["msg"] == msg_with_seps
+    assert not any(e.get("kind") == "log" for e in events)
+

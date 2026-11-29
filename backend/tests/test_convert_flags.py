@@ -1,12 +1,8 @@
 """-mb / -ngb / -hq and the trace-only SCT kind: what they are called, and that
 the name never claims a setting that did nothing.
-
-turboderp's own advice in the Discord was to pass -mb, -vb and -ngb, and for a
-big model to calibrate on sc_trace with -hq 2 rather than measure it. All four
-change the weights, so each is a name component -- but only when pinned, the
-same rule the vision tower follows.
 """
 import ast
+import inspect
 import sys
 import types
 from datetime import datetime, timezone
@@ -14,12 +10,14 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "blockquant"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
 from blockquant import cards  # noqa: E402
+from blockquant.runner import convert as runner_convert  # noqa: E402
+from blockquant.runner import provenance as runner_provenance  # noqa: E402
+from blockquant.runner import selfcal_runner  # noqa: E402
 
-SRC = Path(__file__).resolve().parent.parent / "src/blockquant/remote/quant.py"
-LAUNCHER = Path(__file__).resolve().parent.parent / "scripts/run_runpod_job.py"
+LAUNCHER = ROOT / "scripts/run_runpod_job.py"
 
 
 def _lift(src, name, ns):
@@ -46,7 +44,6 @@ def test_names_round_trip(kw, slug):
 
 
 def test_sct_is_not_sc():
-    # Same bitrate, different weights: one must not overwrite the other.
     a = cards.exl3_repo_slug("M", "3.0", sc=True, head_bits=6)
     b = cards.exl3_repo_slug("M", "3.0", sc_lite=True, head_bits=6)
     assert a != b
@@ -59,44 +56,51 @@ def test_sct_must_name_its_head_bits():
         cards.exl3_repo_slug("M", "3.0", sc_lite=True)
 
 
-def _name_parts_for(*, sc=False, sc_lite=False, pinned=None, has_ngram=True):
+def _name_parts_for(monkeypatch, *, sc=False, sc_lite=False, pinned=None, has_ngram=True):
     pinned = pinned or {}
-    return _lift(SRC, "_name_parts_for", {
-        "cards": cards, "sc": sc, "sc_lite": sc_lite, "head_bits": 6,
-        "vision_bits": None, "_pinned": pinned,
-        "mtp_bits": pinned.get("mtp_bits"), "ngram_bits": pinned.get("ngram_bits"),
-        "model_dir": Path("/nonexistent"),
-        "_model_has_tensor_substring": lambda d, part: has_ngram,
-    })
+    monkeypatch.setattr(
+        runner_provenance,
+        "_model_has_tensor_substring",
+        lambda d, part: has_ngram,
+    )
+    return lambda rec: runner_provenance._name_parts_for(
+        rec,
+        sc=sc,
+        sc_lite=sc_lite,
+        head_bits=6,
+        vision_bits=None,
+        pinned=pinned,
+        mtp_bits=pinned.get("mtp_bits"),
+        ngram_bits=pinned.get("ngram_bits"),
+        model_dir=Path("/nonexistent"),
+    )
 
 
-def test_a_pinned_mtp_head_is_named_from_what_was_written():
-    f = _name_parts_for(pinned={"mtp_bits": 3.0})
+def test_a_pinned_mtp_head_is_named_from_what_was_written(monkeypatch):
+    f = _name_parts_for(monkeypatch, pinned={"mtp_bits": 3.0})
     assert f({"_mtp_bits": 3.0}) == {"mtp_bits": 3.0}
 
 
-def test_mtp_bits_on_a_model_with_no_head_names_nothing():
-    # convert writes mtp_bits only when there was a head to quantize.
-    f = _name_parts_for(pinned={"mtp_bits": 3.0})
+def test_mtp_bits_on_a_model_with_no_head_names_nothing(monkeypatch):
+    f = _name_parts_for(monkeypatch, pinned={"mtp_bits": 3.0})
     assert "mtp_bits" not in f({"_mtp_bits": None})
 
 
-def test_ngram_bits_without_ngram_tables_names_nothing():
-    f = _name_parts_for(pinned={"ngram_bits": 6}, has_ngram=False)
+def test_ngram_bits_without_ngram_tables_names_nothing(monkeypatch):
+    f = _name_parts_for(monkeypatch, pinned={"ngram_bits": 6}, has_ngram=False)
     assert "ngram_bits" not in f({})
-    f = _name_parts_for(pinned={"ngram_bits": 6}, has_ngram=True)
+    f = _name_parts_for(monkeypatch, pinned={"ngram_bits": 6}, has_ngram=True)
     assert f({})["ngram_bits"] == 6
 
 
-def test_sct_names_itself_and_its_hq():
-    f = _name_parts_for(sc=True, sc_lite=True, pinned={"hq": 2})
+def test_sct_names_itself_and_its_hq(monkeypatch):
+    f = _name_parts_for(monkeypatch, sc=True, sc_lite=True, pinned={"hq": 2})
     got = f({"_head_bits": 6, "_vision_bits": None})
     assert got.get("sc_lite") is True and "sc" not in got
     assert got["hq"] == 2
 
 
 def test_an_sc_card_says_what_it_was_calibrated_on():
-    # Every SC card claimed exllamav3's bundled mix, off the model config.
     bundled = "exllamav3 bundled mix"
     assert cards._cal_source(bundled, sc=False, sc_lite=False, donor_repo=None, hq=None) == bundled
     sc = cards._cal_source(bundled, sc=True, sc_lite=False, donor_repo="o/d-exl3-6.0bpw", hq=None)
@@ -115,27 +119,40 @@ def test_the_card_names_pinned_settings():
     assert "{{" not in card
 
 
-def _convert_block():
-    src = SRC.read_text()
-    return src[src.index('"--parallel_mode",'):src.index("sys.argv = argv")]
+def test_convert_gets_the_new_flags(tmp_path):
+    argv = runner_convert.build_convert_argv(
+        model_dir=tmp_path / "m",
+        out_dir=tmp_path / "o",
+        work_dir=tmp_path / "w",
+        bpw=4.0,
+        codebook="mul1",
+        mtp_bits=3.0,
+        ngram_bits=6,
+        hq=2,
+    )
+    assert "-mb" in argv and argv[argv.index("-mb") + 1] == "3"
+    assert "-ngb" in argv and argv[argv.index("-ngb") + 1] == "6"
+    assert "-hq" in argv and argv[argv.index("-hq") + 1] == "2"
 
 
-def test_convert_gets_the_new_flags():
-    blk = _convert_block()
-    for flag in ('"-mb"', '"-ngb"', '"-hq"'):
-        assert flag in blk, f"{flag} never reaches convert"
-
-
-def test_sct_converts_on_the_trace_without_a_recipe():
-    blk = _convert_block()
-    i = blk.index("elif sc_cal is not None:")
-    branch = blk[i:blk.index("if gpu_count > 1", i)]
-    assert '"-cd"' in branch and '"-rcp"' not in branch
+def test_sct_converts_on_the_trace_without_a_recipe(tmp_path):
+    argv = runner_convert.build_convert_argv(
+        model_dir=tmp_path / "m",
+        out_dir=tmp_path / "o",
+        work_dir=tmp_path / "w",
+        bpw=4.0,
+        codebook="mul1",
+        sc=True,
+        sc_recipe=None,
+        sc_cal=tmp_path / "cal.safetensors",
+        sc_cal_rows=250,
+        sc_cal_cols=2048,
+    )
+    assert "-cd" in argv and "-rcp" not in argv
 
 
 def test_sct_stops_after_the_trace():
-    src = SRC.read_text()
-    fn = src[src.index("def _run_sc_stages"):src.index("def _selfcal_dir")]
+    fn = inspect.getsource(selfcal_runner._run_sc_stages)
     assert fn.index("if trace_only:") < fn.index('stage("sc_rfn_probe"')
 
 
@@ -169,7 +186,6 @@ def _variant_uploaded(repos):
 
 
 def test_a_dead_sc_pod_is_not_judged_on_its_own_donor():
-    # The plain 4.0 is the donor an SC 4.0 builds an hour earlier.
     now = datetime.now(timezone.utc)
     fn, seen, undo = _variant_uploaded({"Honkware/M-exl3-4.0bpw": now})
     try:
@@ -208,7 +224,7 @@ def _kl_rows(method="qbench · self-sampled trace · 40 rows"):
 def test_kl_chart_is_drawn_for_a_family_scored_on_one_corpus():
     svg = cards.build_kl_svg(_kl_rows(), "o/m-4.0-False")
     assert svg.startswith("<svg") and "self-sampled" in svg
-    assert svg.count("<circle") >= 4      # three points, a ring, the legend
+    assert svg.count("<circle") >= 4
 
 
 def test_kl_chart_refuses_to_mix_corpora_or_draw_one_point():
@@ -228,7 +244,11 @@ def test_the_card_links_the_chart_only_when_there_is_one():
 
 def test_every_card_upload_carries_its_chart():
     # A card that links kl.svg without the file shows a broken image.
-    for src in (SRC, Path(__file__).resolve().parent.parent / "scripts/publish_quant.py"):
+    for src in (
+        ROOT / "src/blockquant/runner/hub.py",
+        ROOT / "src/blockquant/runner/eval_kl.py",
+        ROOT / "scripts/publish_quant.py",
+    ):
         text = src.read_text()
         assert text.count('path_in_repo="kl.svg"') == text.count("build_kl_svg("), src.name
 
@@ -242,9 +262,7 @@ def test_the_card_links_the_drafter_published_beside_it():
 
 
 def test_a_drafter_failure_cannot_fail_the_job():
-    # Best-effort by construction: every step inside one try that returns None.
-    src = SRC.read_text()
-    fn = src[src.index("def _quant_drafter"):src.index("def _selfcal_dir")]
+    fn = inspect.getsource(runner_convert._quant_drafter)
     body = fn[fn.index("    try:"):]
     assert "except Exception as e:" in body and "return None" in body
     assert 'print(f"[drafter] done -> ' in fn, "the bot finds the drafter by this line"

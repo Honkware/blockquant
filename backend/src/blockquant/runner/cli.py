@@ -1,0 +1,451 @@
+"""Portable quantization runner entrypoint (RunPod, Colab, and local execution)."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+from blockquant import cards
+from blockquant.runner.config import (
+    RunnerConfig,
+    RunnerPaths,
+    _dir_size_gb,
+    _finish,
+    emit_event,
+    emit_result,
+)
+from blockquant.runner.convert import (
+    _quant_drafter,
+    build_convert_argv,
+    run_convert_variant,
+)
+from blockquant.runner.eval_kl import (
+    _backfill_sibling_kl,
+    _kl_div_eval,
+    _kl_only,
+    _sample_generate,
+)
+from blockquant.runner.hub import (
+    _finalize_cards,
+    _pin_heads,
+    download_base_model,
+    publish_variant,
+)
+from blockquant.runner.provenance import _exllamav3_source
+from blockquant.runner.sanitize import sanitize_model_dir
+from blockquant.runner.selfcal_runner import (
+    _run_sc_stages,
+    _sc_cache_key,
+    _sc_cache_repo,
+    _sc_cache_restore,
+    _sc_cache_save,
+)
+
+
+def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
+    """Execute a complete quantization or KL-only job using env-configured paths."""
+    kl_ref_state: dict[str, Any] = {}
+    t0 = time.time()
+    events_path = paths.events_path
+    try:
+        exllamav3_src = _exllamav3_source()
+        emit_event(
+            "job_start",
+            "init",
+            msg=f"{cfg.model_id} ({','.join(cfg.variants)})",
+            extra={"provider": paths.provider, "model_id": cfg.model_id, "variants": cfg.variants},
+            events_path=events_path,
+        )
+
+        import torch
+
+        n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        card_desc = " | ".join(
+            f"{torch.cuda.get_device_name(i)} "
+            f"{torch.cuda.get_device_properties(i).total_memory / 1e9:.0f}GB"
+            for i in range(n_gpus)
+        )
+        print(f"[gpu] CUDA: {torch.cuda.is_available()} | {n_gpus} device(s) | {card_desc}", flush=True)
+        if n_gpus < cfg.gpu_count:
+            print(f"[gpu] WARN rented {cfg.gpu_count} GPUs but torch sees {n_gpus}", flush=True)
+
+        from huggingface_hub import HfApi, snapshot_download
+
+        quant_root = paths.work_root
+        quant_root.mkdir(parents=True, exist_ok=True)
+        workspace = paths.workspace
+        workspace.mkdir(parents=True, exist_ok=True)
+        hf_cache = paths.hf_cache
+        hf_cache.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("HF_HOME", str(hf_cache))
+        os.environ.setdefault("HF_HUB_CACHE", str(hf_cache / "hub"))
+        os.environ["HF_HUB_DISABLE_XET"] = "1"
+        print(
+            f"[disk] all on local container disk: model+cache -> {workspace} | "
+            f"outputs+work -> {quant_root}",
+            flush=True,
+        )
+
+        if cfg.hf_token:
+            os.environ["HF_TOKEN"] = cfg.hf_token
+
+        try:
+            import hf_transfer  # noqa: F401
+
+            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+            print("[download] hf_transfer enabled (parallel download)", flush=True)
+        except Exception:
+            os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+
+        model_dir, base_revision = download_base_model(cfg, paths.model_dir, events_path=events_path)
+
+        api = owner = model_name = None
+        repo_ids: list[str] = []
+        if cfg.hf_token:
+            api = HfApi(token=cfg.hf_token)
+            model_name = cfg.model_id.split("/")[-1]
+            owner = cfg.hf_org or api.whoami()["name"]
+
+        sc_work = paths.sc_work
+        sc_cached = False
+        sc_cache_repo = None
+        sc_cache_key = None
+        if cfg.sc and api and owner and model_name:
+            sc_cache_repo = _sc_cache_repo(owner, model_name)
+            sc_cache_key = _sc_cache_key(
+                cfg.model_id,
+                base_revision or "",
+                cfg.donor_repo,
+                cfg.sc_cal_rows,
+                cfg.sc_cal_cols,
+            )
+            sc_cached = _sc_cache_restore(
+                api,
+                sc_cache_repo,
+                sc_cache_key,
+                sc_work,
+                trace_only=cfg.sc_lite,
+            )
+
+        donor_dir = workspace / "donor" if cfg.sc else None
+        if cfg.sc and not sc_cached:
+            if not cfg.donor_repo:
+                raise ValueError("self-calibration needs a donor quant; none was given")
+            print(f"[sc] donor {cfg.donor_repo} ...", flush=True)
+            snapshot_download(
+                repo_id=cfg.donor_repo,
+                local_dir=str(donor_dir),
+                token=cfg.hf_token or None,
+            )
+            print(f"[sc] donor ready ({(_dir_size_gb(donor_dir) or 0.0):.1f} GB)", flush=True)
+        elif cfg.sc:
+            print("[sc] calibration restored from cache; donor not needed", flush=True)
+
+        sanitize_model_dir(model_dir)
+
+        if cfg.kl_only_repos:
+            drafter_repo = cfg.drafter_repo
+            outputs = _kl_only(
+                cfg.kl_only_repos,
+                cfg.variants,
+                model_dir=model_dir,
+                scratch=quant_root,
+                model_id=cfg.model_id,
+                model_name=model_name or cfg.model_id.split("/")[-1],
+                owner=owner or "",
+                hf_token=cfg.hf_token,
+                head_bits=cfg.head_bits,
+                cal_rows=cfg.cal_rows,
+                codebook=cfg.codebook,
+                kl_rows=cfg.kl_rows,
+                drafter_repo=drafter_repo,
+            )
+            return _finish(cfg, outputs, drafter_repo, t0, paths=paths)
+
+        from exllamav3.conversion.convert_model import main as exl_main
+        from exllamav3.conversion.convert_model import parser, prepare
+
+        outputs: list[dict[str, Any]] = []
+        variants = cfg.variants
+        for variant in variants:
+            bpw = float(variant)
+            out_dir = quant_root / f"output-{bpw}bpw"
+            work_dir = quant_root / f"work-{bpw}"
+            if (out_dir / "config.json").exists():
+                print(f"[skip] {variant} already quantized at {out_dir}", flush=True)
+                rec: dict[str, Any] = {"variant": variant, "path": str(out_dir)}
+                try:
+                    q = json.loads((out_dir / "bq_quality.json").read_text(encoding="utf-8"))
+                    if q.get("kl_div") is not None:
+                        rec["kl_div"] = float(q["kl_div"])
+                        rec["kl_method"] = q.get("kl_method")
+                except Exception:
+                    pass
+                publish_variant(
+                    variant,
+                    out_dir,
+                    work_dir,
+                    rec,
+                    cfg=cfg,
+                    api=api,
+                    owner=owner,
+                    model_name=model_name,
+                    base_revision=base_revision,
+                    exllamav3_src=exllamav3_src,
+                    model_dir=model_dir,
+                    repo_ids=repo_ids,
+                    events_path=events_path,
+                )
+                outputs.append(rec)
+                continue
+
+            sc_recipe = sc_cal = None
+            sc_timings: dict[str, float] = {}
+            if cfg.sc:
+                _cache_repo = sc_cache_repo if (api and owner) else None
+                _cache_key = sc_cache_key if (api and owner) else None
+                _save = (
+                    (lambda _name: _sc_cache_save(api, _cache_repo, _cache_key, sc_work))
+                    if _cache_repo
+                    else None
+                )
+                sc_recipe, sc_cal = _run_sc_stages(
+                    model_dir,
+                    donor_dir,
+                    work_root=sc_work,
+                    bpw=bpw,
+                    head_bits=cfg.head_bits,
+                    cal_rows=cfg.sc_cal_rows,
+                    cal_cols=cfg.sc_cal_cols,
+                    timings=sc_timings,
+                    on_built=_save,
+                    trace_only=cfg.sc_lite,
+                    events_path=events_path,
+                )
+
+            argv = build_convert_argv(
+                model_dir=model_dir,
+                out_dir=out_dir,
+                work_dir=work_dir,
+                bpw=bpw,
+                codebook=cfg.codebook,
+                gpu_count=cfg.gpu_count,
+                head_bits=cfg.head_bits,
+                vision_bits=cfg.vision_bits,
+                mtp_bits=cfg.mtp_bits,
+                ngram_bits=cfg.ngram_bits,
+                hq=cfg.hq,
+                cal_rows=cfg.cal_rows,
+                cal_cols=cfg.cal_cols,
+                sc=cfg.sc,
+                sc_recipe=sc_recipe,
+                sc_cal=sc_cal,
+                sc_cal_rows=cfg.sc_cal_rows,
+                sc_cal_cols=cfg.sc_cal_cols,
+            )
+            quant_secs = run_convert_variant(
+                variant=variant,
+                model_dir=model_dir,
+                argv=argv,
+                parser=parser,
+                prepare=prepare,
+                exl_main=exl_main,
+                events_path=events_path,
+            )
+
+            rec = {"variant": variant, "path": str(out_dir)}
+            if cfg.sc:
+                rec["_sc_timings"] = dict(sc_timings)
+                rec["_sc_cal"] = {"rows": cfg.sc_cal_rows, "cols": cfg.sc_cal_cols}
+            rec["_quantize_secs"] = quant_secs
+
+            if cfg.kl_eval:
+                print(f"[kl] {variant} measuring KL vs fp16 ...", flush=True)
+                emit_event("stage_start", "kl", variant=variant, msg="evaluating", events_path=events_path)
+                _trace = sc_work / "trace.json"
+                stats, kl_method = _kl_div_eval(
+                    out_dir,
+                    model_dir,
+                    rows=cfg.kl_rows,
+                    trace_path=_trace if _trace.is_file() else None,
+                    ref_state=kl_ref_state,
+                )
+                if stats is not None:
+                    kl = stats["kld_median"]
+                    rec["kl_div"] = kl
+                    rec["kl_stats"] = stats
+                    rec["kl_method"] = kl_method
+                    print(
+                        f"[kl] {variant} KL(fp16||quant) median {kl:.6f} "
+                        f"mean {stats['kld']:.6f}",
+                        flush=True,
+                    )
+                    emit_event(
+                        "stage_done",
+                        "kl",
+                        variant=variant,
+                        msg=f"median {kl:.6f}",
+                        extra={"kl_div": kl},
+                        events_path=events_path,
+                    )
+                    payload = json.dumps(
+                        {
+                            "kl_div": kl,
+                            "kl_rows": cfg.kl_rows,
+                            "kl_method": kl_method,
+                            "kl_stats": stats,
+                            "metric": "KL(fp16||quant) median",
+                        }
+                    )
+                    try:
+                        (out_dir / "bq_quality.json").write_text(payload, encoding="utf-8")
+                    except Exception as e:
+                        print(f"[kl] {variant} could not write bq_quality.json: {e}", flush=True)
+
+            if cfg.test_prompt:
+                print(f"[sample] {variant} generating reply ...", flush=True)
+                resp = _sample_generate(out_dir, cfg.test_prompt)
+                if resp:
+                    b64 = base64.b64encode(resp.encode("utf-8")).decode("ascii")
+                    print(f"[sample] {variant} b64 {b64}", flush=True)
+
+            publish_variant(
+                variant,
+                out_dir,
+                work_dir,
+                rec,
+                cfg=cfg,
+                api=api,
+                owner=owner,
+                model_name=model_name,
+                base_revision=base_revision,
+                exllamav3_src=exllamav3_src,
+                model_dir=model_dir,
+                repo_ids=repo_ids,
+                events_path=events_path,
+            )
+            outputs.append(rec)
+
+        drafter_repo = None
+        if cfg.draft_model and api and owner:
+            drafter_repo = _quant_drafter(
+                cfg.draft_model,
+                base_model=cfg.model_id,
+                api=api,
+                owner=owner,
+                hf_token=cfg.hf_token,
+                quant_root=quant_root,
+                parser=parser,
+                prepare=prepare,
+                exl_main=exl_main,
+            )
+
+        if cfg.hf_token and owner and model_name:
+            try:
+                _finalize_cards(
+                    outputs,
+                    cfg.model_id,
+                    model_name,
+                    owner,
+                    cfg.hf_token,
+                    cfg.head_bits,
+                    cfg.cal_rows,
+                    cfg.codebook,
+                    model_dir,
+                    name_parts=cfg.initial_name_parts,
+                    donor_repo=cfg.donor_repo,
+                    drafter_repo=drafter_repo,
+                )
+            except Exception:
+                print("[card] WARN skipped:\n" + traceback.format_exc(), flush=True)
+
+            try:
+                cards.ensure_collection(
+                    owner=owner,
+                    base_name=model_name,
+                    token=cfg.hf_token,
+                    item_repo_ids=repo_ids,
+                )
+            except Exception as exc:
+                print(f"[collection] WARN skipped ({type(exc).__name__}: {exc})", flush=True)
+
+            if cfg.backfill_kl:
+                try:
+                    _backfill_sibling_kl(
+                        outputs=outputs,
+                        model_id=cfg.model_id,
+                        model_name=model_name,
+                        owner=owner,
+                        hf_token=cfg.hf_token,
+                        head_bits=cfg.head_bits,
+                        cal_rows=cfg.cal_rows,
+                        codebook=cfg.codebook,
+                        kl_rows=cfg.kl_rows,
+                        model_dir=model_dir,
+                        scratch_dir=workspace,
+                        sc_work=sc_work,
+                        ref_state=kl_ref_state,
+                        donor_repo=cfg.donor_repo,
+                        drafter_repo=drafter_repo,
+                    )
+                except Exception:
+                    print("[backfill] WARN skipped:\n" + traceback.format_exc(), flush=True)
+
+            _pin_heads(api, outputs)
+            print("[upload] complete", flush=True)
+
+        if kl_ref_state.get("stage"):
+            shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
+            kl_ref_state["stage"] = None
+        return _finish(cfg, outputs, drafter_repo, t0, paths=paths)
+    except Exception as e:
+        traceback.print_exc()
+        err_msg = f"{type(e).__name__}: {e}"
+        emit_result({"status": "failed", "error": err_msg}, result_path=paths.result_path)
+        emit_event("error", "fatal", msg=err_msg, events_path=events_path)
+        return 1
+    finally:
+        if kl_ref_state.get("stage"):
+            shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Load config from BQ_CONFIG_PATH (or --config) and execute the runner."""
+    paths = RunnerPaths.from_env()
+    keep_config = False
+    args = list(sys.argv[1:] if argv is None else argv)
+    i = 0
+    while i < len(args):
+        if args[i] == "--config" and i + 1 < len(args):
+            paths = RunnerPaths(
+                work_root=paths.work_root,
+                config_path=Path(args[i + 1]),
+                result_path=paths.result_path,
+                events_path=paths.events_path,
+                provider=paths.provider,
+            )
+            i += 2
+        elif args[i] == "--keep-config":
+            keep_config = True
+            i += 1
+        else:
+            i += 1
+    try:
+        cfg = RunnerConfig.load_and_unlink(paths.config_path, unlink=not keep_config)
+    except Exception as e:
+        traceback.print_exc()
+        err_msg = f"{type(e).__name__}: {e}"
+        emit_result({"status": "failed", "error": err_msg}, result_path=paths.result_path)
+        emit_event("error", "fatal", msg=err_msg, events_path=paths.events_path)
+        return 1
+    return run_job(cfg, paths)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

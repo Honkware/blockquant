@@ -1,45 +1,37 @@
-"""What the published name says about the vision tower.
-
-The name is the only thing a downloader reads before the download, so a -V6 on
-a tower that was copied fp16, or a missing one on a tower that was quantized,
-is a lie about the weights. Both shipped: the SC path named off the request,
-where 16 means "copy it" and None means "ask the arch", neither of which is a
-tower bitrate.
-"""
+"""What the published name says about the vision tower."""
 import ast
 import sys
-import types
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-# _name_parts_for imports cards by bare name, the way the pod lays it out
-# flat beside quant.py. Without this the module only passes when another
-# test file has already put that directory on the path -- which one did, so
-# the dependency went unnoticed until this file was run on its own.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "blockquant"))
-from blockquant import cards  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
 
-SRC = Path(__file__).resolve().parent.parent / "src/blockquant/remote/quant.py"
+from blockquant import cards  # noqa: E402
+from blockquant.runner.provenance import _name_parts_for as runner_name_parts_for  # noqa: E402
+
+HUB_SRC = ROOT / "src/blockquant/runner/hub.py"
 
 
 def _name_parts_for(*, sc, head_bits, vision_bits):
-    """_name_parts_for lifted out of run(). Its closure vars become globals."""
-    for node in ast.walk(ast.parse(SRC.read_text())):
-        if isinstance(node, ast.FunctionDef) and node.name == "_name_parts_for":
-            ns = {"cards": cards, "sc": sc, "head_bits": head_bits,
-                  "vision_bits": vision_bits, "sc_lite": False, "_pinned": {},
-                  "mtp_bits": None, "ngram_bits": None}
-            exec(compile(ast.Module(body=[node], type_ignores=[]), str(SRC), "exec"), ns)
-            return ns["_name_parts_for"]
-    pytest.fail("_name_parts_for is gone from quant.py")
+    return lambda rec: runner_name_parts_for(
+        rec,
+        sc=sc,
+        sc_lite=False,
+        head_bits=head_bits,
+        vision_bits=vision_bits,
+        pinned={},
+        mtp_bits=None,
+        ngram_bits=None,
+        model_dir=Path("/nonexistent"),
+    )
 
 
 @pytest.mark.parametrize("bits,want", [
-    (None, None), (0, None), (16, None),   # not a quantized tower
-    (4, 4), (6, 6), (8, 8),                # is one
-    ("6", 6),                              # config.json round-trips ints as ints, but be safe
+    (None, None), (0, None), (16, None),
+    (4, 4), (6, 6), (8, 8),
+    ("6", 6),
 ])
 def test_only_a_quantized_tower_is_named(bits, want):
     assert cards.quantized_vision_bits(bits) == want
@@ -57,11 +49,9 @@ def test_a_quantized_tower_is_named():
 
 
 def test_sc_names_the_tower_the_converter_actually_wrote():
-    # auto on a validated arch: the request said nothing, the converter wrote 6.
     f = _name_parts_for(sc=True, head_bits=None, vision_bits=None)
     assert f({"_head_bits": 6, "_vision_bits": 6}) == \
         {"sc": True, "head_bits": 6, "vision_bits": 6}
-    # asked for 16; quantization_config records no vision_bits for a copy.
     f = _name_parts_for(sc=True, head_bits=6, vision_bits=16)
     assert f({"_head_bits": 6, "_vision_bits": None})["vision_bits"] is None
 
@@ -72,13 +62,10 @@ def test_sc_names_the_head_bits_the_converter_picked():
 
 
 def test_a_plain_quant_states_only_what_was_pinned():
-    # arch default: the plain name means "whatever the arch does", so say nothing
     f = _name_parts_for(sc=False, head_bits=None, vision_bits=None)
     assert f({"_head_bits": 6, "_vision_bits": 6}) == {}
-    # pinned by the requester: that is a deliberate divergence, so name it
     f = _name_parts_for(sc=False, head_bits=None, vision_bits=4)
     assert f({"_head_bits": 6, "_vision_bits": 4}) == {"vision_bits": 4}
-    # pinned to fp16: still not a quantized tower
     f = _name_parts_for(sc=False, head_bits=None, vision_bits=16)
     assert f({"_head_bits": 6, "_vision_bits": None}) == {}
 
@@ -100,15 +87,13 @@ def test_a_column_that_says_one_thing_on_every_row_is_not_drawn():
 
 
 def test_the_card_rows_carry_the_sc_flag_the_column_reads():
-    # build_quants_table read row["sc"] correctly; _finalize_cards never put it
-    # there, so every SC card would have called itself plain.
-    tree = ast.parse(SRC.read_text())
+    tree = ast.parse(HUB_SRC.read_text())
     for node in ast.walk(tree):
         if (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "quant_rows"):
             keys = {k.value for k in node.value.elt.keys if isinstance(k, ast.Constant)}
             assert "sc" in keys, f"quant_rows builds {sorted(keys)} -- no sc"
             return
-    pytest.fail("no quant_rows in quant.py")
+    pytest.fail("no quant_rows in runner/hub.py")
 
 
 TRACE = "qbench · self-sampled trace · 40 rows"
@@ -122,12 +107,6 @@ def _row(v, sc, kl, method, rid=None):
 
 
 def test_a_tiny_kl_is_not_rounded_away():
-    """The measured SC result is 4.35e-05 and .4f renders it as 0.0000.
-
-    On-distribution KL sits two to three orders of magnitude below wiki2, so
-    the format that suited one corpus erases the other -- and it erases the
-    better number, which is the one the table exists to show.
-    """
     t = cards.build_quants_table(
         [_row("3.0", False, 0.0001644, TRACE),
          _row("3.0", True, 0.00004346, TRACE, "o/m-exl3-SC-3.0bpw-H6-V6")],
@@ -142,8 +121,6 @@ def test_wiki2_scale_numbers_stay_readable():
 
 
 def test_one_column_uses_one_format():
-    # Mixing 0.0164 and 4.35e-05 in a column invites reading them as the same
-    # kind of number.
     t = cards.build_quants_table(
         [_row("3.0", True, 0.00004346, TRACE), _row("4.0", False, 0.0164, TRACE)],
         "3.0", n_params_b=0.8)
@@ -159,8 +136,6 @@ def test_the_column_names_the_corpus_when_the_rows_agree():
 
 
 def test_a_mixed_table_claims_neither_corpus():
-    # The same quant measures 0.0000435 on its own output and 0.1144 on
-    # wikitext-2. A table holding both must not label itself either way.
     t = cards.build_quants_table(
         [_row("3.0", True, 0.00004346, TRACE), _row("4.0", False, 0.0164, WIKI2)],
         "3.0", n_params_b=0.8)
