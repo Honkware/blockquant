@@ -582,3 +582,264 @@ def preflight_model(
         donor_repo=donor_repo,
     )
     return base_result
+
+
+DEFAULT_CATBENCH_MAX_GB = 64.0
+CATBENCH_VRAM_HEADROOM_GB = 8.0
+WEIGHT_EXT = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
+
+
+def _hf_api(hf_token: str = "", api: Any | None = None):
+    if api is not None:
+        return api
+    from huggingface_hub import HfApi
+
+    return HfApi(token=hf_token or None)
+
+
+def _hf_download_fn(download_fn: Any | None = None):
+    if download_fn is not None:
+        return download_fn
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download
+
+
+def catbench_weightless(
+    model_id: str,
+    hf_token: str = "",
+    revision: str = "",
+    *,
+    api: Any | None = None,
+) -> bool:
+    """Return True when the target branch has no recognized weight files."""
+    client = _hf_api(hf_token, api)
+    try:
+        info = client.model_info(model_id, revision=revision or None)
+    except Exception:
+        return False
+    return not any(
+        str(getattr(s, "rfilename", "")).lower().endswith(WEIGHT_EXT)
+        for s in (getattr(info, "siblings", None) or [])
+    )
+
+
+def catbench_branches(
+    model_id: str,
+    hf_token: str = "",
+    *,
+    api: Any | None = None,
+) -> list[str]:
+    """Return non-main branch names for helpful error messages on weightless repos."""
+    client = _hf_api(hf_token, api)
+    try:
+        refs = client.list_repo_refs(model_id)
+        return sorted(b.name for b in (getattr(refs, "branches", None) or []) if b.name != "main")
+    except Exception:
+        return []
+
+
+def catbench_repo_format(
+    model_id: str,
+    hf_token: str = "",
+    revision: str = "",
+    *,
+    api: Any | None = None,
+    download_fn: Any | None = None,
+) -> str:
+    """Detect weight format from config.json and repo files: 'exl3', 'gguf', other quant, or '' for bf16."""
+    client = _hf_api(hf_token, api)
+    dl = _hf_download_fn(download_fn)
+    names: list[str] = []
+    try:
+        info = client.model_info(model_id, revision=revision or None)
+        names = [str(s.rfilename) for s in (getattr(info, "siblings", None) or [])]
+    except Exception:
+        pass
+
+    cfg: dict[str, Any] = {}
+    try:
+        cfg_path = dl(model_id, "config.json", token=hf_token or None, revision=revision or None)
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+
+    method = str((cfg.get("quantization_config") or {}).get("quant_method", "")).lower()
+    if method:
+        return method
+    if "quantization_config.json" in names:
+        return "exl3"
+    if any(n.lower().endswith(".gguf") for n in names) and not any(
+        n.lower().endswith(".safetensors") for n in names
+    ):
+        return "gguf"
+    return ""
+
+
+def _catbench_resolve_arch(
+    model_id: str,
+    hf_token: str = "",
+    revision: str = "",
+    *,
+    download_fn: Any | None = None,
+) -> tuple[str | None, bool, bool]:
+    dl = _hf_download_fn(download_fn)
+    try:
+        cfg_path = dl(model_id, "config.json", token=hf_token or None, revision=revision or None)
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    except Exception:
+        return None, False, False
+    arch = (cfg.get("architectures") or [None])[0]
+    if not arch:
+        return None, False, False
+    return str(arch), str(arch) in supported_archs(), True
+
+
+def catbench_format_check(
+    model_id: str,
+    hf_token: str = "",
+    revision: str = "",
+    *,
+    api: Any | None = None,
+    download_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Gate weight presence, format compatibility, and EXL3 arch support before provisioning."""
+    if catbench_weightless(model_id, hf_token, revision, api=api):
+        revs = [r for r in catbench_branches(model_id, hf_token, api=api) if r != revision]
+        where = (
+            " Try one of its other branches: " + ", ".join(f"`{r}`" for r in revs[:8]) + "."
+            if revs
+            else ""
+        )
+        which = f"branch `{revision}`" if revision else "its default branch"
+        return {
+            "ok": False,
+            "format": "",
+            "error": f"`{model_id}` has no weight files on {which}.{where}",
+        }
+
+    fmt = catbench_repo_format(model_id, hf_token, revision, api=api, download_fn=download_fn)
+    if fmt and fmt != "exl3":
+        return {
+            "ok": False,
+            "format": fmt,
+            "error": (
+                f"`{model_id}` holds {fmt.upper()} weights. CatBench loads fp16/bf16 "
+                f"safetensors or an EXL3 quant; nothing on the runtime reads {fmt.upper()}."
+            ),
+        }
+    if fmt == "exl3":
+        arch, supported, ok = _catbench_resolve_arch(
+            model_id, hf_token, revision, download_fn=download_fn,
+        )
+        if ok and not supported:
+            return {
+                "ok": False,
+                "format": fmt,
+                "error": (
+                    f"`{model_id}` is an EXL3 quant of `{arch}`, an architecture "
+                    "exllamav3 does not support. Only exllamav3 can read EXL3, so "
+                    "there is nothing here that can load it."
+                ),
+            }
+    return {"ok": True, "format": fmt, "error": None}
+
+
+def catbench_download_gb(
+    model_id: str,
+    hf_token: str = "",
+    revision: str = "",
+    *,
+    api: Any | None = None,
+    weights_fn: Any | None = None,
+) -> float | None:
+    """Measure download size in GB for the target model branch."""
+    if weights_fn is not None:
+        try:
+            res = weights_fn(model_id, hf_token, revision)
+            if isinstance(res, tuple) and len(res) >= 3:
+                nbytes = float(res[2])
+                return nbytes / 1e9 if nbytes > 0 else None
+            if isinstance(res, (int, float)):
+                return float(res) if float(res) > 0 else None
+        except Exception:
+            return None
+        return None
+
+    client = _hf_api(hf_token, api)
+    try:
+        info = client.model_info(model_id, revision=revision or None, files_metadata=True)
+        gb = sum((getattr(s, "size", None) or 0) for s in (getattr(info, "siblings", None) or [])) / 1e9
+    except Exception:
+        return None
+    return gb if gb > 0 else None
+
+
+def catbench_size_check(
+    model_id: str,
+    hf_token: str = "",
+    max_gb: float = DEFAULT_CATBENCH_MAX_GB,
+    revision: str = "",
+    *,
+    api: Any | None = None,
+    weights_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Verify the target model fits inside the single-GPU CatBench size cap."""
+    gb = catbench_download_gb(model_id, hf_token, revision, api=api, weights_fn=weights_fn)
+    if gb is None:
+        return {
+            "ok": False,
+            "gb": None,
+            "error": (
+                f"could not read the size of `{model_id}` from HuggingFace "
+                "(gated, missing, or no safetensors)"
+            ),
+        }
+    if gb > max_gb:
+        return {
+            "ok": False,
+            "gb": round(gb, 1),
+            "error": (
+                f"`{model_id}` is ~{gb:.0f} GB. CatBench runs on a single H100, "
+                f"so the limit is {max_gb:.0f} GB of weights (~{max_gb / 2:.0f}B "
+                "params at bf16). Too big to bench."
+            ),
+        }
+    return {"ok": True, "gb": round(gb, 1), "error": None}
+
+
+def preflight_catbench(
+    model_id: str,
+    *,
+    revision: str = "",
+    hf_token: str = "",
+    max_gb: float = DEFAULT_CATBENCH_MAX_GB,
+    api: Any | None = None,
+    download_fn: Any | None = None,
+    weights_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Run format and size preflight gates for a CatBench target."""
+    clean_id, parsed_rev = parse_model_ref(model_id)
+    rev = (revision or "").strip() or parsed_rev
+
+    fmt = catbench_format_check(clean_id, hf_token, rev, api=api, download_fn=download_fn)
+    if not fmt["ok"]:
+        return {
+            "ok": False,
+            "model_id": clean_id,
+            "revision": rev,
+            "gb": None,
+            "format": fmt.get("format") or "bf16",
+            "error": fmt.get("error"),
+        }
+
+    sized = catbench_size_check(clean_id, hf_token, max_gb, rev, api=api, weights_fn=weights_fn)
+    return {
+        "ok": bool(sized["ok"]),
+        "model_id": clean_id,
+        "revision": rev,
+        "gb": sized.get("gb"),
+        "format": fmt.get("format") or "bf16",
+        "error": sized.get("error"),
+    }
+

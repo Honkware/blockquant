@@ -1887,3 +1887,287 @@ def test_oom_retry_bumps_from_planner_vram_floor_and_actual_tier():
             assert r_non_oom.json()["quote"]["colab_tier"] == "A100"
     finally:
         db.close()
+
+
+def test_catbench_preflight_create_events_stop_store_and_executor(tmp_path):
+    import base64
+    from PIL import Image
+
+    seen_specs: list[Any] = []
+    hold_stop = threading.Event()
+    stop_mode = {"hold": False}
+
+    def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, backend, spec):
+                seen_specs.append((backend.name, spec))
+                handle = backend.provision(spec.compute)
+                if on_handle:
+                    on_handle(handle)
+                if on_event:
+                    on_event({"kind": "stage_start", "stage": "download", "pct": 10, "msg": "Downloading"})
+                    on_event({"kind": "progress", "stage": "generate", "pct": 65, "msg": "Prompt 1/2 (SVG)"})
+                if stop_mode["hold"]:
+                    while not (cancel_event and cancel_event.is_set()) and not hold_stop.is_set():
+                        time.sleep(0.01)
+                    return RunOutcome(status="cancelled", handle=handle)
+                png_path = tmp_path / "py.png"
+                Image.new("RGB", (24, 24), (20, 120, 200)).save(png_path, "PNG")
+                return RunOutcome(
+                    status="complete",
+                    handle=handle,
+                    result={
+                        "status": "complete",
+                        "model_id": spec.runner_config["model_id"],
+                        "svg": "<svg viewBox='0 0 10 10'><circle r='4'/></svg>",
+                        "python_source": "import matplotlib.pyplot as plt\nplt.plot([0, 1])",
+                        "python_png_b64": base64.b64encode(png_path.read_bytes()).decode("ascii"),
+                        "loader": "transformers",
+                        "engine": "4.57.0",
+                        "format": "bf16",
+                    },
+                    wall_time_s=42.0,
+                    estimated_cost_usd=0.0 if backend.name == "colab" else 0.12,
+                )
+
+        return _Runner()
+
+    colab_ok = {"eligible": True}
+
+    def _colab_elig(**kw):
+        if colab_ok["eligible"]:
+            return {
+                "eligible": True,
+                "gpu_type": "NVIDIA L4",
+                "gpu_name": "L4",
+                "colab_tier": "L4",
+                "vram_gb": 24,
+                "min_vram_gb": 24,
+                "min_disk_gb": 60,
+                "min_ram_gb": 20,
+            }
+        return {"eligible": False, "reason": "No Colab accounts configured"}
+
+    def _cb_preflight(model_id, *, revision="", hf_token="", max_gb=64.0):
+        if "gguf" in model_id.lower():
+            return {"ok": False, "model_id": model_id, "revision": revision, "gb": None, "format": "gguf", "error": "GGUF unsupported"}
+        if "huge" in model_id.lower():
+            return {"ok": False, "model_id": model_id, "revision": revision, "gb": 95.0, "format": "bf16", "error": "Too big to bench"}
+        return {"ok": True, "model_id": model_id, "revision": revision, "gb": 16.0, "format": "bf16", "error": None}
+
+    colab_be = _FakeControlBackend()
+    colab_be.name = "colab"
+    runpod_be = _FakeControlBackend()
+    runpod_be.name = "runpod"
+    runpod_be.api_key = "rpa_secret_never_to_catbench"
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": colab_be, "runpod": runpod_be},
+        runner_factory=_runner_factory,
+        catbench_preflight_fn=_cb_preflight,
+        catbench_mirror_dir=tmp_path / "cb-mirror",
+        colab_eligibility_fn=_colab_elig,
+        checkpoint_repo="honkware/private-ckpts",
+    )
+
+    with TestClient(app) as client:
+        # Preflight pass + reject.
+        ok_pf = client.post(
+            "/api/v1/catbench/preflight",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen3-8B"},
+        )
+        assert ok_pf.status_code == 200
+        assert ok_pf.json()["ok"] is True
+
+        bad_pf = client.post(
+            "/api/v1/catbench/preflight",
+            headers=_auth("api-tok"),
+            json={"model_id": "org/Model-GGUF"},
+        )
+        assert bad_pf.status_code == 200
+        assert bad_pf.json()["ok"] is False
+
+        # Reject oversized model at create time.
+        huge = client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "org/Huge-70B"},
+        )
+        assert huge.status_code == 422
+
+        # provider=auto -> Colab when eligible.
+        created = client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen3-8B", "provider": "auto", "requester_id": "u-1"},
+        )
+        assert created.status_code == 201
+        job = created.json()
+        assert job["kind"] == "catbench"
+        assert job["provider_selected"] == "colab"
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        # Executor dispatched blockquant.runner.catbench with zero checkpoint env or runpod key.
+        assert len(seen_specs) == 1
+        bname, spec = seen_specs[0]
+        assert bname == "colab"
+        assert spec.workload == "catbench"
+        assert spec.entrypoint_module == "blockquant.runner.catbench"
+        assert spec.extra_env == {}
+        assert "runpod_api_key" not in spec.runner_config
+        assert "variants" not in spec.runner_config
+        assert "checkpoint_repo" not in spec.runner_config
+
+        # Fetch completed job + check enrichment + SSE replay.
+        fetched = client.get(f"/api/v1/catbench/{job['id']}", headers=_auth("api-tok"))
+        assert fetched.status_code == 200
+        body = fetched.json()
+        assert body["status"] == "completed"
+        assert body["result"]["wall_seconds"] == 42
+        assert body["result"]["provider"] == "colab"
+
+        sse = client.get(f"/api/v1/catbench/{job['id']}/events", headers=_auth("api-tok"))
+        assert sse.status_code == 200
+        assert "event: status" in sse.text
+        assert "Prompt 1/2 (SVG)" in sse.text
+        assert "python_png_b64" not in sse.text
+
+        # Store endpoint writes local mirror and attaches store_receipt.
+        svg_png = tmp_path / "svg.png"
+        Image.new("RGBA", (24, 24), (255, 0, 0, 255)).save(svg_png, "PNG")
+        stored = client.post(
+            f"/api/v1/catbench/{job['id']}/store",
+            headers=_auth("api-tok"),
+            json={
+                "svg_png_b64": base64.b64encode(svg_png.read_bytes()).decode("ascii"),
+                "dry_run": True,
+            },
+        )
+        assert stored.status_code == 200
+        assert stored.json()["ok"] is True
+        assert (tmp_path / "cb-mirror" / "manifest.json").is_file()
+
+        # When Colab is unavailable: provider=colab -> 503, provider=auto -> 409 without ack, 201 with ack.
+        colab_ok["eligible"] = False
+        assert client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen3-8B", "provider": "colab"},
+        ).status_code == 503
+        fb409 = client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen3-8B", "provider": "auto"},
+        )
+        assert fb409.status_code == 409
+        assert "ack_runpod_spend" in fb409.json()["detail"]
+
+        # Hold active run to test global lease 409 and /catbench/{id}/stop.
+        stop_mode["hold"] = True
+        active = client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen3-8B", "provider": "auto", "ack_runpod_spend": True, "requester_id": "u-2"},
+        )
+        assert active.status_code == 201
+        active_id = active.json()["id"]
+        assert active.json()["provider_selected"] == "runpod"
+
+        dup = client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen3-4B", "provider": "runpod"},
+        )
+        assert dup.status_code == 409
+        assert "already active" in dup.json()["detail"]
+
+        stopped = client.post(
+            f"/api/v1/catbench/{active_id}/stop",
+            headers=_auth("api-tok"),
+            json={"stopped_by": "u-2", "reason": "user stop"},
+        )
+        assert stopped.status_code == 200
+        assert stopped.json()["job"]["status"] == "stopped"
+        hold_stop.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+        # Global lease released after stop.
+        assert app.state.db.acquire_lease("catbench:global", "probe", "catbench", 30.0) is True
+
+
+def test_retry_handles_corrupted_min_vram_and_alignment_fixes(monkeypatch):
+    monkeypatch.setenv("DEFAULT_PROVIDER", "runpod")
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+    )
+    with TestClient(app) as client:
+        # DEFAULT_PROVIDER env var honored in settings.
+        settings_resp = client.get("/api/v1/settings", headers=_auth("api-tok"))
+        assert settings_resp.status_code == 200
+        assert settings_resp.json()["default_provider"] == "runpod"
+
+        # head_bits=1 and mtp_bits=16.0 accepted by schema.
+        j = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "head_bits": 1,
+                "vision_bits": 1,
+                "mtp_bits": 16.0,
+            },
+        )
+        assert j.status_code == 201
+        job_id = j.json()["id"]
+
+        # Corrupt min_vram and gpu_count in DB directly to verify defensive fallback on retry.
+        app.state.db.update_job(
+            job_id,
+            status="failed",
+            error="network hiccup",
+            config={"variants": ["4.0"], "min_vram": "bad", "gpu_count": -3, "size_gb": 14.0},
+        )
+        retried = client.post(f"/api/v1/jobs/{job_id}/retry", headers=_auth("api-tok"))
+        assert retried.status_code == 201
+        assert retried.json()["quote"]["min_vram_gb"] >= 24
+        assert retried.json()["quote"]["gpu_count"] == 1
+
+        # Quote exposes conflicts key.
+        q = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "size_gb": 14.0, "provider": "runpod"},
+        )
+        assert q.status_code == 200
+        assert q.json()["conflicts"] == []
+
+        # GET /api/v1/jobs?stale=true defaults stale_older_than_s from settings.stale_pending_hours.
+        assert client.patch(
+            "/api/v1/settings",
+            headers=_auth("adm-tok"),
+            json={"stale_pending_hours": 1},
+        ).status_code == 200
+        old_job = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen2.5-3B", "variants": ["4.0"], "provider": "runpod"},
+        ).json()
+        with app.state.db.transaction() as conn:
+            conn.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (time.time() - 7200, old_job["id"]))
+        stale_list = client.get(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            params={"status": "pending_approval", "stale": "true"},
+        )
+        assert stale_list.status_code == 200
+        assert any(item["id"] == old_job["id"] for item in stale_list.json()["jobs"])
+

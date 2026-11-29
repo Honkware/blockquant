@@ -56,6 +56,12 @@ exit $rc
 """
 
 
+WORKLOAD_ENTRYPOINTS: dict[str, str] = {
+    "quant": "blockquant.runner.cli",
+    "catbench": "blockquant.runner.catbench",
+}
+
+
 @dataclass
 class JobRunSpec:
     job_id: str
@@ -71,9 +77,15 @@ class JobRunSpec:
     lease_renew_interval_s: float = 30.0
     ready_timeout_s: int = 600
     extra_env: dict[str, str] = field(default_factory=dict)
-    entrypoint_module: str = "blockquant.runner.cli"
+    entrypoint_module: str | None = None
     stage_runner: bool = True
     wrap_with_oom_runner: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.entrypoint_module:
+            self.entrypoint_module = WORKLOAD_ENTRYPOINTS.get(
+                self.workload, "blockquant.runner.cli"
+            )
 
 
 @dataclass
@@ -285,15 +297,17 @@ class RemoteJobRunner:
                 pythonpath = "/opt/blockquant"
 
             # Keep secrets inside the 0600 JSON config only, never in spawn_detached env or argv.
+            # CatBench executes untrusted model-written Python, so never inject RunPod API keys into it.
             payload_cfg = dict(spec.runner_config)
             payload_cfg.setdefault("job_id", spec.job_id)
-            if backend.name == "runpod" and not spec.keep_instance:
+            if backend.name == "runpod" and not spec.keep_instance and spec.workload != "catbench":
                 payload_cfg.setdefault("pod_id", handle.instance_id)
                 if getattr(backend, "api_key", None):
                     payload_cfg.setdefault("runpod_api_key", backend.api_key)
             else:
                 payload_cfg.pop("pod_id", None)
                 payload_cfg.pop("runpod_api_key", None)
+                payload_cfg.pop("backstop_seconds", None)
             if spec.keep_instance:
                 payload_cfg["keep_pod"] = True
 
@@ -305,7 +319,10 @@ class RemoteJobRunner:
             )
 
             remote_py = str(handle.metadata.get("remote_python") or "python")
-            inner_cmd = f"{shlex.quote(remote_py)} -X faulthandler -m {shlex.quote(spec.entrypoint_module)}"
+            entry_mod = spec.entrypoint_module or WORKLOAD_ENTRYPOINTS.get(
+                spec.workload, "blockquant.runner.cli"
+            )
+            inner_cmd = f"{shlex.quote(remote_py)} -X faulthandler -m {shlex.quote(entry_mod)}"
             if spec.wrap_with_oom_runner:
                 backend.upload_bytes(
                     handle,
@@ -328,6 +345,8 @@ class RemoteJobRunner:
             }
             for k, v in spec.extra_env.items():
                 run_env[str(k)] = str(v)
+            if spec.workload == "catbench":
+                run_env.pop("RUNPOD_API_KEY", None)
 
             pid = backend.spawn_detached(
                 handle,

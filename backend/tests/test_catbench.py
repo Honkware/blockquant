@@ -14,20 +14,17 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from blockquant.remote import catbench as cb  # noqa: E402
+from blockquant import preflight as pf  # noqa: E402
+from blockquant.orchestrator import _diagnose_failure  # noqa: E402
+from blockquant.planner import quote_catbench  # noqa: E402
+from blockquant.runner import catbench as cb  # noqa: E402
+from blockquant.runner.config import RunnerPaths  # noqa: E402
 
-JOB = "scripts/run_catbench_job.py"
 QUANT_JOB = "scripts/run_runpod_job.py"
 
 
 def _load(src, want, ns):
-    """Exec just the named top-level defs/assigns of a script into ns.
-
-    Annotations are turned back into strings first. The scripts run on 3.11,
-    where `float | None` in a signature is fine, but lifting a def out of its
-    module leaves it evaluating that annotation under whatever interpreter the
-    tests happen to be on -- and on 3.9 that is a TypeError at import.
-    """
+    """Exec just the named top-level defs/assigns of a script into ns."""
     body = [n for n in ast.parse(open(src).read()).body
             if (isinstance(n, ast.FunctionDef) and n.name in want)
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in want)]
@@ -38,32 +35,31 @@ def _load(src, want, ns):
     return ns
 
 
-class _P:
-    """Stand-in for RunPodProvider: only the size lookup is ever called."""
-    gb = None
-
-    @staticmethod
-    def _base_download_gb(model_id, token=""):
-        return _P.gb
-
-
 @pytest.fixture(scope="module")
 def job():
-    """run_catbench_job.py's pure helpers, with the /quant imports stubbed."""
+    """Shared helpers for legacy image check tests."""
     import json
     import re
     from pathlib import Path
-    ns = {"RunPodProvider": _P, "json": json, "Path": Path, "re": re,
-          "_resolve_arch": lambda m, t, r="": ("ArchForCausalLM", True, True)}
+    ns = {"json": json, "Path": Path, "re": re}
     _load(QUANT_JOB, ("_FRAME", "_last_exception", "_GHCR_ACCEPT", "_image_missing"), ns)
-    _load(JOB, ("size_check", "DEFAULT_MAX_GB", "format_check", "failure_reason",
-                "_download_gb", "_weightless", "_branches", "WEIGHT_EXT"), ns)
     return ns
 
 
-@pytest.fixture(scope="module")
-def size_check(job):
-    return job["size_check"], _P
+@pytest.fixture
+def size_check():
+    box = {"gb": None}
+
+    def _check(model_id, token, max_gb, revision=""):
+        return pf.catbench_size_check(
+            model_id,
+            token,
+            max_gb,
+            revision,
+            weights_fn=lambda m, t, r: box["gb"],
+        )
+
+    return _check, box
 
 
 # Prompts are the benchmark; they must not drift
@@ -477,15 +473,15 @@ def _fake_hf_load(monkeypatch, from_pretrained):
 # The size cap, before any pod exists
 
 def test_size_check_passes_a_small_model(size_check):
-    check, provider = size_check
-    provider.gb = 16.0
+    check, box = size_check
+    box["gb"] = 16.0
     got = check("org/small", "", 64.0)
     assert got == {"ok": True, "gb": 16.0, "error": None}
 
 
 def test_size_check_rejects_over_one_h100(size_check):
-    check, provider = size_check
-    provider.gb = 140.0
+    check, box = size_check
+    box["gb"] = 140.0
     got = check("org/huge", "", 64.0)
     assert got["ok"] is False
     assert "140 GB" in got["error"]
@@ -493,114 +489,86 @@ def test_size_check_rejects_over_one_h100(size_check):
 
 
 def test_size_check_rejects_an_unmeasurable_model(size_check):
-    check, provider = size_check
-    provider.gb = None
+    check, box = size_check
+    box["gb"] = None
     got = check("org/gated", "", 64.0)
     assert got["ok"] is False
     assert "could not read the size" in got["error"]
 
 
-# The format cap, also before any pod exists
+# The format cap, also before any compute instance exists
 
-def _fmt(job, fmt, supported=True, arch="Qwen3ForCausalLM", weightless=False, branches=()):
-    job["repo_format"] = lambda m, t, r="": fmt
-    job["_resolve_arch"] = lambda m, t, r="": (arch, supported, True)
-    # Stubbed, not left to reach HuggingFace: format_check asks this first now.
-    job["_weightless"] = lambda m, t, r="": weightless
-    job["_branches"] = lambda m, t: list(branches)
-    return job["format_check"]("org/m", "")
-
-
-def test_plain_weights_pass(job):
-    assert _fmt(job, "") == {"ok": True, "format": "", "error": None}
+def _fmt(monkeypatch, fmt, supported=True, arch="Qwen3ForCausalLM", weightless=False, branches=()):
+    monkeypatch.setattr(pf, "catbench_repo_format", lambda m, t="", r="", **kw: fmt)
+    monkeypatch.setattr(pf, "_catbench_resolve_arch", lambda m, t="", r="", **kw: (arch, supported, True))
+    monkeypatch.setattr(pf, "catbench_weightless", lambda m, t="", r="", **kw: weightless)
+    monkeypatch.setattr(pf, "catbench_branches", lambda m, t="", **kw: list(branches))
+    return pf.catbench_format_check("org/m", "")
 
 
-def test_exl3_passes_on_a_supported_arch(job):
-    assert _fmt(job, "exl3")["ok"] is True
+def test_plain_weights_pass(monkeypatch):
+    assert _fmt(monkeypatch, "") == {"ok": True, "format": "", "error": None}
 
 
-def test_exl3_passes_on_a_linear_attn_arch(job):
-    # One image carries every arch now, so qwen3_5 is not special any more.
-    assert _fmt(job, "exl3", arch="Qwen3_5ForConditionalGeneration")["ok"] is True
+def test_exl3_passes_on_a_supported_arch(monkeypatch):
+    assert _fmt(monkeypatch, "exl3")["ok"] is True
 
 
-def test_exl3_of_an_arch_exllamav3_never_heard_of_is_rejected(job):
-    got = _fmt(job, "exl3", supported=False, arch="MadeUpForCausalLM")
+def test_exl3_passes_on_a_linear_attn_arch(monkeypatch):
+    assert _fmt(monkeypatch, "exl3", arch="Qwen3_5ForConditionalGeneration")["ok"] is True
+
+
+def test_exl3_of_an_arch_exllamav3_never_heard_of_is_rejected(monkeypatch):
+    got = _fmt(monkeypatch, "exl3", supported=False, arch="MadeUpForCausalLM")
     assert got["ok"] is False
     assert "MadeUpForCausalLM" in got["error"]
 
 
 @pytest.mark.parametrize("fmt", ["gguf", "awq", "gptq", "compressed-tensors"])
-def test_a_format_with_no_loader_is_rejected_by_name(job, fmt):
-    got = _fmt(job, fmt)
+def test_a_format_with_no_loader_is_rejected_by_name(monkeypatch, fmt):
+    got = _fmt(monkeypatch, fmt)
     assert got["ok"] is False
     assert fmt.upper() in got["error"]
 
 
-def test_a_repo_whose_weights_live_on_branches_is_rejected_with_the_branch_list(job):
-    """turboderp publishes one quant per branch and leaves a README on main.
-
-    Sizing measures that README as 3 KB rather than as nothing, so the size
-    gate calls it small enough to fit and the pod dies at load having cost a
-    boot. Catching it needs the file list, not a byte count.
-    """
-    got = _fmt(job, "", weightless=True, branches=["4.00bpw", "6.00bpw"])
+def test_a_repo_whose_weights_live_on_branches_is_rejected_with_the_branch_list(monkeypatch):
+    got = _fmt(monkeypatch, "", weightless=True, branches=["4.00bpw", "6.00bpw"])
     assert got["ok"] is False
     assert "no weight files" in got["error"]
     assert "4.00bpw" in got["error"] and "6.00bpw" in got["error"]
 
 
-def test_a_weightless_repo_with_no_branches_still_says_so(job):
-    got = _fmt(job, "", weightless=True)
+def test_a_weightless_repo_with_no_branches_still_says_so(monkeypatch):
+    got = _fmt(monkeypatch, "", weightless=True)
     assert got["ok"] is False
     assert "branches" not in got["error"]
 
 
-# What a failed run actually says
+# Failure diagnosis on remote runner logs
 
-class _Log:
-    def __init__(self, text):
-        self.text = text
-
-    def get_progress(self, instance_id, lines=15, raw=False):
-        return self.text
-
-
-# The Ornith-9B run: transformers refusing an EXL3 quant, reported as "failed".
 EXL3_TAIL = (
     "[progress] loading weights (exl3)\n"
     "Traceback (most recent call last):\n"
-    '  File "/root/catbench.py", line 403, in main\n'
+    '  File "/content/bq/bq-pkg/blockquant/runner/catbench.py", line 403, in run_catbench\n'
     "    runner = load_model(fmt)\n"
     "ValueError: Unknown quantization type, got exl3 - supported types are: ['awq']\n"
     "[joberror] ValueError: Unknown quantization type, got exl3\n"
 )
 
 
-def test_a_crash_reports_the_exception_not_the_word_failed(job):
-    got = job["failure_reason"](_Log(EXL3_TAIL), "pod-1", "failed")
+def test_a_crash_reports_the_exception_not_the_word_failed():
+    got = _diagnose_failure(EXL3_TAIL.splitlines())
     assert "Unknown quantization type" in got
     assert got != "failed"
 
 
-def test_a_crash_with_no_traceback_falls_back_to_the_pods_own_error(job):
-    got = job["failure_reason"](_Log("[progress] loading weights\n[joberror] the pod ran dry\n"),
-                                "pod-1", "failed")
-    assert got == "the pod ran dry"
+def test_a_crash_with_no_traceback_falls_back_to_the_pods_own_error():
+    got = _diagnose_failure(["[progress] loading weights", "[joberror] the pod ran dry"])
+    assert "the pod ran dry" in got
 
 
-def test_a_watchdog_outcome_names_the_watchdog(job):
-    got = job["failure_reason"](_Log("[download] 41% complete\n"), "pod-1", "stalled")
-    assert "stalled" in got
-    assert "41%" in got
-
-
-def test_an_unreadable_log_still_says_something(job):
-    class _Dead:
-        def get_progress(self, *a, **k):
-            raise OSError("ssh gone")
-
-    assert job["failure_reason"](_Dead(), "pod-1", "failed")
+def test_an_empty_log_still_reports_a_reason():
+    assert _diagnose_failure([])
 
 
 # A pin that was never pushed, caught before the first card
@@ -673,3 +641,169 @@ def test_a_fence_the_model_never_closed_is_still_recovered():
     truncated = "Sure!\n\n```python\nimport matplotlib.pyplot as plt\nfig, ax = plt.subplots()\n"
     got = cb.extract_python(truncated)
     assert got and got.startswith("import matplotlib.pyplot as plt")
+
+
+def test_portable_catbench_runner_env_paths_events_ordering_and_token_scrub(tmp_path, monkeypatch):
+    work_root = tmp_path / "colab-work"
+    cfg_path = tmp_path / "bq-config.json"
+    result_path = tmp_path / "bq-result.json"
+    events_path = tmp_path / "bq-events.jsonl"
+    cfg_path.write_text(
+        json.dumps({
+            "model_id": "Qwen/Qwen3-8B",
+            "revision": "main",
+            "hf_token": "hf_secret_should_be_scrubbed",
+            "runpod_api_key": "rpa_should_never_survive",
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("BQ_WORK_ROOT", str(work_root))
+    monkeypatch.setenv("BQ_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("BQ_RESULT_PATH", str(result_path))
+    monkeypatch.setenv("BQ_EVENTS_PATH", str(events_path))
+    monkeypatch.setenv("BQ_PROVIDER", "colab")
+    monkeypatch.setenv("HF_TOKEN", "hf_secret_should_be_scrubbed")
+    monkeypatch.setenv("RUNPOD_API_KEY", "rpa_env_secret")
+
+    observed = {"env_at_load": None, "result_exists_at_done": None, "download_dir": None}
+
+    def _fake_download(model_id, token, revision="", *, model_dir=None):
+        assert token == "hf_secret_should_be_scrubbed"
+        observed["download_dir"] = Path(model_dir)
+        Path(model_dir).mkdir(parents=True, exist_ok=True)
+        (Path(model_dir) / "config.json").write_text('{"architectures": ["Qwen3ForCausalLM"]}', encoding="utf-8")
+        return Path(model_dir)
+
+    class _FakeModel:
+        loader = "transformers"
+        engine = "4.57.0"
+
+        def generate(self, prompt, max_new_tokens):
+            if "SVG" in prompt:
+                return "<svg viewBox='0 0 10 10'><circle r='4'/></svg>", ""
+            return "```python\nimport matplotlib.pyplot as plt\nplt.plot([0, 1])\n```", ""
+
+        def unload(self):
+            pass
+
+    def _fake_load(fmt, *, model_dir=None):
+        observed["env_at_load"] = {
+            "HF_TOKEN": __import__("os").environ.get("HF_TOKEN"),
+            "RUNPOD_API_KEY": __import__("os").environ.get("RUNPOD_API_KEY"),
+        }
+        return _FakeModel()
+
+    orig_emit_event = cb.emit_event
+
+    def _spy_emit_event(kind, stage, **kw):
+        if kind == "complete" and stage == "done":
+            observed["result_exists_at_done"] = result_path.is_file() and result_path.stat().st_size > 0
+        return orig_emit_event(kind, stage, **kw)
+
+    monkeypatch.setattr(cb, "_ensure_matplotlib", lambda: None)
+    monkeypatch.setattr(cb, "download", _fake_download)
+    monkeypatch.setattr(cb, "load_model", _fake_load)
+    monkeypatch.setattr(cb, "run_untrusted_python", lambda code, mode="ours": (b"\x89PNG\r\n\x1a\nfake", None))
+    monkeypatch.setattr(cb, "emit_event", _spy_emit_event)
+
+    rc = cb.main([])
+    assert rc == 0
+    assert not cfg_path.exists()
+    assert observed["download_dir"] == work_root / "cb-model"
+    assert observed["env_at_load"] == {"HF_TOKEN": None, "RUNPOD_API_KEY": None}
+    assert observed["result_exists_at_done"] is True
+
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["status"] == "complete"
+    assert result["model_id"] == "Qwen/Qwen3-8B"
+    assert result["svg"].startswith("<svg")
+    assert result["python_png_b64"]
+    assert result["upstream_render_ok"] is True
+
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    stages = [e["stage"] for e in events]
+    assert stages == ["init", "download", "download", "load", "load", "generate", "generate", "render", "done"]
+    assert events[-1]["kind"] == "complete"
+    assert not (work_root / "cb-model").exists()
+
+
+def test_ensure_matplotlib_prefers_uv_pip_and_falls_back_to_pip(monkeypatch):
+    import builtins
+    import types
+
+    real_import = builtins.__import__
+
+    def _block_mpl(name, *args, **kwargs):
+        if name == "matplotlib":
+            raise ImportError("no matplotlib")
+        return real_import(name, *args, **kwargs)
+
+    calls = []
+
+    def _fake_run(cmd, **kw):
+        calls.append(cmd)
+        return types.SimpleNamespace(returncode=0 if cmd[0] == "/usr/bin/uv" else 0)
+
+    monkeypatch.setattr(builtins, "__import__", _block_mpl)
+    monkeypatch.setattr(cb, "_find_uv", lambda: "/usr/bin/uv")
+    monkeypatch.setattr(cb.subprocess, "run", _fake_run)
+    cb._ensure_matplotlib()
+    assert calls == [["/usr/bin/uv", "pip", "install", "--python", sys.executable, "--no-cache-dir", "-q", "matplotlib"]]
+
+    calls.clear()
+    monkeypatch.setattr(cb, "_find_uv", lambda: None)
+    cb._ensure_matplotlib()
+    assert calls == [[sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "matplotlib"]]
+
+
+def test_remote_catbench_compat_shim_reexports_runner():
+    from blockquant.remote import catbench as remote_cb
+
+    assert remote_cb.PROMPT_SVG == cb.PROMPT_SVG
+    assert remote_cb.run_catbench is cb.run_catbench
+    assert remote_cb.run_untrusted_python is cb.run_untrusted_python
+
+
+def test_quote_catbench_colab_and_runpod_cheapest_first():
+    gpus = [
+        {"id": "NVIDIA H100 80GB HBM3", "displayName": "H100", "memoryInGb": 80, "securePrice": 2.49, "communityPrice": 2.19, "lowestPrice": {"stockStatus": "High"}},
+        {"id": "NVIDIA GeForce RTX 4090", "displayName": "RTX 4090", "memoryInGb": 24, "securePrice": 0.69, "communityPrice": 0.59, "lowestPrice": {"stockStatus": "High"}},
+        {"id": "NVIDIA RTX A6000", "displayName": "RTX A6000", "memoryInGb": 48, "securePrice": 0.89, "communityPrice": 0.79, "lowestPrice": {"stockStatus": "High"}},
+    ]
+
+    q_colab = quote_catbench(
+        model_id="Qwen/Qwen3-8B",
+        size_gb=16.0,
+        provider="auto",
+        runpod_gpus=gpus,
+        colab_eligibility_fn=lambda **kw: {"eligible": True, "gpu_type": "NVIDIA L4", "gpu_name": "L4", "colab_tier": "L4", "vram_gb": 24, "min_vram_gb": 24, "min_disk_gb": 62, "min_ram_gb": 20},
+    )
+    assert q_colab["provider_selected"] == "colab"
+    assert q_colab["fallback_to_runpod"] is False
+    assert q_colab["requires_runpod_spend_ack"] is False
+    assert q_colab["low_usd"] == 0.0
+
+    q_fallback = quote_catbench(
+        model_id="Qwen/Qwen3-8B",
+        size_gb=16.0,
+        provider="auto",
+        runpod_gpus=gpus,
+        colab_eligibility_fn=lambda **kw: {"eligible": False, "reason": "No Colab accounts configured"},
+    )
+    assert q_fallback["provider_selected"] == "runpod"
+    assert q_fallback["fallback_to_runpod"] is True
+    assert q_fallback["requires_runpod_spend_ack"] is True
+    assert q_fallback["gpu_type"] == "NVIDIA GeForce RTX 4090"
+    assert q_fallback["cloud_type"] == "COMMUNITY"
+
+    q_big = quote_catbench(
+        model_id="Qwen/Qwen3-32B",
+        size_gb=36.0,
+        provider="runpod",
+        runpod_gpus=gpus,
+    )
+    assert q_big["min_vram_gb"] == 44
+    assert q_big["gpu_type"] == "NVIDIA RTX A6000"
+    assert q_big["requires_runpod_spend_ack"] is False
+
