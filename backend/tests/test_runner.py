@@ -18,6 +18,7 @@ from blockquant.remote import quant as remote_quant_shim  # noqa: E402
 from blockquant.runner import cli as runner_cli  # noqa: E402
 from blockquant.runner import config as runner_config  # noqa: E402
 from blockquant.runner import hub as runner_hub  # noqa: E402
+from blockquant.runner import load_job_config as pkg_load_job_config  # noqa: E402
 from blockquant.runner.config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
     DEFAULT_PROVIDER,
@@ -27,6 +28,7 @@ from blockquant.runner.config import (  # noqa: E402
     RunnerPaths,
     _finish,
     emit_event,
+    load_job_config,
 )
 
 
@@ -83,6 +85,35 @@ def test_runner_config_load_and_unlink(tmp_path):
     assert not cfg_path.exists()
     assert loaded.model_id == "Qwen/Qwen2.5-7B-Instruct"
     assert loaded.variants == ["4.0", "5.0"]
+
+
+def test_load_job_config_helper_unlinks_and_honors_env(tmp_path, monkeypatch):
+    assert pkg_load_job_config is load_job_config
+
+    explicit_path = tmp_path / "explicit-config.json"
+    explicit_path.write_text(
+        json.dumps({"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"]}),
+        encoding="utf-8",
+    )
+    kept = load_job_config(explicit_path, unlink=False)
+    assert explicit_path.exists()
+    assert kept.model_id == "Qwen/Qwen2.5-7B-Instruct"
+
+    loaded = load_job_config(explicit_path)
+    assert not explicit_path.exists()
+    assert loaded.model_id == "Qwen/Qwen2.5-7B-Instruct"
+    assert loaded.variants == ["4.0"]
+
+    env_path = tmp_path / "env-config.json"
+    env_path.write_text(
+        json.dumps({"model_id": "google/gemma-3-12b-it", "variants": ["5.0"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BQ_CONFIG_PATH", str(env_path))
+    env_loaded = load_job_config()
+    assert not env_path.exists()
+    assert env_loaded.model_id == "google/gemma-3-12b-it"
+    assert env_loaded.variants == ["5.0"]
 
 
 def test_emit_event_writes_thread_safe_jsonl_and_noops_without_path(tmp_path, monkeypatch):
