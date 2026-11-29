@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +170,7 @@ class RemoteJobRunner:
     def __init__(
         self,
         *,
+        backend: ComputeBackend | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_handle: Callable[[InstanceHandle], None] | None = None,
         on_lease_renew: Callable[[], None] | None = None,
@@ -179,6 +180,7 @@ class RemoteJobRunner:
         _wall: Callable[[], float] = time.time,
         _sleep: Callable[[float], None] | None = None,
     ) -> None:
+        self._backend = backend
         self._on_event = on_event
         self._on_handle = on_handle
         self._on_lease_renew = on_lease_renew
@@ -222,7 +224,41 @@ class RemoteJobRunner:
         ev.update(extra)
         return ev
 
-    def run(self, backend: ComputeBackend, spec: JobRunSpec) -> RunOutcome:
+    def run(
+        self,
+        backend: ComputeBackend | None = None,
+        spec: JobRunSpec | ComputeSpec | None = None,
+        *,
+        job_config: dict[str, Any] | None = None,
+        poll_interval_s: float | None = None,
+        heartbeat_interval_s: float | None = None,
+    ) -> RunOutcome:
+        resolved_backend = backend if backend is not None else self._backend
+        if resolved_backend is None:
+            raise TypeError("backend must be provided to RemoteJobRunner.__init__ or run()")
+        if spec is None:
+            raise TypeError("spec is required")
+        if isinstance(spec, ComputeSpec):
+            cfg = dict(job_config or {})
+            workload = str(cfg.get("kind") or cfg.get("workload") or "quant")
+            spec = JobRunSpec(
+                job_id=spec.job_id,
+                run_id=spec.run_id,
+                workload=workload,
+                compute=spec,
+                runner_config=cfg,
+                poll_interval_s=poll_interval_s if poll_interval_s is not None else 10.0,
+                heartbeat_interval_s=heartbeat_interval_s if heartbeat_interval_s is not None else 60.0,
+            )
+        elif poll_interval_s is not None or heartbeat_interval_s is not None:
+            updates: dict[str, Any] = {}
+            if poll_interval_s is not None:
+                updates["poll_interval_s"] = poll_interval_s
+            if heartbeat_interval_s is not None:
+                updates["heartbeat_interval_s"] = heartbeat_interval_s
+            spec = replace(spec, **updates)
+        backend = resolved_backend
+
         if self._cancelled():
             self._emit(self._lifecycle_event("cancelled", "Cancelled before provisioning"))
             return RunOutcome(status="cancelled")

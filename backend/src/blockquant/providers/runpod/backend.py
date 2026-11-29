@@ -111,6 +111,8 @@ class RunPodBackend(ComputeBackend):
         api_key: str = "",
         *,
         ssh_key_path: str | Path = "",
+        rest_url: str | None = None,
+        graphql_url: str | None = None,
         default_image: str = "",
         default_volume_gb: int = 10,
         default_container_disk_gb: int = 150,
@@ -129,7 +131,22 @@ class RunPodBackend(ComputeBackend):
         if not resolved_key:
             raise ValueError("RunPod API key required (pass api_key or set RUNPOD_API_KEY)")
         self.api_key = resolved_key
-        self._ssh_key_path = Path(ssh_key_path) if ssh_key_path else self.DEFAULT_SSH_KEY
+
+        base_url = (os.environ.get("RUNPOD_API_BASE_URL") or "").strip().rstrip("/")
+        self.rest_url = (
+            (rest_url or "").strip()
+            or (os.environ.get("RUNPOD_REST_URL") or "").strip()
+            or (f"{base_url}/v1" if base_url else REST_BASE_URL)
+        ).rstrip("/")
+        self.graphql_url = (
+            (graphql_url or "").strip()
+            or (os.environ.get("RUNPOD_GRAPHQL_URL") or "").strip()
+            or (f"{base_url}/graphql" if base_url else GRAPHQL_URL)
+        ).rstrip("/")
+
+        raw_ssh = str(ssh_key_path).strip() if ssh_key_path else os.environ.get("RUNPOD_SSH_KEY_PATH", "").strip()
+        self._ssh_key_explicit = bool(raw_ssh)
+        self._ssh_key_path = Path(raw_ssh) if raw_ssh else self.DEFAULT_SSH_KEY
         self._pubkey: str | None = None
         self._key_lock = threading.Lock()
 
@@ -219,7 +236,7 @@ class RunPodBackend(ComputeBackend):
         for attempt in range(retries):
             try:
                 resp = self._http.post(
-                    GRAPHQL_URL,
+                    self.graphql_url,
                     json=payload,
                     headers=self._auth_headers(),
                 )
@@ -316,7 +333,9 @@ class RunPodBackend(ComputeBackend):
     def provision(self, spec: ComputeSpec) -> InstanceHandle:
         if spec.gpu_count < 1:
             raise ValueError(f"gpu_count must be >= 1, got {spec.gpu_count}")
-        _, pubkey = self._ensure_ssh_key()
+        pubkey: str | None = None
+        if self._ssh_key_explicit or self._ssh_key_path.is_file():
+            _, pubkey = self._ensure_ssh_key()
 
         gpu_type_ids = list(spec.metadata.get("gpu_type_ids") or [])
         if not gpu_type_ids:
@@ -369,7 +388,9 @@ class RunPodBackend(ComputeBackend):
             cloud_primary_gpu = eligible_gpu_ids[0]
             rate, vram_gb = rates_by_gpu[cloud_primary_gpu]
 
-            env_map = {"PUBLIC_KEY": pubkey, **{str(k): str(v) for k, v in spec.env.items()}}
+            env_map = {str(k): str(v) for k, v in spec.env.items()}
+            if pubkey is not None:
+                env_map = {"PUBLIC_KEY": pubkey, **env_map}
             payload: dict[str, Any] = {
                 "name": pod_name,
                 "imageName": image,
@@ -390,7 +411,7 @@ class RunPodBackend(ComputeBackend):
 
             try:
                 resp = self._http.post(
-                    f"{REST_BASE_URL}/pods",
+                    f"{self.rest_url}/pods",
                     json=payload,
                     headers=self._auth_headers(),
                 )
@@ -444,7 +465,7 @@ class RunPodBackend(ComputeBackend):
         for attempt in range(retries):
             try:
                 resp = self._http.get(
-                    f"{REST_BASE_URL}/pods/{pod_id}",
+                    f"{self.rest_url}/pods/{pod_id}",
                     headers=self._auth_headers(),
                 )
                 if resp.status_code == 404:
@@ -958,7 +979,7 @@ class RunPodBackend(ComputeBackend):
         for attempt in range(max(1, retries)):
             try:
                 resp = self._http.delete(
-                    f"{REST_BASE_URL}/pods/{pod_id}",
+                    f"{self.rest_url}/pods/{pod_id}",
                     headers=self._auth_headers(),
                 )
                 if resp.status_code == 404:
@@ -985,7 +1006,7 @@ class RunPodBackend(ComputeBackend):
                 pass
             try:
                 resp = self._http.delete(
-                    f"{REST_BASE_URL}/pods/{pod_id}",
+                    f"{self.rest_url}/pods/{pod_id}",
                     headers=self._auth_headers(),
                 )
                 if resp.status_code == 404:

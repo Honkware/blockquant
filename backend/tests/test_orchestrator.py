@@ -467,4 +467,34 @@ def test_catbench_workload_routes_to_catbench_runner_without_runpod_key():
     assert "rpa_must_never_enter_catbench" not in json.dumps(uploaded_cfg)
 
 
+def test_bound_backend_runs_compute_spec_and_cleans_up_on_spawn_error():
+    events: list[dict] = []
+    backend = FakeBackend()
+    backend.event_chunks = [
+        '{"kind":"progress","stage":"convert","pct":50}\n'
+        '{"kind":"done","stage":"done","pct":100}\n'
+    ]
+    backend.files["/quant/bq-result.json"] = b'{"status":"complete","variants":["4.0"]}'
 
+    runner = RemoteJobRunner(backend=backend, on_event=events.append, _sleep=lambda _: None)
+    spec = ComputeSpec(job_id="j-bound", run_id="r-bound", gpu_count=1, min_vram_gb=24)
+    out = runner.run(
+        spec=spec,
+        job_config={"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "kind": "quant"},
+        poll_interval_s=0.01,
+        heartbeat_interval_s=0.05,
+    )
+    assert out.status == "complete"
+    assert len(backend.terminated) == 1
+    assert any(ev.get("stage") == "convert" for ev in events)
+
+    failing_backend = FakeBackend()
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("spawn exploded")
+
+    failing_backend.spawn_detached = _boom
+    failing_runner = RemoteJobRunner(backend=failing_backend, _sleep=lambda _: None)
+    with pytest.raises(RuntimeError, match="spawn exploded"):
+        failing_runner.run(spec=spec, job_config={"kind": "quant"}, poll_interval_s=0.01)
+    assert len(failing_backend.terminated) == 1
