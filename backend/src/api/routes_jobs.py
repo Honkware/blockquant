@@ -226,6 +226,34 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     size_gb = _safe_positive_float(payload.size_gb)
     if size_gb <= 0.0 and isinstance(payload.quote, dict):
         size_gb = _safe_positive_float(payload.quote.get("size_gb"))
+    params_b = payload.params_b
+    is_moe = bool(payload.is_moe)
+    vocab_size = None
+    if size_gb <= 0.0 and params_b is None:
+        pf_fn = request.app.state.preflight_fn
+        if pf_fn is None and (os.environ.get("HF_ENDPOINT") or os.environ.get("HF_TOKEN")):
+            pf_fn = preflight_model
+        if pf_fn is not None:
+            try:
+                pf = pf_fn(
+                    payload.model_id,
+                    subfolder=payload.subfolder,
+                    hf_token=os.environ.get("HF_TOKEN", ""),
+                    hf_org=payload.hf_org or os.environ.get("HF_ORG", ""),
+                    variants=list(payload.variants),
+                    sc=payload.sc,
+                )
+                if isinstance(pf, dict):
+                    pf_size = _safe_positive_float(pf.get("size_gb"))
+                    if pf_size > 0.0:
+                        size_gb = pf_size
+                    if pf.get("params_b") is not None:
+                        params_b = pf.get("params_b")
+                    if "is_moe" in pf and "is_moe" not in payload.model_fields_set:
+                        is_moe = bool(pf.get("is_moe"))
+                    vocab_size = pf.get("vocab_size")
+            except Exception:
+                pass
 
     gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
     qfn = request.app.state.quote_fn or quote_job
@@ -234,8 +262,8 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         model_id=payload.model_id,
         variants=list(payload.variants),
         size_gb=size_gb,
-        params_b=payload.params_b,
-        is_moe=payload.is_moe,
+        params_b=params_b,
+        is_moe=is_moe,
         sc=payload.sc,
         sc_lite=payload.sc_lite,
         gpu_count=payload.gpu_count,
@@ -247,6 +275,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         runpod_balance=balance,
         colab_eligibility_fn=request.app.state.colab_eligibility_fn,
         already_uploaded=list(payload.already_uploaded),
+        vocab_size=vocab_size,
     )
 
     if payload.provider == "colab":
@@ -292,7 +321,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             variants_to_run = list(payload.variants)
 
         resolved_codebook = (
-            default_codebook_for_model(bool(payload.is_moe))
+            default_codebook_for_model(is_moe)
             if payload.codebook == "auto"
             else payload.codebook
         )
@@ -320,8 +349,8 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "min_vram": payload.min_vram,
             "min_ram_gb": quote.get("min_ram_gb"),
             "size_gb": size_gb,
-            "params_b": payload.params_b,
-            "is_moe": payload.is_moe,
+            "params_b": params_b,
+            "is_moe": is_moe,
             "kl_eval": settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval,
             "kl_rows": payload.kl_rows,
             "backfill_kl": payload.backfill_kl,

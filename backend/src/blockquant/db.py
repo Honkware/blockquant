@@ -340,6 +340,10 @@ class Database:
         d["quote"] = _loads(d.pop("quote_json"), None)
         d["result"] = _loads(d.pop("result_json"), None)
         d["metadata"] = _loads(d.pop("metadata_json"), {})
+        quote = d["quote"] if isinstance(d["quote"], dict) else {}
+        d["fallback_to_runpod"] = bool(quote.get("fallback_to_runpod", False))
+        d["fallback_reason"] = quote.get("fallback_reason")
+        d["requires_runpod_spend_ack"] = bool(quote.get("requires_runpod_spend_ack", False))
         return d
 
     @staticmethod
