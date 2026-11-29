@@ -97,6 +97,32 @@ describe('controlPlane HTTP client', () => {
     }
     expect(new ControlPlaneError(409, 'busy')).toBeInstanceOf(Error);
   });
+
+  it('does not fall back to admin token on non-admin getHealth when API token is unset', async () => {
+    const calls = [];
+    const fetchMock = vi.fn(async (url, init) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify({ status: 'ok' }),
+      };
+    });
+
+    const cp = createControlPlaneClient({
+      baseUrl: 'http://api.local:8000',
+      apiToken: '',
+      adminToken: 'secret-admin-only',
+      fetch: fetchMock,
+    });
+
+    await cp.getHealth({ admin: false });
+    await cp.getHealth({ admin: true });
+
+    expect(calls[0].init.headers.Authorization).toBeUndefined();
+    expect(calls[1].init.headers.Authorization).toBe('Bearer secret-admin-only');
+  });
 });
 
 describe('controlPlane SSE subscriber', () => {
@@ -169,6 +195,58 @@ describe('controlPlane SSE subscriber', () => {
     expect(activeStreamCount()).toBe(1);
     closeAllStreams();
     await sub.done;
+    expect(activeStreamCount()).toBe(0);
+  });
+
+  it('discards incomplete trailing SSE frames at EOF and replays from the last complete event ID', async () => {
+    const seenHeaders = [];
+    let attempt = 0;
+
+    const fetchMock = vi.fn(async (_url, init) => {
+      seenHeaders.push({ ...init.headers });
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          ok: true,
+          status: 200,
+          body: sseStream([
+            'id: 1\nevent: progress\ndata: {"id":1,"kind":"progress","stage":"download","payload":{"pct":25}}\n\n',
+            'id: 2\nevent: progress\ndata: {"id":2,"kind":"progress","stage":"quant',
+          ]),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        body: sseStream([
+          'id: 2\nevent: progress\ndata: {"id":2,"kind":"progress","stage":"quantize","payload":{"pct":50}}\n\n',
+          'id: 3\nevent: status\ndata: {"id":3,"kind":"status","stage":"done","payload":{"status":"completed"}}\n\n',
+        ]),
+      };
+    });
+
+    const cp = createControlPlaneClient({
+      baseUrl: 'http://api.local:8000',
+      apiToken: 'tok-api',
+      fetch: fetchMock,
+    });
+
+    const events = [];
+    const sub = cp.subscribeJobEvents('job-eof-1', {
+      reconnectBaseMs: 5,
+      reconnectMaxMs: 10,
+      onEvent: (ev) => events.push(ev),
+    });
+    await sub.done;
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(seenHeaders[0]['Last-Event-ID']).toBeUndefined();
+    expect(seenHeaders[1]['Last-Event-ID']).toBe('1');
+    expect(events).toHaveLength(3);
+    expect(events.every((e) => e.raw === undefined)).toBe(true);
+    expect(events.map((e) => e.id)).toEqual([1, 2, 3]);
+    expect(events[1]).toMatchObject({ id: 2, stage: 'quantize' });
+    expect(events[2]).toMatchObject({ id: 3, payload: { status: 'completed' } });
     expect(activeStreamCount()).toBe(0);
   });
 });

@@ -441,8 +441,13 @@ export async function handleCatbench(interaction) {
 
   const finalJob = await controlPlane
     .getCatbenchJob(job.id)
-    .catch(() => ({ ...job, status: terminalStatus || 'failed' }));
+    .catch(() => ({ ...job, status: terminalStatus || job.status || 'running' }));
   const status = finalJob.status || terminalStatus;
+
+  if (!controlPlane.TERMINAL_STATUSES.includes(status)) {
+    log.warn(`CatBench SSE stream closed for non-terminal job ${job.id} (status=${status}); preserving progress UI`);
+    return;
+  }
 
   if (status === 'stopped' || status === 'cancelled') {
     return deliver(interaction, replyMsg, `${modelId} stopped`, {

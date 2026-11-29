@@ -971,8 +971,15 @@ export async function attachJobStream({ client, job, channel = null, onThread = 
   await sub.done;
   renderProgress.cancel();
 
-  const finalJob = await controlPlane.getJob(jobId).catch(() => ({ ...job, status: terminalStatus || 'failed' }));
+  const finalJob = await controlPlane
+    .getJob(jobId)
+    .catch(() => ({ ...job, status: terminalStatus || job.status || 'running' }));
   const finalStatus = finalJob.status || terminalStatus;
+
+  if (!controlPlane.TERMINAL_STATUSES.includes(finalStatus)) {
+    log.warn(`SSE stream closed for non-terminal job ${jobId} (status=${finalStatus}); preserving progress UI`);
+    return finalJob;
+  }
 
   // Strip Stop button from request card while preserving Open thread link.
   const cardMsgId = finalJob.metadata?.card_message_id ?? meta.card_message_id;
