@@ -146,8 +146,30 @@ def model_facts(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def estimate_params_b(cfg: dict[str, Any], size_gb: float) -> float | None:
-    """Estimate parameter count in billions from weight size and declared dtype."""
+_SUBFOLDER_DTYPE_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"(?i)(?:^|[^a-z0-9])(fp32|float32)(?:$|[^a-z0-9])"), 4),
+    (re.compile(r"(?i)(?:^|[^a-z0-9])(fp16|float16|bf16|bfloat16)(?:$|[^a-z0-9])"), 2),
+    (re.compile(r"(?i)(?:^|[^a-z0-9])(fp8|float8)(?:$|[^a-z0-9])"), 1),
+)
+_BPW_SUFFIX_RE = re.compile(r"(?i)\s*bpw$")
+
+
+def _infer_subfolder_dtype_bytes(subfolder: str) -> int | None:
+    if not subfolder:
+        return None
+    for pat, nbytes in _SUBFOLDER_DTYPE_PATTERNS:
+        if pat.search(subfolder):
+            return nbytes
+    return None
+
+
+def estimate_params_b(
+    cfg: dict[str, Any],
+    size_gb: float,
+    *,
+    subfolder: str = "",
+) -> float | None:
+    """Estimate parameter count in billions from weight size and declared or inferred dtype."""
     if not size_gb or size_gb <= 0:
         return None
     dtype = None
@@ -157,10 +179,22 @@ def estimate_params_b(cfg: dict[str, Any], size_gb: float) -> float | None:
             if isinstance(raw, str) and raw.strip():
                 dtype = raw.strip().lower()
                 break
-    nbytes = _DTYPE_BYTES.get(dtype or "")
-    if not nbytes:
-        return None
-    return round(float(size_gb) / nbytes, 1)
+    if dtype is not None:
+        nbytes = _DTYPE_BYTES.get(dtype)
+        if not nbytes:
+            return None
+        return round(float(size_gb) / nbytes, 1)
+
+    inferred = _infer_subfolder_dtype_bytes(subfolder)
+    if inferred is not None:
+        return round(float(size_gb) / inferred, 1)
+
+    has_quant_cfg = bool(cfg.get("quantization_config")) or (
+        isinstance(cfg.get("text_config"), dict) and bool(cfg["text_config"].get("quantization_config"))
+    )
+    if not has_quant_cfg:
+        return round(float(size_gb) / 2.0, 1)
+    return None
 
 
 def default_codebook_for_model(is_moe: bool | None) -> str:
@@ -542,7 +576,7 @@ def preflight_model(
     except Exception:
         size_gb = 0.0
 
-    params_b = estimate_params_b(cfg, size_gb)
+    params_b = estimate_params_b(cfg, size_gb, subfolder=sub)
     has_vision = facts["has_vision"]
     base_name = clean_id.split("/")[-1]
 
@@ -553,17 +587,21 @@ def preflight_model(
             existing_variants = list_existing_variants(owner, base_name, hf_token=hf_token, api=api)
         except Exception:
             existing_variants = []
-        if sc or variants:
-            max_bpw = max((float(v) for v in (variants or [])), default=_DONOR_FLOOR_BPW)
-            min_donor = max(_DONOR_FLOOR_BPW, max_bpw)
-            best_donor: tuple[float, str] | None = None
-            for item in existing_variants:
-                if item["sc"] or item["sc_lite"]:
-                    continue
-                bpw = float(item["variant"])
-                if bpw >= min_donor and (best_donor is None or bpw > best_donor[0]):
-                    best_donor = (bpw, item["repo_id"])
-            donor_repo = best_donor[1] if best_donor is not None else None
+        parsed_variants: list[float] = []
+        for v in variants or []:
+            cleaned = _BPW_SUFFIX_RE.sub("", str(v).strip()).strip()
+            if cleaned:
+                parsed_variants.append(float(cleaned))
+        max_bpw = max(parsed_variants, default=_DONOR_FLOOR_BPW)
+        min_donor = max(_DONOR_FLOOR_BPW, max_bpw)
+        best_donor: tuple[float, str] | None = None
+        for item in existing_variants:
+            if item["sc"] or item["sc_lite"]:
+                continue
+            bpw = float(item["variant"])
+            if bpw >= min_donor and (best_donor is None or bpw > best_donor[0]):
+                best_donor = (bpw, item["repo_id"])
+        donor_repo = best_donor[1] if best_donor is not None else None
 
     base_result.update(
         revision=rev,

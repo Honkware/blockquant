@@ -181,6 +181,8 @@ class CreateJobRequest(BaseModel):
             raise ValueError("sc requires head_bits to be specified")
         if self.kind == "quant":
             self.variants = expand_variants(self.variants, max_variants=MAX_VARIANTS)
+            if self.already_uploaded:
+                self.already_uploaded = expand_variants(self.already_uploaded, max_variants=MAX_VARIANTS * 2)
         elif isinstance(self.variants, str):
             self.variants = [v.strip() for v in self.variants.split(",") if v.strip()] or ["4.0"]
         return self

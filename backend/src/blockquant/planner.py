@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
@@ -65,8 +66,9 @@ def expand_variants(raw: str | list[str], *, max_variants: int = MAX_VARIANTS) -
     seen: set[float] = set()
     out: list[str] = []
     for tok in tokens:
+        cleaned = re.sub(r"(?i)\s*bpw$", "", tok.strip()).strip()
         try:
-            val = float(tok)
+            val = float(cleaned)
         except ValueError as exc:
             raise ValueError(f"Invalid bitrate variant: {tok!r}") from exc
         if not math.isfinite(val) or val < 1.0 or val > 8.0:
