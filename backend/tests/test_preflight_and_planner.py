@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import types
 from pathlib import Path
 
@@ -432,5 +433,234 @@ def test_evaluate_colab_eligibility_and_auto_router_caps():
         assert "cooling down" in res_cd["reason"]
     finally:
         db.close()
+
+
+def test_estimate_params_b_subfolder_hint_and_unquantized_fallback():
+    assert estimate_params_b({"architectures": ["Qwen2ForCausalLM"]}, 15.2, subfolder="fp16") == 7.6
+    assert estimate_params_b({"architectures": ["Qwen2ForCausalLM"]}, 30.4, subfolder="weights/fp32") == 7.6
+    assert estimate_params_b({"architectures": ["Qwen2ForCausalLM"]}, 7.6, subfolder="fp8") == 7.6
+    assert estimate_params_b({"architectures": ["Qwen2ForCausalLM"]}, 15.2) == 7.6
+    assert estimate_params_b({"architectures": ["Qwen2ForCausalLM"], "quantization_config": {"bits": 4}}, 4.0) is None
+    assert estimate_params_b({"architectures": ["Qwen2ForCausalLM"], "torch_dtype": "int3_custom"}, 15.2) is None
+
+
+def test_preflight_model_discovers_donor_without_sc_or_variants(tmp_path):
+    cfg = {"architectures": ["Qwen2ForCausalLM"], "num_hidden_layers": 28, "vocab_size": 152064}
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    class _FakeModel:
+        def __init__(self, repo_id: str) -> None:
+            self.id = repo_id
+
+    class _FakeApi:
+        def model_info(self, repo_id, revision=None, files_metadata=False):
+            return types.SimpleNamespace(
+                id=repo_id,
+                gated=False,
+                sha="rev123",
+                siblings=[types.SimpleNamespace(rfilename="config.json")],
+            )
+
+        def list_models(self, author="", search="", limit=1000):
+            return [_FakeModel("Honkware/Qwen2.5-7B-Instruct-exl3-6.0bpw")]
+
+    def _weights(repo_id, token, sub, rev):
+        return types.SimpleNamespace(sha="rev123"), ["model.safetensors"], 15_200_000_000
+
+    res = preflight_model(
+        "Qwen/Qwen2.5-7B-Instruct",
+        hf_org="Honkware",
+        api=_FakeApi(),
+        download_fn=lambda repo_id, filename, **kwargs: str(cfg_path),
+        weights_fn=_weights,
+    )
+    assert res["exists"] is True
+    assert res["params_b"] == 7.6
+    assert res["donor_repo"] == "Honkware/Qwen2.5-7B-Instruct-exl3-6.0bpw"
+
+    res_bpw = preflight_model(
+        "Qwen/Qwen2.5-7B-Instruct",
+        hf_org="Honkware",
+        variants=["4.0bpw"],
+        api=_FakeApi(),
+        download_fn=lambda repo_id, filename, **kwargs: str(cfg_path),
+        weights_fn=_weights,
+    )
+    assert res_bpw["donor_repo"] == "Honkware/Qwen2.5-7B-Instruct-exl3-6.0bpw"
+
+
+def test_expand_variants_and_schema_normalize_bpw_suffix():
+    from api.schemas import CreateJobRequest
+
+    assert expand_variants(["4.0bpw", "5.0 BPW", "4.0"]) == ["4.0", "5.0"]
+    assert expand_variants("3.5bpw, 4.5 bpw") == ["3.5", "4.5"]
+    for bad in ("bpw", "4.0bpwx", "abc", "9.0bpw"):
+        with pytest.raises(ValueError):
+            expand_variants([bad])
+
+    req = CreateJobRequest(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        variants=["4.0bpw", "5.0bpw"],
+        already_uploaded=["4.0bpw"],
+    )
+    assert req.variants == ["4.0", "5.0"]
+    assert req.already_uploaded == ["4.0"]
+
+
+def test_planner_donor_bpw_validation_and_explicit_max_price_per_hour():
+    from api.schemas import CreateJobRequest, QuoteRequest
+    from blockquant.planner import plan_pods
+
+    # Whitespace-only donor_bpw normalizes to None and uses DEFAULT_DONOR_BPW cleanly.
+    q_ws = QuoteRequest(model_id="Qwen/Qwen2.5-7B-Instruct", sc=True, donor_bpw="   ")
+    assert q_ws.donor_bpw is None
+    q_res = quote_job(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        variants=["4.0"],
+        size_gb=14.0,
+        sc=True,
+        donor_bpw="   ",
+        provider="runpod",
+    )
+    assert q_res["donor_bpw"] is None
+
+    for bad in ("not-a-number", "0.5", "9.5", "nan", "inf"):
+        with pytest.raises(ValueError):
+            QuoteRequest(model_id="Qwen/Qwen2.5-7B-Instruct", sc=True, donor_bpw=bad)
+        with pytest.raises(ValueError):
+            CreateJobRequest(model_id="Qwen/Qwen2.5-7B-Instruct", sc=True, head_bits=6, donor_bpw=bad)
+        with pytest.raises(ValueError):
+            quote_job(
+                model_id="Qwen/Qwen2.5-7B-Instruct",
+                variants=["4.0"],
+                size_gb=14.0,
+                sc=True,
+                donor_bpw=bad,
+                provider="runpod",
+            )
+
+    gpus = [
+        {
+            "id": "NVIDIA GeForce RTX 4090",
+            "displayName": "RTX 4090",
+            "memoryInGb": 24,
+            "communityPrice": 0.44,
+            "securePrice": 0.69,
+            "lowestPrice": {"stockStatus": "High"},
+        },
+        {
+            "id": "NVIDIA RTX A6000",
+            "displayName": "RTX A6000",
+            "memoryInGb": 48,
+            "communityPrice": 0.79,
+            "securePrice": 0.99,
+            "lowestPrice": {"stockStatus": "High"},
+        },
+    ]
+    strict_pods = plan_pods(gpus, size_gb=14.0, max_price_per_hour=0.50)
+    assert [p["gpu_type"] for p in strict_pods] == ["NVIDIA GeForce RTX 4090"]
+    assert all(p["hourly_usd"] <= 0.50 for p in strict_pods)
+
+    none_pods = plan_pods(gpus, size_gb=14.0, max_price_per_hour=0.20)
+    assert none_pods == []
+
+    q_capped = quote_job(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        variants=["4.0"],
+        size_gb=14.0,
+        provider="runpod",
+        runpod_gpus=gpus,
+        max_price_per_hour=0.50,
+    )
+    assert q_capped["hourly_usd"] == 0.44
+
+
+def test_standalone_scripts_load_dotenv_without_overriding_caller_env(tmp_path, monkeypatch):
+    import importlib.util
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    for name in (
+        "publish_quant.py",
+        "run_runpod_job.py",
+        "run_catbench_job.py",
+        "pod_watchdog.py",
+        "rescue_upload.py",
+        "remote_log_syncer.py",
+    ):
+        src = (scripts_dir / name).read_text(encoding="utf-8")
+        assert "override=True" not in src, f"{name} must not clobber caller env with override=True"
+
+    # Empirically verify publish_quant.py preserves pre-set HF_TOKEN / HF_ENDPOINT.
+    (tmp_path / ".env").write_text(
+        "HF_TOKEN=dotenv_leaked_token\nHF_ENDPOINT=http://127.0.0.1:1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HF_TOKEN", "caller_explicit_token")
+    monkeypatch.setenv("HF_ENDPOINT", "http://127.0.0.1:19999")
+
+    spec = importlib.util.spec_from_file_location("publish_quant_probe", scripts_dir / "publish_quant.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["publish_quant.py", "--out-dir", str(tmp_path / "missing"), "--repo-id", "Org/M", "--base-repo", "Org/Base"],
+    )
+    with pytest.raises(SystemExit):
+        mod.main()
+    assert os.environ["HF_TOKEN"] == "caller_explicit_token"
+    assert os.environ["HF_ENDPOINT"] == "http://127.0.0.1:19999"
+
+
+def test_preflight_model_and_schema_handle_variant_presets_and_invalid_entries(tmp_path):
+    from api.schemas import PreflightRequest, QuoteRequest
+
+    req = PreflightRequest(model_id="org/m1", hf_org="Honkware", variants=["ladder"])
+    assert req.variants == ["2.0", "2.5", "3.0", "3.5", "4.0", "5.0", "6.0"]
+
+    with pytest.raises(ValueError):
+        PreflightRequest(model_id="org/m1", variants=["not-a-number"])
+
+    for bad_size in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            QuoteRequest(model_id="org/m1", size_gb=bad_size)
+
+    cfg = {"architectures": ["Qwen2ForCausalLM"], "num_hidden_layers": 28, "vocab_size": 152064}
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    class _FakeModel:
+        def __init__(self, repo_id: str) -> None:
+            self.id = repo_id
+
+    class _FakeApi:
+        def model_info(self, repo_id, revision=None, files_metadata=False):
+            return types.SimpleNamespace(
+                id=repo_id,
+                gated=False,
+                sha="rev123",
+                siblings=[types.SimpleNamespace(rfilename="config.json")],
+            )
+
+        def list_models(self, author="", search="", limit=1000):
+            return [
+                _FakeModel("Honkware/m1-exl3-6.0bpw"),
+                _FakeModel("Honkware/m1-exl3-8.0bpw"),
+            ]
+
+    def _weights(repo_id, token, sub, rev):
+        return types.SimpleNamespace(sha="rev123"), ["model.safetensors"], 15_200_000_000
+
+    res = preflight_model(
+        "org/m1",
+        hf_org="Honkware",
+        variants=["ladder", "not-a-number"],
+        api=_FakeApi(),
+        download_fn=lambda repo_id, filename, **kwargs: str(cfg_path),
+        weights_fn=_weights,
+    )
+    assert res["exists"] is True
+    assert res["donor_repo"] == "Honkware/m1-exl3-8.0bpw"
 
 

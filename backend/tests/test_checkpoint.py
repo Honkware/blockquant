@@ -201,6 +201,31 @@ def test_corrupt_checkpoints_wipe_local_dir_and_return_false(tmp_path):
     assert guarded.prune() is False
     assert hub.deleted_folders == []
 
+    # Case 6: Corrupt checkpoint_manifest.json itself (truncated, invalid UTF-8, non-object)
+    # wipes target_dir, emits checkpoint_corrupt, and returns False.
+    for idx, raw_manifest in enumerate(
+        (b"{broken json truncated", b"\xff\xfe\x00\x01", b"[1, 2, 3]"),
+        start=1,
+    ):
+        ev_file = tmp_path / f"events-manifest-{idx}.jsonl"
+        ckpt_corrupt = CheckpointManager(
+            hub,
+            "honkware/bq-checkpoints",
+            f"jobs/corrupt-manifest-{idx}",
+            events_path=ev_file,
+            min_interval_s=0.0,
+            download_fn=hub.download,
+        )
+        hub.files[f"jobs/corrupt-manifest-{idx}/selfcal/checkpoint_manifest.json"] = raw_manifest
+        out_dir = tmp_path / f"restore-manifest-{idx}"
+        out_dir.mkdir()
+        (out_dir / "stale.bin").write_bytes(b"stale")
+        assert ckpt_corrupt.restore_selfcal(out_dir, model_id="Qwen/Qwen2.5-7B") is False
+        assert not out_dir.exists()
+        events = [json.loads(line) for line in ev_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert any(ev.get("kind") == "checkpoint_corrupt" for ev in events)
+
+
 
 def test_convert_resume_flag_periodic_checkpoint_and_corrupt_prepare_fallback(tmp_path):
     model_dir = tmp_path / "model"
@@ -291,6 +316,8 @@ def test_selfcal_heartbeat_invokes_checkpoint_callback():
 
 
 def test_prune_runs_only_after_verified_publish_and_retains_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     hub = _FakeDatasetHub(tmp_path)
     ckpt = CheckpointManager(
         hub,
@@ -422,6 +449,8 @@ def test_prune_runs_only_after_verified_publish_and_retains_on_failure(tmp_path,
 
 
 def test_checkpoint_prefix_normalization_prune_guard_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     # Empty, whitespace/slash-wrapped, and traversal prefixes normalize to empty string.
     for bad in (
         None,
@@ -662,3 +691,44 @@ def test_checkpoint_prefix_normalization_prune_guard_and_fallback(tmp_path, monk
     )
     assert run_job(cfg, paths) == 0
     assert cli_hub.deleted_folders == ["jobs/fallback-job-9"]
+
+
+def test_checkpoint_sync_facade_push_pull_measure_and_prune(tmp_path):
+    from blockquant.runner.checkpoint import CheckpointSync
+
+    hub = _FakeDatasetHub(tmp_path)
+    sync = CheckpointSync(
+        repo_id="honkware/bq-checkpoints",
+        prefix="jobs/sync-1",
+        token="hf-sync-tok",
+        api=hub,
+        download_fn=hub.download,
+    )
+
+    src = tmp_path / "src_sync"
+    src.mkdir()
+    (src / "layer_000.bin").write_bytes(b"LAYER0_STATE")
+    (src / "measure.json").write_text(
+        json.dumps({"model.layers.0.self_attn.q_proj": {"err": 0.015}}),
+        encoding="utf-8",
+    )
+    assert sync.push(src, stage="sc_measure") is True
+
+    dst = tmp_path / "dst_sync"
+    assert sync.pull(dst) is True
+    assert (dst / "layer_000.bin").read_bytes() == b"LAYER0_STATE"
+    assert json.loads((dst / "measure.json").read_text(encoding="utf-8"))["model.layers.0.self_attn.q_proj"]["err"] == 0.015
+
+    # Missing/corrupt manifest fails closed with False.
+    empty_sync = CheckpointSync(
+        repo_id="honkware/bq-checkpoints",
+        prefix="jobs/missing-prefix",
+        token="hf-sync-tok",
+        api=hub,
+        download_fn=hub.download,
+    )
+    assert empty_sync.pull(tmp_path / "dst_missing") is False
+
+    assert sync.prune() is True
+    assert hub.deleted_folders == ["jobs/sync-1"]
+

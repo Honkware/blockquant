@@ -373,7 +373,7 @@ def main():
     args = ap.parse_args()
 
     from dotenv import load_dotenv
-    load_dotenv(ROOT / ".env", override=True)
+    load_dotenv(ROOT / ".env", override=False)
     api_key = os.environ.get("RUNPOD_API_KEY", "")
     if not api_key:
         log("ERROR RUNPOD_API_KEY not set (looked in env and .env); doing nothing")

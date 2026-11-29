@@ -1,9 +1,9 @@
 import { getLogger } from '../logger.js';
 import { MessageFlags } from 'discord.js';
-import { handleQuant, handleRetry } from './quant.js';
+import { autocompleteQuant, handleQuant, handleRetry } from './quant.js';
 import { handleCatbench, autocompleteCatbench } from './catbench.js';
-import { handleApproval } from './approval.js';
-import { handleStop, handleStopButton } from './stop.js';
+import { handleApproval, handleCancelButton } from './approval.js';
+import { autocompleteStop, handleStop, handleStopButton } from './stop.js';
 import { handleQuants } from './quants.js';
 import { handleHealth, handleHistory, handleQueueStatus } from './info.js';
 import { handleConfig, handleDiag, handlePause, handleResume } from './admin.js';
@@ -25,15 +25,21 @@ const handlers = {
   diag: handleDiag,
 };
 
+const autocompleteHandlers = {
+  catbench: autocompleteCatbench,
+  quant: autocompleteQuant,
+  stop: autocompleteStop,
+};
+
 /**
  * Route an incoming interaction to the correct handler.
  * Catches all errors so the bot never crashes from a command.
  */
 export async function routeCommand(interaction) {
-  // Approve / Deny / Stop buttons on quant requests.
   if (interaction.isButton()) {
     try {
       if (interaction.customId.startsWith('bq:stop:')) await handleStopButton(interaction);
+      else if (interaction.customId.startsWith('bq:cancel:')) await handleCancelButton(interaction);
       else if (interaction.customId.startsWith('bq:retry:')) await handleRetry(interaction);
       else await handleApproval(interaction);
     } catch (err) {
@@ -49,14 +55,13 @@ export async function routeCommand(interaction) {
     return;
   }
 
-  // Autocomplete on /catbench's model option. Must answer within 3s and can
-  // never reply with anything but choices, so it gets its own short path.
   if (interaction.isAutocomplete()) {
-    if (interaction.commandName !== 'catbench') return;
+    const fn = autocompleteHandlers[interaction.commandName];
+    if (!fn) return;
     try {
-      await autocompleteCatbench(interaction);
+      await fn(interaction);
     } catch (err) {
-      log.debug(`autocomplete failed: ${err.message}`);
+      log.debug(`autocomplete failed (${interaction.commandName}): ${err.message}`);
       await interaction.respond([]).catch(() => {});
     }
     return;

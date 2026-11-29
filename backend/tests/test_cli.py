@@ -191,6 +191,32 @@ def test_cli_colab_local_db_mode(tmp_path, capsys):
     assert rc == 0
     assert json.loads(capsys.readouterr().out)["deleted"] is True
 
+    rc = cli_main(
+        [
+            "--json",
+            "colab",
+            "--db-path",
+            str(db_file),
+            "--secret-key",
+            "local-secret-pass",
+            "add-account",
+            "--label",
+            "local-by-label",
+            "--refresh-token",
+            "rt-local-label",
+            "--tier",
+            "pro_plus",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    rc = cli_main(
+        ["--json", "colab", "--db-path", str(db_file), "remove-account", "local-by-label"]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] is True
+
 
 def test_cli_handles_httpx_request_error_cleanly(capsys):
     import httpx

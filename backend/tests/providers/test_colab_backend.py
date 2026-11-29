@@ -518,6 +518,73 @@ def test_bootstrap_host_reuse_uv_venv_and_sha256_fail_closed():
             backend_bad.bootstrap(handle_base())
         assert any("rm -f" in c and runtime_pins.EXLLAMAV3_WHEEL_FILENAME in c for c in cmds_bad)
         assert not any("--no-deps" in c for c in cmds_bad)
+
+        # Case 4: Host ABI matches (3.12 + 2.8.0+cu128) but exllamav3 missing -> reuse host Python without uv venv.
+        cmds_abi_reuse: list[str] = []
+
+        def _exec_abi_reuse(h, cmd, timeout_s=300, env=None):
+            cmds_abi_reuse.append(cmd)
+            if "python_abi" in cmd:
+                return ExecResult(
+                    stdout=(
+                        '{"ok": false, "abi_match": true, "python": "/usr/bin/python3.12", '
+                        '"torch": "2.8.0+cu128", "cuda": "12.8", "reason": "missing_exllamav3"}\n'
+                    ),
+                    stderr="",
+                    code=0,
+                )
+            if "sha256sum" in cmd:
+                return ExecResult(stdout=runtime_pins.EXLLAMAV3_WHEEL_SHA256 + "\n", stderr="", code=0)
+            return ExecResult(stdout="ok\n", stderr="", code=0)
+
+        backend_reuse = ColabBackend(pool)
+        backend_reuse.exec = _exec_abi_reuse  # type: ignore[method-assign]
+        h4 = handle_base()
+        assert backend_reuse.bootstrap(h4) is True
+        assert h4.metadata["remote_python"] == "/usr/bin/python3.12"
+        assert h4.metadata["bootstrap_mode"] == "host"
+        joined_reuse = "\n".join(cmds_abi_reuse)
+        assert "uv venv" not in joined_reuse
+        assert f"torch=={runtime_pins.TORCH_VERSION}" not in joined_reuse
+        assert runtime_pins.EXLLAMAV3_WHEEL in joined_reuse
+        assert "--no-deps" in joined_reuse
+        assert runtime_pins.EXLLAMAV3_REF in joined_reuse
+    finally:
+        db.close()
+
+
+def test_hardware_probe_ignores_df_header_1g_blocks():
+    db = Database(":memory:")
+    try:
+        pool, acc = _make_pool(db)
+        backend = ColabBackend(pool)
+
+        def _exec(h, cmd, timeout_s=300, env=None):
+            if "nvidia-smi" in cmd:
+                return ExecResult(stdout="NVIDIA A100-SXM4-40GB, 40960\n", stderr="", code=0)
+            if "df " in cmd:
+                return ExecResult(
+                    stdout=(
+                        "Filesystem     1G-blocks  Used Available Use% Mounted on\n"
+                        "/dev/sda1           255G   20G      235G   8% /content\n"
+                    ),
+                    stderr="",
+                    code=0,
+                )
+            if "/proc/meminfo" in cmd:
+                return ExecResult(stdout=f"{83 * 1024 * 1024}\n", stderr="", code=0)
+            return ExecResult(stdout="", stderr="", code=0)
+
+        backend.exec = _exec  # type: ignore[method-assign]
+        h = InstanceHandle(
+            backend="colab",
+            instance_id="ep-df",
+            gpu_type="A100",
+            account_id=acc["id"],
+            metadata={"min_vram_gb": 40, "min_disk_gb": 50, "min_ram_gb": 32},
+        )
+        backend._probe_hardware_gates(h)
+        assert h.metadata["hw_probe"]["disk_free_gb"] == 235
     finally:
         db.close()
 
@@ -886,3 +953,99 @@ def test_colab_client_delayed_stream_after_execute_reply_and_shell_error_fallbac
             server.shutdown()
             client.close()
             http_client.close()
+
+
+def test_quota_status_refreshes_live_ccu_info_and_handles_exhaustion_and_errors():
+    db = Database(":memory:")
+    try:
+        pool = ColabAccountPool(db, secret_key="live-quota-test-key")
+        acc = pool.enroll_account(
+            label="pro-acct",
+            refresh_token="rt-live-1",
+            access_token="at-live-1",
+            token_expiry=time.time() + 3600.0,
+            tier="pro",
+        )
+        state = {"balance": 140.0, "burn": 5.2, "tier": "pro_plus", "fail": False}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/tun/m/ccu-info"):
+                if state["fail"]:
+                    return httpx.Response(503, text="unavailable")
+                payload = {
+                    "currentBalance": state["balance"],
+                    "consumptionRateHourly": state["burn"],
+                    "proTier": state["tier"],
+                    "eligibleGpus": ["A100", "L4"],
+                }
+                return httpx.Response(200, text=")]}'\n" + json.dumps(payload))
+            return httpx.Response(404)
+
+        http_client = httpx.Client(transport=httpx.MockTransport(handler))
+        client = ColabClient(http_client=http_client, api_base_url="https://colab.test")
+        backend = ColabBackend(pool, client=client, _sleep=lambda _: None)
+        try:
+            q1 = backend.quota_status()
+            assert q1.available is True
+            assert q1.balance == pytest.approx(140.0)
+            assert q1.rate_per_hour == pytest.approx(5.2)
+            assert q1.details["best_tier"] == "pro_plus"
+            stored = pool.get_account(acc["id"])
+            assert stored["cu_balance"] == pytest.approx(140.0)
+            assert stored["tier"] == "pro_plus"
+
+            # Transient ccu-info error must preserve previously cached balances.
+            state["fail"] = True
+            q_err = backend.quota_status()
+            assert q_err.available is True
+            assert q_err.balance == pytest.approx(140.0)
+
+            # Live balance drop to 0.0 must flip available from True to False.
+            state["fail"] = False
+            state["balance"] = 0.0
+            q_zero = backend.quota_status()
+            assert q_zero.available is False
+            assert q_zero.details["eligible_accounts"] == 0
+            assert "out of compute units" in (q_zero.details["reason"] or "")
+        finally:
+            client.close()
+            http_client.close()
+    finally:
+        db.close()
+
+
+def test_quota_status_skips_ccu_refresh_when_secret_key_missing(tmp_path, monkeypatch):
+    db_file = tmp_path / "missing_key.sqlite3"
+    seed_db = Database(db_file)
+    seed_pool = ColabAccountPool(seed_db, secret_key="seed-secret-key")
+    try:
+        seed_pool.enroll_account(
+            label="acct-no-key",
+            refresh_token="rt-secret",
+            access_token="at-secret",
+            token_expiry=time.time() + 3600.0,
+            tier="pro",
+        )
+    finally:
+        seed_pool.close()
+        seed_db.close()
+
+    monkeypatch.setenv("BLOCKQUANT_SECRET_KEY", "")
+    db = Database(db_file)
+    calls: list[str] = []
+
+    class _SpyClient:
+        def ccu_info(self, access_token: str, *, refresh_token_cb=None):
+            calls.append(access_token)
+            return {"cu_balance": 100.0, "cu_burn_rate": 2.0, "tier": "pro_plus"}
+
+    try:
+        pool = ColabAccountPool(db, allow_missing_key=True)
+        backend = ColabBackend(pool, client=_SpyClient(), _sleep=lambda _: None)
+        qs = backend.quota_status()
+        assert qs.available is False
+        assert qs.details["reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
+        assert calls == []
+    finally:
+        db.close()
+

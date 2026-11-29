@@ -1,0 +1,19 @@
+{$CADDY_DOMAIN:localhost} {
+	encode zstd gzip
+
+	@api path /api/*
+	handle @api {
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
+
+	@colab_oauth path /auth/colab/*
+	handle @colab_oauth {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		respond 404
+	}
+}

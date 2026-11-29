@@ -74,11 +74,12 @@ def _trim_incomplete_utf8(raw: bytes) -> bytes:
 def _exceeds_l4_model_cap(params_b: Any, size_gb: Any) -> bool:
     if params_b is not None:
         try:
-            if float(params_b) > L4_MAX_PARAMS_B:
-                return True
+            pb = float(params_b)
+            if pb > 0:
+                return pb > L4_MAX_PARAMS_B
         except (TypeError, ValueError):
             pass
-    elif size_gb is not None:
+    if size_gb is not None:
         try:
             if float(size_gb) > L4_MAX_PARAMS_B * 2.0:
                 return True
@@ -129,6 +130,7 @@ class ColabBackend(ComputeBackend):
         cooldown_on_quota_s: float = 1800.0,
         cooldown_on_preempt_s: float = 300.0,
         lease_ttl_s: float = 600.0,
+        refresh_quota_on_status: bool = True,
         _sleep: Callable[[float], None] = time.sleep,
         _now: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -138,6 +140,7 @@ class ColabBackend(ComputeBackend):
         self._cooldown_on_quota_s = float(cooldown_on_quota_s)
         self._cooldown_on_preempt_s = float(cooldown_on_preempt_s)
         self._lease_ttl_s = float(lease_ttl_s)
+        self._refresh_quota_on_status = bool(refresh_quota_on_status)
         self._sleep = _sleep
         self._now = _now
 
@@ -175,7 +178,37 @@ class ColabBackend(ComputeBackend):
     def work_root(self, handle: InstanceHandle) -> str:
         return self.WORK_ROOT
 
+    def refresh_pool_quotas(self) -> None:
+        if not self._refresh_quota_on_status or not hasattr(self._client, "ccu_info"):
+            return
+        if not self._pool._resolve_secret_key().strip():
+            return
+        now = self._pool._now()
+        for acc in self._pool.list_accounts(include_disabled=False):
+            cd = acc.get("cooldown_until")
+            if cd is not None and float(cd) > now:
+                continue
+            acc_id = str(acc.get("id") or "")
+            if not acc_id:
+                continue
+            try:
+                token = self._pool.refresh_access_token(acc_id)
+                info = self._client.ccu_info(
+                    token,
+                    refresh_token_cb=lambda aid=acc_id: self._pool.refresh_access_token(aid, force=True),
+                )
+                if isinstance(info, dict):
+                    self._pool.update_quota(
+                        acc_id,
+                        cu_balance=info.get("cu_balance"),
+                        cu_burn_rate=info.get("cu_burn_rate"),
+                        tier=info.get("tier"),
+                    )
+            except Exception:
+                continue
+
     def quota_status(self) -> QuotaStatus:
+        self.refresh_pool_quotas()
         summary = self._pool.pool_status()
         return QuotaStatus(
             provider=self.name,
@@ -431,7 +464,12 @@ class ColabBackend(ComputeBackend):
             "df -BG --output=avail /content 2>/dev/null | tail -n 1 || df -BG /content | awk 'NR==2 {print $4}'",
             timeout_s=30,
         )
-        disk_match = re.search(r"(\d+)", disk_res.stdout or "")
+        disk_lines = [ln.strip() for ln in (disk_res.stdout or "").splitlines() if ln.strip()]
+        disk_target = ""
+        if disk_lines:
+            last_cols = disk_lines[-1].split()
+            disk_target = last_cols[3] if len(last_cols) >= 4 else disk_lines[-1]
+        disk_match = re.search(r"(\d+)", disk_target)
         if disk_res.code != 0 or not disk_match:
             raise CapacityError("Disk free-space probe failed on Colab runtime")
         free_disk_gb = int(disk_match.group(1))
@@ -495,16 +533,19 @@ class ColabBackend(ComputeBackend):
 
         probe_script = (
             "import importlib.metadata as m, importlib.util as u, json, os, sys\n"
-            "res = {'ok': False, 'python': sys.executable}\n"
+            "res = {'ok': False, 'abi_match': False, 'python': sys.executable}\n"
             "try:\n"
             "    if sys.version_info[:2] != (3, 12):\n"
             "        raise RuntimeError('python_abi')\n"
             "    import torch\n"
+            "    res['torch'] = str(torch.__version__)\n"
             f"    if not torch.__version__.startswith({torch_major_minor!r}):\n"
             "        raise RuntimeError('torch_version')\n"
             "    cuda_v = str(getattr(torch.version, 'cuda', None) or '')\n"
+            "    res['cuda'] = cuda_v\n"
             f"    if not (cuda_v.startswith({runtime_pins.TORCH_CUDA_VERSION!r}) or {runtime_pins.TORCH_CUDA_TAG!r} in torch.__version__):\n"
             "        raise RuntimeError('cuda_abi')\n"
+            "    res['abi_match'] = True\n"
             "    for mod in ('exllamav3', 'exllamav3_ext', 'fla', 'hf_transfer', 'datasets'):\n"
             "        if u.find_spec(mod) is None:\n"
             "            raise RuntimeError('missing_' + mod)\n"
@@ -523,10 +564,13 @@ class ColabBackend(ComputeBackend):
             "print(json.dumps(res))\n"
         )
 
+        probe_data: dict[str, Any] = {}
         probe_res = self.exec(handle, f"python3 -c {shlex.quote(probe_script)}", timeout_s=60)
         if probe_res.code == 0 and probe_res.stdout.strip():
             try:
-                probe_data = json.loads(probe_res.stdout.strip().splitlines()[-1])
+                parsed_probe = json.loads(probe_res.stdout.strip().splitlines()[-1])
+                if isinstance(parsed_probe, dict):
+                    probe_data = parsed_probe
             except ValueError:
                 probe_data = {}
             if probe_data.get("ok"):
@@ -535,37 +579,64 @@ class ColabBackend(ComputeBackend):
                     f"mkdir -p /opt/blockquant 2>/dev/null && printf '%s\\n' {shlex.quote(ref)} > /opt/blockquant/exllamav3_ref || true",
                     timeout_s=15,
                 )
-                handle.metadata["remote_python"] = str(probe_data.get("python") or "python3")
+                raw_py = str(probe_data.get("python") or "").strip()
+                host_py = "python3" if (not raw_py or re.match(r"^\d+\.\d+", raw_py)) else raw_py
+                handle.metadata["remote_python"] = host_py
                 handle.metadata["bootstrap_mode"] = "host"
                 return True
 
+        abi_match = bool(probe_data.get("abi_match"))
+        if not abi_match and probe_data:
+            py_val = str(probe_data.get("python") or "").strip()
+            torch_val = str(probe_data.get("torch") or "").strip()
+            cuda_val = str(probe_data.get("cuda") or "").strip()
+            py_ok = py_val == runtime_pins.PYTHON_VERSION or py_val.startswith(f"{runtime_pins.PYTHON_VERSION}.")
+            torch_ok = torch_val.startswith(torch_major_minor)
+            cuda_short = runtime_pins.TORCH_CUDA_VERSION.replace(".", "")
+            cuda_ok = (
+                cuda_val.startswith(runtime_pins.TORCH_CUDA_VERSION)
+                or cuda_val == cuda_short
+                or runtime_pins.TORCH_CUDA_TAG in torch_val
+            )
+            abi_match = py_ok and torch_ok and cuda_ok
+
         uv_prefix = 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; '
-        uv_res = self.exec(
-            handle,
-            uv_prefix + "command -v uv >/dev/null 2>&1 || (curl -LsSf https://astral.sh/uv/install.sh | sh) && command -v uv >/dev/null 2>&1",
-            timeout_s=180,
-        )
-        if uv_res.code != 0:
-            raise BootstrapError(f"Colab bootstrap failed installing uv: {uv_res.stderr[:300]}")
+        if abi_match:
+            raw_py = str(probe_data.get("python") or "").strip()
+            target_python = "python3" if (not raw_py or re.match(r"^\d+\.\d+", raw_py)) else raw_py
+            bootstrap_mode = "host"
+            pip_install_prefix = f"{shlex.quote(target_python)} -m pip install"
+        else:
+            uv_res = self.exec(
+                handle,
+                uv_prefix + "command -v uv >/dev/null 2>&1 || (curl -LsSf https://astral.sh/uv/install.sh | sh) && command -v uv >/dev/null 2>&1",
+                timeout_s=180,
+            )
+            if uv_res.code != 0:
+                raise BootstrapError(f"Colab bootstrap failed installing uv: {uv_res.stderr[:300]}")
 
-        venv_res = self.exec(
-            handle,
-            uv_prefix + f"uv venv --python {shlex.quote(runtime_pins.PYTHON_VERSION)} {shlex.quote(self.VENV_DIR)}",
-            timeout_s=180,
-        )
-        if venv_res.code != 0:
-            raise BootstrapError(f"Colab bootstrap failed creating Python 3.12 venv: {venv_res.stderr[:300]}")
+            venv_res = self.exec(
+                handle,
+                uv_prefix + f"uv venv --python {shlex.quote(runtime_pins.PYTHON_VERSION)} {shlex.quote(self.VENV_DIR)}",
+                timeout_s=180,
+            )
+            if venv_res.code != 0:
+                raise BootstrapError(f"Colab bootstrap failed creating Python 3.12 venv: {venv_res.stderr[:300]}")
 
-        torch_res = self.exec(
-            handle,
-            uv_prefix
-            + f"uv pip install --python {shlex.quote(self.VENV_PYTHON)} "
-            + shlex.quote(f"torch=={runtime_pins.TORCH_VERSION}")
-            + f" --index-url {shlex.quote(runtime_pins.TORCH_INDEX_URL)}",
-            timeout_s=600,
-        )
-        if torch_res.code != 0:
-            raise BootstrapError(f"Colab bootstrap failed installing torch: {torch_res.stderr[:300]}")
+            torch_res = self.exec(
+                handle,
+                uv_prefix
+                + f"uv pip install --python {shlex.quote(self.VENV_PYTHON)} "
+                + shlex.quote(f"torch=={runtime_pins.TORCH_VERSION}")
+                + f" --index-url {shlex.quote(runtime_pins.TORCH_INDEX_URL)}",
+                timeout_s=600,
+            )
+            if torch_res.code != 0:
+                raise BootstrapError(f"Colab bootstrap failed installing torch: {torch_res.stderr[:300]}")
+
+            target_python = self.VENV_PYTHON
+            bootstrap_mode = "uv-venv"
+            pip_install_prefix = uv_prefix + f"uv pip install --python {shlex.quote(target_python)}"
 
         wheel_path = f"/tmp/{runtime_pins.EXLLAMAV3_WHEEL_FILENAME}"
         dl_and_hash_cmd = (
@@ -586,9 +657,7 @@ class ColabBackend(ComputeBackend):
 
         exl_res = self.exec(
             handle,
-            uv_prefix
-            + f"uv pip install --python {shlex.quote(self.VENV_PYTHON)} --no-deps {shlex.quote(wheel_path)} "
-            + f"&& rm -f {shlex.quote(wheel_path)}",
+            f"{pip_install_prefix} --no-deps {shlex.quote(wheel_path)} && rm -f {shlex.quote(wheel_path)}",
             timeout_s=180,
         )
         if exl_res.code != 0:
@@ -597,7 +666,7 @@ class ColabBackend(ComputeBackend):
         deps_quoted = " ".join(shlex.quote(dep) for dep in runtime_pins.RUNTIME_PIP_DEPS)
         deps_res = self.exec(
             handle,
-            uv_prefix + f"uv pip install --python {shlex.quote(self.VENV_PYTHON)} {deps_quoted}",
+            f"{pip_install_prefix} {deps_quoted}",
             timeout_s=600,
         )
         if deps_res.code != 0:
@@ -621,7 +690,7 @@ class ColabBackend(ComputeBackend):
         )
         cal_res = self.exec(
             handle,
-            f"{shlex.quote(self.VENV_PYTHON)} -c {shlex.quote(fetch_cal_script)}",
+            f"{shlex.quote(target_python)} -c {shlex.quote(fetch_cal_script)}",
             timeout_s=300,
         )
         if cal_res.code != 0:
@@ -646,14 +715,14 @@ class ColabBackend(ComputeBackend):
         )
         verify_res = self.exec(
             handle,
-            f"{shlex.quote(self.VENV_PYTHON)} -c {shlex.quote(verify_script)}",
+            f"{shlex.quote(target_python)} -c {shlex.quote(verify_script)}",
             timeout_s=120,
         )
         if verify_res.code != 0:
             raise BootstrapError(f"Colab bootstrap verification failed: {verify_res.stderr[:300]}")
 
-        handle.metadata["remote_python"] = self.VENV_PYTHON
-        handle.metadata["bootstrap_mode"] = "uv-venv"
+        handle.metadata["remote_python"] = target_python
+        handle.metadata["bootstrap_mode"] = bootstrap_mode
         return True
 
     def _exec_bytes(

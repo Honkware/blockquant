@@ -21,13 +21,32 @@ def _mock_client(handler) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def test_fernet_encryption_supports_raw_key_and_passphrase_and_fails_closed():
+def test_fernet_encryption_supports_raw_key_and_passphrase_and_fails_closed(monkeypatch):
     db = Database(":memory:")
     try:
-        # Missing secret key fails closed lazily (not during __init__).
-        pool_missing = ColabAccountPool(db, secret_key="")
+        # Missing or empty secret key fails closed immediately during __init__.
+        monkeypatch.delenv("BLOCKQUANT_SECRET_KEY", raising=False)
         with pytest.raises(SecretKeyError):
-            pool_missing.enroll_account(label="acc-none", refresh_token="rt-secret-0")
+            ColabAccountPool(db, secret_key=None)
+        monkeypatch.setenv("BLOCKQUANT_SECRET_KEY", "")
+        with pytest.raises(SecretKeyError):
+            ColabAccountPool(db, secret_key=None)
+        with pytest.raises(SecretKeyError):
+            ColabAccountPool(db, secret_key="")
+
+        # allow_missing_key=True defers validation for server boot while keeping crypto fail-closed.
+        pool_missing = ColabAccountPool(db, secret_key="", allow_missing_key=True)
+        try:
+            with pytest.raises(SecretKeyError):
+                pool_missing.require_secret_key()
+            with pytest.raises(SecretKeyError):
+                pool_missing.encrypt_credentials({"refresh_token": "rt-0"})
+            with pytest.raises(SecretKeyError):
+                pool_missing.decrypt_credentials("gAAAAABfake")
+            with pytest.raises(SecretKeyError):
+                pool_missing.enroll_account(label="acc-none", refresh_token="rt-secret-0")
+        finally:
+            pool_missing.close()
 
         # Valid Fernet key works directly.
         fkey = Fernet.generate_key().decode("ascii")
@@ -234,3 +253,195 @@ def test_oauth_refresh_success_invalid_grant_and_transient_error():
     finally:
         client.close()
         db.close()
+
+
+def test_pool_helpers_select_lease_label_remove_and_google_token_env(monkeypatch):
+    seen_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json={"access_token": "at-google-env", "expires_in": 3600})
+
+    monkeypatch.delenv("COLAB_OAUTH_TOKEN_URL", raising=False)
+    monkeypatch.setenv("GOOGLE_OAUTH_TOKEN_URL", "https://google-oauth.local/token")
+
+    now = [1000.0]
+    db = Database(":memory:")
+    client = _mock_client(_handler)
+    try:
+        pool = ColabAccountPool(
+            db,
+            secret_key="pool-helpers-key",
+            http_client=client,
+            _now=lambda: now[0],
+        )
+        a_pro = pool.add_account(
+            label="ops-pro",
+            email="pro@honkware.test",
+            refresh_token="rt-pro",
+            tier="pro",
+            cu_balance=90.0,
+        )
+        a_plus = pool.add_account(
+            label="ops-plus",
+            email="plus@honkware.test",
+            refresh_token="rt-plus",
+            tier="pro_plus",
+            cu_balance=140.0,
+        )
+        assert a_plus.id == a_plus["id"]
+        assert a_plus.healthy is True
+        assert a_plus.status == "active"
+        assert pool.get_refresh_token(a_plus.id) == "rt-plus"
+
+        chosen = pool.select_account(gpu_tier="H100")
+        assert chosen is not None and chosen.label == "ops-plus"
+
+        lease = pool.acquire_lease(a_plus.id, job_id="job-lease-1")
+        assert lease.account_id == a_plus.id
+        pool.release_lease(lease)
+        assert db._read("SELECT * FROM leases") == []
+
+        pool.mark_cooldown(a_plus.id, seconds=300.0, error="preempted")
+        fallback = pool.select_account(gpu_tier="H100")
+        assert fallback is not None and fallback.label == "ops-pro"
+
+        pool.mark_cooldown(a_pro.id, seconds=300.0)
+        assert pool.select_account(gpu_tier="A100") is None
+
+        tok = pool.refresh_access_token(a_pro.id, force=True)
+        assert tok == "at-google-env"
+        assert seen_urls == ["https://google-oauth.local/token"]
+
+        assert pool.remove_account("ops-pro") is True
+        assert pool.remove_account("ops-pro") is False
+        assert pool.get_account(a_pro.id) is None
+    finally:
+        client.close()
+        db.close()
+
+
+def test_pool_status_fails_closed_when_secret_key_missing_on_seeded_db(monkeypatch):
+    monkeypatch.delenv("BLOCKQUANT_SECRET_KEY", raising=False)
+    db = Database(":memory:")
+    try:
+        empty_pool = ColabAccountPool(db, secret_key="", allow_missing_key=True)
+        try:
+            empty_status = empty_pool.pool_status()
+            assert empty_status["available"] is False
+            assert empty_status["total_accounts"] == 0
+            assert empty_status["eligible_accounts"] == 0
+            assert empty_status["reason"] == "No Colab accounts configured"
+        finally:
+            empty_pool.close()
+
+        seeded_pool = ColabAccountPool(db, secret_key=Fernet.generate_key().decode("ascii"))
+        try:
+            seeded_pool.enroll_account(
+                label="seeded-active",
+                refresh_token="rt-seeded",
+                tier="pro_plus",
+                cu_balance=85.0,
+            )
+        finally:
+            seeded_pool.close()
+
+        nokey_pool = ColabAccountPool(db, secret_key="", allow_missing_key=True)
+        try:
+            st = nokey_pool.pool_status()
+            assert st["available"] is False
+            assert st["total_accounts"] == 1
+            assert st["enabled_accounts"] == 1
+            assert st["eligible_accounts"] == 0
+            assert st["total_cu_balance"] is None
+            assert st["best_tier"] is None
+            assert st["reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
+        finally:
+            nokey_pool.close()
+    finally:
+        db.close()
+
+
+def test_refresh_access_token_serializes_concurrent_threads_under_token_rotation():
+    import threading
+    import time
+
+    db = Database(":memory:")
+    calls: list[str] = []
+    call_lock = threading.Lock()
+    current_refresh = {"value": "rt-v1"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        form = dict(
+            pair.split("=", 1)
+            for pair in request.content.decode("utf-8").split("&")
+            if "=" in pair
+        )
+        submitted = form.get("refresh_token", "")
+        with call_lock:
+            calls.append(submitted)
+            if submitted != current_refresh["value"]:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            current_refresh["value"] = "rt-v2"
+        time.sleep(0.05)
+        return httpx.Response(
+            200,
+            json={"access_token": "at-v2", "refresh_token": "rt-v2", "expires_in": 3600},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        pool = ColabAccountPool(
+            db,
+            secret_key=Fernet.generate_key().decode("ascii"),
+            oauth_token_url="https://oauth.local/token",
+            http_client=client,
+        )
+        acc = pool.enroll_account(
+            label="rot-acct",
+            refresh_token="rt-v1",
+            access_token="at-expired",
+            token_expiry=time.time() - 60.0,
+            tier="pro_plus",
+            max_concurrency=2,
+        )
+
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+        errors: list[Exception] = []
+
+        def _worker():
+            try:
+                barrier.wait(timeout=5.0)
+                tok = pool.refresh_access_token(acc.id)
+                results.append(tok)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker), threading.Thread(target=_worker)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert errors == []
+        assert results == ["at-v2", "at-v2"]
+        assert calls == ["rt-v1"]
+        updated = pool.get_account(acc.id)
+        assert updated is not None
+        assert updated.disabled is False
+        assert pool.get_refresh_token(acc.id) == "rt-v2"
+    finally:
+        client.close()
+        db.close()
+
+
+def test_exceeds_l4_model_cap_falls_back_to_size_gb_when_params_b_is_zero():
+    from blockquant.providers.colab.backend import _exceeds_l4_model_cap
+
+    assert _exceeds_l4_model_cap(0, 40.0) is True
+    assert _exceeds_l4_model_cap(0.0, 14.0) is False
+    assert _exceeds_l4_model_cap(-1.0, 40.0) is True
+    assert _exceeds_l4_model_cap(14.0, 40.0) is False
+    assert _exceeds_l4_model_cap(32.0, 10.0) is True
+

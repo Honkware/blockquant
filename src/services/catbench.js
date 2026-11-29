@@ -3,7 +3,7 @@ import { existsSync } from 'fs';
 import path from 'path';
 import config from '../config.js';
 import { getLogger } from '../logger.js';
-import { storeRun } from './catbenchCli.js';
+import * as controlPlane from './controlPlane.js';
 
 const log = getLogger('catbench');
 
@@ -306,19 +306,33 @@ export function gradeRun(result = {}, { svgPng, pythonPng } = {}) {
 
 // Writing
 
-/**
- * Hand a graded run to catbench_store.py: mirror on disk, dataset on HF.
- * The caller has already run gradeRun; the store re-checks, because the one
- * thing worse than not caching a good run is caching a bad one.
- */
-export async function saveRun(modelId, artifacts) {
-  const rec = await storeRun({ ...artifacts, model_id: modelId });
-  // Drop the memo: the store just rewrote the manifest and mtime resolution
-  // is coarse enough that a same-millisecond write could otherwise be missed.
+/** Drop local mirror and dataset memo caches after a write. */
+export function invalidateCache() {
   mirrorCache = { mtime: -1, index: EMPTY };
-  if (config.CATBENCH_DATASET && !rec.uploaded) {
-    // Cached here, not published. The next run that reaches HF carries it.
-    log.warn(`${modelId} stored locally but not pushed: ${rec.note || 'no reason given'}`);
+  dsCache = { at: 0, index: EMPTY };
+}
+
+/**
+ * Persist a graded run through the FastAPI control plane store endpoint.
+ */
+export async function saveRun(modelId, artifacts = {}) {
+  const svgPngB64 = Buffer.isBuffer(artifacts.svgPng)
+    ? artifacts.svgPng.toString('base64')
+    : artifacts.svgPngB64 || '';
+  const pythonPngB64 = Buffer.isBuffer(artifacts.pythonPng)
+    ? artifacts.pythonPng.toString('base64')
+    : artifacts.pythonPngB64 || null;
+  if (!artifacts.jobId) {
+    throw new Error('saveRun requires artifacts.jobId to persist via control plane');
+  }
+  const rec = await controlPlane.storeCatbenchResult(artifacts.jobId, {
+    svg_png_b64: svgPngB64,
+    python_png_b64: pythonPngB64,
+    display_name: artifacts.displayName || '',
+  });
+  invalidateCache();
+  if (config.CATBENCH_DATASET && !rec?.uploaded) {
+    log.warn(`${modelId} stored locally but not pushed: ${rec?.note || 'no reason given'}`);
   }
   return rec;
 }

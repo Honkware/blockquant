@@ -257,6 +257,16 @@ class RunnerConfig:
         return base | self.pinned
 
 
+def load_job_config(
+    path: Path | str | None = None,
+    *,
+    unlink: bool = True,
+) -> RunnerConfig:
+    """Load a runner job config from disk and unlink it immediately by default."""
+    target = Path(path) if path is not None else RunnerPaths.from_env().config_path
+    return RunnerConfig.load_and_unlink(target, unlink=unlink)
+
+
 def _dir_size_gb(path: Path) -> float | None:
     try:
         total = sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
