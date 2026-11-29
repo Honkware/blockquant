@@ -158,4 +158,41 @@ describe('stopJob and /stop command + autocomplete', () => {
     expect(mock.stopJob).toHaveBeenCalledTimes(2);
     expect(followUp).toHaveBeenCalled();
   });
+
+  it('includes interrupted jobs in /stop, /stop autocomplete, and admin active list', async () => {
+    const interrupted = job({
+      id: 'int12345deadbeef',
+      requester_id: 'quanter-1',
+      status: 'interrupted',
+      model_id: 'Qwen/Qwen3-8B',
+    });
+    mock.listJobs.mockResolvedValue({ jobs: [interrupted] });
+    mock.stopJob.mockResolvedValue({
+      job: { ...interrupted, status: 'stopped', stopped_by: 'quanter-1' },
+      terminated_instances: [],
+      failed_instances: [],
+    });
+
+    const acResp = vi.fn();
+    await autocompleteStop({
+      user: { id: 'quanter-1' },
+      options: { getFocused: () => 'int123' },
+      respond: acResp,
+    });
+    expect(mock.listJobs).toHaveBeenCalledWith({ status: 'queued,running,interrupted', limit: 25 });
+    expect(acResp.mock.calls[0][0]).toHaveLength(1);
+    expect(acResp.mock.calls[0][0][0].value).toBe('int12345deadbeef');
+
+    const editReply = vi.fn();
+    await handleStop({
+      user: { id: 'quanter-1' },
+      member: member([ROLE]),
+      client: { channels: { fetch: vi.fn() } },
+      deferReply: vi.fn(),
+      editReply,
+      options: { getString: () => null },
+    });
+    expect(mock.listJobs).toHaveBeenCalledWith({ status: 'queued,running,interrupted', limit: 50 });
+    expect(mock.stopJob).toHaveBeenCalledWith('int12345deadbeef', { stoppedBy: 'quanter-1', reason: '' });
+  });
 });

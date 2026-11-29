@@ -38,17 +38,25 @@ export function extractSvg(text) {
  * also be handed to something less careful later, so strip it at the door.
  */
 export function sanitizeSvg(svg) {
-  return String(svg)
-    .replace(/<script[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<foreignObject[\s\S]*?<\/foreignObject\s*>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(
-      /\s(?:xlink:)?href\s*=\s*("([^"]*)"|'([^']*)')/gi,
-      (full, _q, dq, sq) => {
-        const v = (dq ?? sq ?? '').trim();
-        return /^(#|data:image\/)/i.test(v) ? full : '';
-      }
-    );
+  let out = String(svg ?? '');
+  for (let i = 0; i < 10; i += 1) {
+    const prev = out;
+    out = out
+      .replace(/<script\b[\s\S]*?<\/script\s*>/gi, '')
+      .replace(/<\/?script\b[^>]*\/?>/gi, '')
+      .replace(/<foreignObject\b[\s\S]*?<\/foreignObject\s*>/gi, '')
+      .replace(/<\/?foreignObject\b[^>]*\/?>/gi, '')
+      .replace(/([\s/])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ')
+      .replace(
+        /([\s/])(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+        (full, _sep, dq, sq, uq) => {
+          const v = (dq ?? sq ?? uq ?? '').trim();
+          return /^(#|data:image\/(?:png|jpe?g|gif|webp);)/i.test(v) ? full : ' ';
+        }
+      );
+    if (out === prev) break;
+  }
+  return out;
 }
 
 export const MAX_SVG_BYTES = 512 * 1024;

@@ -1,6 +1,7 @@
 import config from '../config.js';
 import { AppError } from '../errors/taxonomy.js';
 import { getLogger } from '../logger.js';
+import { STOPPABLE_STATUS_QUERY } from '../utils/jobStatus.js';
 
 const log = getLogger('control-plane');
 
@@ -23,6 +24,8 @@ export const JOB_STATUS = Object.freeze({
   cancelled: 'cancelled',
   stopped: 'stopped',
 });
+
+export { STOPPABLE_STATUS_QUERY };
 
 export class ControlPlaneError extends AppError {
   constructor(status, detail, { code, retryable = false, cause } = {}) {

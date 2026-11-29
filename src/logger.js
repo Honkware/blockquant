@@ -1,30 +1,18 @@
 import winston from 'winston';
 import path from 'path';
-import { mkdirSync } from 'fs';
+import { accessSync, constants as fsConstants, mkdirSync } from 'fs';
 import config from './config.js';
+import { applyRedactionRules } from './utils/redact.js';
 
-const logsDir = path.join(config.ROOT_DIR, 'logs');
-mkdirSync(logsDir, { recursive: true });
+const logsDir = process.env.BQ_LOG_DIR
+  ? path.resolve(process.env.BQ_LOG_DIR)
+  : path.join(config.ROOT_DIR, 'logs');
 
 const fmt = winston.format;
-const redactionRules = [
-  [/\bhf_[A-Za-z0-9]{20,}/g, '[REDACTED]'],
-  [/\brpa_[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
-  [/\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, '[REDACTED]'],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
-  [/[MN][A-Za-z\d_-]{20,}\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{20,}/g, '[REDACTED]'],
-  [/\b(authorization)\s*[:=]\s*(?:Bearer\s+)?[^\s,]+/gi, '$1=[REDACTED]'],
-  [/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]'],
-  [/\b(token|password|secret|api[_-]?key)\s*[:=]\s*[^\s,]+/gi, '$1=[REDACTED]'],
-];
 
 export function redactText(value) {
   if (!config.LOG_REDACTION_ENABLED || typeof value !== 'string') return value;
-  let out = value;
-  for (const [pattern, replacement] of redactionRules) {
-    out = out.replace(pattern, replacement);
-  }
-  return out;
+  return applyRedactionRules(value);
 }
 
 export function redactObject(input, seen = new WeakSet()) {
@@ -33,6 +21,19 @@ export function redactObject(input, seen = new WeakSet()) {
   if (typeof input !== 'object') return input;
   if (seen.has(input)) return '[Circular]';
   seen.add(input);
+
+  if (input instanceof Error) {
+    const errOut = {
+      name: input.name,
+      message: redactText(String(input.message ?? '')),
+    };
+    if (input.code != null) errOut.code = input.code;
+    if (input.status != null) errOut.status = input.status;
+    if (config.LOG_INCLUDE_STACKS && input.stack) {
+      errOut.stack = redactText(String(input.stack));
+    }
+    return errOut;
+  }
 
   if (Array.isArray(input)) return input.map((v) => redactObject(v, seen));
 
@@ -82,6 +83,23 @@ const consoleFormat = fmt.printf(({ timestamp, level, module, message, stack, ..
   return `${timestamp} ${level} ${tag} ${redactText(String(message ?? ''))}${metaStr}${stackStr}`;
 });
 
+const transports = [
+  new winston.transports.Console({
+    format: fmt.combine(fmt.colorize(), fmt.timestamp({ format: 'HH:mm:ss' }), consoleFormat),
+  }),
+];
+
+try {
+  mkdirSync(logsDir, { recursive: true });
+  accessSync(logsDir, fsConstants.W_OK);
+  transports.unshift(
+    new winston.transports.File({ filename: path.join(logsDir, 'error.log'), level: 'error' }),
+    new winston.transports.File({ filename: path.join(logsDir, 'combined.log') })
+  );
+} catch {
+  // Degrade cleanly to console-only logging if the log directory is read-only.
+}
+
 const logger = winston.createLogger({
   level: config.LOG_LEVEL,
   format: fmt.combine(
@@ -90,13 +108,7 @@ const logger = winston.createLogger({
     redactFormat(),
     fmt.json()
   ),
-  transports: [
-    new winston.transports.File({ filename: path.join(logsDir, 'error.log'), level: 'error' }),
-    new winston.transports.File({ filename: path.join(logsDir, 'combined.log') }),
-    new winston.transports.Console({
-      format: fmt.combine(fmt.colorize(), fmt.timestamp({ format: 'HH:mm:ss' }), consoleFormat),
-    }),
-  ],
+  transports,
 });
 
 /** Create a child logger tagged with a module name. */

@@ -1,4 +1,5 @@
 import config from '../config.js';
+import { applyRedactionRules } from '../utils/redact.js';
 
 export class AppError extends Error {
   constructor(code, message, options = {}) {
@@ -51,13 +52,5 @@ export function toUserMessage(err) {
 
 export function sanitizeErrorText(text) {
   if (!config.PUBLIC_ERROR_REDACTION_ENABLED) return text;
-  return String(text ?? '')
-    .replace(/\bhf_[A-Za-z0-9]{20,}/g, '[REDACTED]')
-    .replace(/\brpa_[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
-    .replace(/\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, '[REDACTED]')
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
-    .replace(/[MN][A-Za-z\d_-]{20,}\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{20,}/g, '[REDACTED]')
-    .replace(/\b(authorization)\s*[:=]\s*(?:Bearer\s+)?[^\s,]+/gi, '$1=[REDACTED]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/\b(token|password|secret|api[_-]?key)\s*[:=]\s*[^\s,]+/gi, '$1=[REDACTED]');
+  return applyRedactionRules(text);
 }
