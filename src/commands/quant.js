@@ -84,10 +84,12 @@ export function pendingButtons(jobId, { requiresRunpodAck = false } = {}) {
 
 export function retryButtons(jobId, failed, variants) {
   const some = failed.length && failed.length < variants.length;
+  const rawLabel = some ? `Retry ${failed.join(', ')}` : 'Retry';
+  const label = rawLabel.length <= 80 ? rawLabel : `Retry ${failed.length} failed`;
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`bq:retry:${jobId}`)
-      .setLabel(some ? `Retry ${failed.join(', ')}` : 'Retry')
+      .setLabel(label)
       .setStyle(ButtonStyle.Secondary)
   );
 }
@@ -658,16 +660,37 @@ export async function handleQuant(interaction) {
     return interaction.editReply({ embeds: [embeds.error(title, detail)] });
   }
 
+  const effectiveQuote = job.quote || quote;
+  const effectiveRequiresRunpodAck = Boolean(
+    effectiveQuote.requires_runpod_spend_ack ||
+      (provider === 'auto' && String(effectiveQuote.provider_selected || '').toLowerCase() === 'runpod')
+  );
+  const effectiveCardFacts = {
+    ...cardFacts,
+    ...quoteFacts(effectiveQuote),
+  };
+  const jobForCard = {
+    ...job,
+    quote: effectiveQuote,
+    metadata: {
+      ...(job.metadata || {}),
+      channel_id: interaction.channelId,
+      card: effectiveCardFacts,
+    },
+  };
+
   const startedImmediately = job.status === controlPlane.JOB_STATUS.queued;
   const posted = await interaction.channel.send({
     embeds: [
-      cards.requestCard(job, {
+      cards.requestCard(jobForCard, {
         state: startedImmediately ? 'started' : 'pending',
         at: startedImmediately ? Date.now() : null,
       }),
     ],
     components: [
-      startedImmediately ? stopButtons(job.id) : pendingButtons(job.id, { requiresRunpodAck }),
+      startedImmediately
+        ? stopButtons(job.id)
+        : pendingButtons(job.id, { requiresRunpodAck: effectiveRequiresRunpodAck }),
     ],
   });
 
@@ -675,6 +698,7 @@ export async function handleQuant(interaction) {
     .patchJobMetadata(job.id, {
       channel_id: interaction.channelId,
       card_message_id: posted.id,
+      card: effectiveCardFacts,
     })
     .catch((err) => log.warn(`Could not persist card_message_id for ${job.id}: ${err.message}`));
 
@@ -690,9 +714,9 @@ export async function handleQuant(interaction) {
     attachJobStream({
       client: interaction.client,
       job: {
-        ...job,
+        ...jobForCard,
         metadata: {
-          ...(job.metadata || {}),
+          ...(jobForCard.metadata || {}),
           channel_id: interaction.channelId,
           card_message_id: posted.id,
         },
@@ -708,13 +732,13 @@ export async function handleQuant(interaction) {
     return;
   }
 
-  dmAdminsForApproval(interaction.client, job, posted.id, interaction.channelId).catch(() => {});
+  dmAdminsForApproval(interaction.client, jobForCard, posted.id, interaction.channelId).catch(() => {});
 
   await interaction.editReply({
     embeds: [
       embeds.success(
         'Request submitted',
-        requiresRunpodAck
+        effectiveRequiresRunpodAck
           ? 'Posted for admin approval (fell back from Colab to RunPod; admin must confirm RunPod spend).'
           : 'Your quantization request was posted for admin approval. You can cancel it before approval.'
       ),
@@ -796,6 +820,14 @@ function applyStreamEvent(state, ev) {
         r.stage = 'Resuming';
         r.message = payload.msg || 'Resuming from checkpoint on next Colab account';
       }
+    }
+    return;
+  }
+
+  if (kind === 'status' && payload.status === controlPlane.JOB_STATUS.interrupted) {
+    for (const r of targetRows()) {
+      r.stage = 'Preempted';
+      r.message = payload.error || payload.msg || 'Interrupted; waiting to stop or retry';
     }
     return;
   }

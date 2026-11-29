@@ -17,7 +17,7 @@ beforeEach(() => {
 });
 
 describe('recoverJobs over control plane SSE', () => {
-  it('re-attaches SSE streams for queued/running quant jobs with thread metadata', async () => {
+  it('re-attaches SSE streams for queued/running/interrupted quant jobs with thread metadata', async () => {
     mock.listJobs.mockResolvedValue({
       jobs: [
         {
@@ -26,6 +26,13 @@ describe('recoverJobs over control plane SSE', () => {
           model_id: 'org/model',
           status: 'running',
           metadata: { thread_id: 't1', progress_message_id: 'm1' },
+        },
+        {
+          id: 'job-int-1',
+          kind: 'quant',
+          model_id: 'org/preempted',
+          status: 'interrupted',
+          metadata: { thread_id: 't2', progress_message_id: 'm2' },
         },
         {
           id: 'job-2',
@@ -51,13 +58,14 @@ describe('recoverJobs over control plane SSE', () => {
     });
 
     expect(mock.listJobs).toHaveBeenCalledWith({
-      status: 'queued,running',
+      status: 'queued,running,interrupted',
       kind: 'quant',
       limit: 100,
     });
-    expect(count).toBe(1);
-    expect(resumed).toHaveLength(1);
-    expect(resumed[0]).toMatchObject({ job: { id: 'job-1' }, recovering: true });
+    expect(count).toBe(2);
+    expect(resumed).toHaveLength(2);
+    expect(resumed.map((r) => r.job.id)).toEqual(['job-1', 'job-int-1']);
+    expect(resumed[1]).toMatchObject({ job: { id: 'job-int-1', status: 'interrupted' }, recovering: true });
   });
 
   it('handles control plane unavailability gracefully on startup', async () => {

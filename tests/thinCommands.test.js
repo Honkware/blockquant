@@ -54,7 +54,7 @@ vi.mock('../src/services/exl3Index.js', () => ({
   findExl3Quants: async () => [],
 }));
 
-const { handleQuant, autocompleteQuant, attachJobStream } = await import('../src/commands/quant.js');
+const { handleQuant, autocompleteQuant, attachJobStream, retryButtons } = await import('../src/commands/quant.js');
 const { handleApproval, handleCancelButton } = await import('../src/commands/approval.js');
 const { handleConfig, handlePause, handleResume, handleDiag } = await import('../src/commands/admin.js');
 const { handleHealth, handleQueueStatus, handleHistory } = await import('../src/commands/info.js');
@@ -477,5 +477,149 @@ describe('attachJobStream SSE lifecycle', () => {
         expect.objectContaining({ result_message_id: expect.anything() })
       );
     }
+  });
+
+  it('caps retryButtons label at 80 characters for 12-variant partial failure', () => {
+    const all12 = [
+      '2.011', '2.511', '3.011', '3.511', '4.011', '4.511',
+      '5.011', '5.511', '6.011', '6.511', '7.011', '7.511',
+    ];
+    const failed11 = all12.slice(0, 11);
+    const row = retryButtons('job12345', failed11, all12);
+    const label = row.toJSON().components[0].label;
+    expect(label.length).toBeLessThanOrEqual(80);
+    expect(label).toBe('Retry 11 failed');
+  });
+
+  it('renders Preempted stage and error reason on SSE kind=status interrupted event', async () => {
+    mock.patchJobMetadata.mockResolvedValue({});
+    const progEdits = [];
+    const thread = {
+      id: 'th-int',
+      url: 'https://discord.com/channels/guild-1/th-int',
+      send: vi.fn(async () => ({
+        id: 'm-int',
+        edit: vi.fn(async (payload) => progEdits.push(payload)),
+        delete: vi.fn(async () => {}),
+      })),
+    };
+    const channel = {
+      id: 'ch-1',
+      threads: { create: vi.fn(async () => thread) },
+      messages: { fetch: vi.fn(async () => ({ edit: vi.fn(async () => {}) })) },
+    };
+    const job = {
+      id: 'job-int-sse',
+      kind: 'quant',
+      status: 'running',
+      model_id: 'Qwen/Qwen3-8B',
+      requester_id: 'u1',
+      requester_name: 'alice',
+      provider_selected: 'colab',
+      config: { variants: ['4.0'] },
+      quote: { provider_selected: 'colab', colab_tier: 'A100' },
+      metadata: { channel_id: 'ch-1', card_message_id: 'req-int' },
+      created_at: 1_730_000_000,
+    };
+
+    mock.subscribeJobEvents.mockImplementation((_id, { onEvent }) => ({
+      close: vi.fn(),
+      done: (async () => {
+        await onEvent({
+          kind: 'status',
+          stage: 'preempted',
+          payload: {
+            status: 'interrupted',
+            error: 'Preempted and no eligible Colab accounts remain in pool',
+          },
+        });
+      })(),
+    }));
+    mock.getJob.mockResolvedValue({ ...job, status: 'interrupted' });
+
+    await attachJobStream({ client: {}, job, channel });
+
+    expect(progEdits.length).toBeGreaterThanOrEqual(1);
+    const lastEmbed = progEdits[progEdits.length - 1].embeds[0].toJSON();
+    const rendered = JSON.stringify(lastEmbed);
+    expect(rendered).toContain('Preempted');
+    expect(rendered).toContain('no eligible Colab accounts');
+  });
+
+  it('syncs public approval card, button label, and metadata with authoritative job.quote RunPod fallback', async () => {
+    mock.quote.mockResolvedValue({
+      eligible: true,
+      provider_requested: 'auto',
+      provider_selected: 'colab',
+      fallback_to_runpod: false,
+      requires_runpod_spend_ack: false,
+      colab_tier: 'A100',
+      gpu_name: 'A100',
+      low_hours: 1.0,
+      high_hours: 2.0,
+      low_usd: 0,
+      high_usd: 0,
+      variants_to_run: ['4.0'],
+      already_uploaded: [],
+    });
+    const authoritativeRunpodQuote = {
+      eligible: true,
+      provider_requested: 'auto',
+      provider_selected: 'runpod',
+      fallback_to_runpod: true,
+      fallback_reason: 'All Colab accounts exhausted',
+      requires_runpod_spend_ack: true,
+      gpu_name: 'RTX 4090',
+      low_hours: 1.5,
+      high_hours: 3.0,
+      low_usd: 1.2,
+      high_usd: 2.4,
+      variants_to_run: ['4.0'],
+      already_uploaded: [],
+    };
+    mock.createJob.mockResolvedValue({
+      id: 'job-fallback-sync',
+      kind: 'quant',
+      status: 'pending_approval',
+      model_id: 'Qwen/Qwen3-8B',
+      requester_id: 'u1',
+      requester_name: 'alice',
+      provider_requested: 'auto',
+      provider_selected: 'runpod',
+      config: { variants: ['4.0'] },
+      quote: authoritativeRunpodQuote,
+      metadata: {
+        channel_id: 'ch-1',
+        card: { provider: 'Colab (A100)', estimate: 'Colab CU (~1.0-2.0h)' },
+      },
+    });
+    mock.patchJobMetadata.mockResolvedValue({});
+
+    const interaction = makeInteraction({ url: 'Qwen/Qwen3-8B', bpw: '4.0', provider: 'auto' });
+    await handleQuant(interaction);
+
+    expect(interaction.channel.send).toHaveBeenCalledTimes(1);
+    const postedPayload = interaction.channel.send.mock.calls[0][0];
+    const embedJson = postedPayload.embeds[0].toJSON();
+    const fields = Object.fromEntries(embedJson.fields.map((f) => [f.name, f.value]));
+    expect(fields.Provider).toContain('RunPod');
+    expect(fields.Provider).toContain('RTX 4090');
+    expect(fields.Estimate).toContain('$1.20');
+    expect(fields.Estimate).toContain('$2.40');
+
+    const approveBtn = postedPayload.components[0].toJSON().components[0];
+    expect(approveBtn.label).toBe('Approve (RunPod)');
+
+    expect(mock.patchJobMetadata).toHaveBeenCalledWith(
+      'job-fallback-sync',
+      expect.objectContaining({
+        channel_id: 'ch-1',
+        card_message_id: 'card-1',
+        card: expect.objectContaining({
+          provider: expect.stringContaining('RunPod'),
+          estimate: expect.stringContaining('$1.20'),
+        }),
+      })
+    );
   });
 });

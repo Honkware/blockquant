@@ -6,6 +6,9 @@ import { stoppedCard, threadRow } from '../utils/cards.js';
 import { isAdmin, isQuanter } from '../services/access.js';
 import { providerTag } from '../services/jobView.js';
 import { toUserMessage } from '../errors/taxonomy.js';
+import { STOPPABLE_STATUS_QUERY } from '../utils/jobStatus.js';
+
+export { STOPPABLE_STATUS_QUERY };
 
 const log = getLogger('cmd:stop');
 
@@ -90,7 +93,7 @@ function summary(result) {
 }
 
 async function resolveJob(userId, wanted) {
-  const resp = await controlPlane.listJobs({ status: 'queued,running', limit: 50 });
+  const resp = await controlPlane.listJobs({ status: STOPPABLE_STATUS_QUERY, limit: 50 });
   const live = resp?.jobs ?? [];
   if (wanted) {
     const key = wanted.trim().toLowerCase();
@@ -107,7 +110,9 @@ async function resolveJob(userId, wanted) {
 export async function autocompleteStop(interaction) {
   const typed = (interaction.options.getFocused() || '').trim().toLowerCase();
   const admin = isAdmin(interaction.user.id);
-  const resp = await controlPlane.listJobs({ status: 'queued,running', limit: 25 }).catch(() => ({ jobs: [] }));
+  const resp = await controlPlane
+    .listJobs({ status: STOPPABLE_STATUS_QUERY, limit: 25 })
+    .catch(() => ({ jobs: [] }));
   const jobs = (resp?.jobs ?? []).filter((j) => admin || (j.requester_id ?? j.userId) === interaction.user.id);
   const choices = jobs
     .filter((j) => {
@@ -125,7 +130,9 @@ export async function autocompleteStop(interaction) {
 }
 
 async function liveJobList() {
-  const resp = await controlPlane.listJobs({ status: 'queued,running', limit: 10 }).catch(() => ({ jobs: [] }));
+  const resp = await controlPlane
+    .listJobs({ status: STOPPABLE_STATUS_QUERY, limit: 10 })
+    .catch(() => ({ jobs: [] }));
   return (resp?.jobs ?? [])
     .map((j) => `\`${String(j.id).slice(0, 8)}\` · \`${j.model_id}\` · ${providerTag(j)} · <@${j.requester_id}>`)
     .join('\n');

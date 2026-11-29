@@ -15,6 +15,8 @@ COPY --from=deps --chown=node:node /app/node_modules ./node_modules
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src ./src
 
+RUN mkdir -p /app/logs && chown -R node:node /app
+
 USER node
 
 CMD ["node", "src/index.js"]

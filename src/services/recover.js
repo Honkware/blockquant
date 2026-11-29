@@ -1,5 +1,6 @@
 import * as controlPlane from './controlPlane.js';
 import { getLogger } from '../logger.js';
+import { STOPPABLE_STATUS_QUERY } from '../utils/jobStatus.js';
 
 const log = getLogger('recover');
 
@@ -12,7 +13,7 @@ export async function recoverJobs({ client, resume }) {
   let jobs = [];
   try {
     const resp = await controlPlane.listJobs({
-      status: 'queued,running',
+      status: STOPPABLE_STATUS_QUERY,
       kind: 'quant',
       limit: 100,
     });

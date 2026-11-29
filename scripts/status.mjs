@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 // Report active jobs from the BlockQuant control plane. Exits 1 if any jobs are in flight.
 import * as controlPlane from '../src/services/controlPlane.js';
+import { STOPPABLE_STATUS_QUERY } from '../src/utils/jobStatus.js';
 
-const resp = await controlPlane.listJobs({ status: 'queued,running', limit: 100 });
+const resp = await controlPlane.listJobs({
+  status: STOPPABLE_STATUS_QUERY,
+  limit: 100,
+});
 const live = resp?.jobs ?? [];
 
 const age = (tsSec) => {
