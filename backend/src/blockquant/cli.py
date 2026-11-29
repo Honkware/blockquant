@@ -163,8 +163,13 @@ def _run_colab_local(args: argparse.Namespace) -> int:
         or str(Path(tempfile.gettempdir()) / "blockquant-control-plane.db")
     )
     db = Database(resolved_db)
-    pool = ColabAccountPool(db=db, secret_key=args.secret_key)
+    pool: ColabAccountPool | None = None
     try:
+        pool = ColabAccountPool(
+            db=db,
+            secret_key=args.secret_key,
+            allow_missing_key=(args.colab_cmd != "add-account"),
+        )
         if args.colab_cmd == "list-accounts":
             include_disabled = not bool(args.active_only)
             _emit({"accounts": pool.list_accounts(include_disabled=include_disabled)}, as_json=args.as_json)
@@ -202,7 +207,8 @@ def _run_colab_local(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     finally:
-        pool.close()
+        if pool is not None:
+            pool.close()
         db.close()
 
 

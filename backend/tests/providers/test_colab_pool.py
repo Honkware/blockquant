@@ -21,13 +21,32 @@ def _mock_client(handler) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def test_fernet_encryption_supports_raw_key_and_passphrase_and_fails_closed():
+def test_fernet_encryption_supports_raw_key_and_passphrase_and_fails_closed(monkeypatch):
     db = Database(":memory:")
     try:
-        # Missing secret key fails closed lazily (not during __init__).
-        pool_missing = ColabAccountPool(db, secret_key="")
+        # Missing or empty secret key fails closed immediately during __init__.
+        monkeypatch.delenv("BLOCKQUANT_SECRET_KEY", raising=False)
         with pytest.raises(SecretKeyError):
-            pool_missing.enroll_account(label="acc-none", refresh_token="rt-secret-0")
+            ColabAccountPool(db, secret_key=None)
+        monkeypatch.setenv("BLOCKQUANT_SECRET_KEY", "")
+        with pytest.raises(SecretKeyError):
+            ColabAccountPool(db, secret_key=None)
+        with pytest.raises(SecretKeyError):
+            ColabAccountPool(db, secret_key="")
+
+        # allow_missing_key=True defers validation for server boot while keeping crypto fail-closed.
+        pool_missing = ColabAccountPool(db, secret_key="", allow_missing_key=True)
+        try:
+            with pytest.raises(SecretKeyError):
+                pool_missing.require_secret_key()
+            with pytest.raises(SecretKeyError):
+                pool_missing.encrypt_credentials({"refresh_token": "rt-0"})
+            with pytest.raises(SecretKeyError):
+                pool_missing.decrypt_credentials("gAAAAABfake")
+            with pytest.raises(SecretKeyError):
+                pool_missing.enroll_account(label="acc-none", refresh_token="rt-secret-0")
+        finally:
+            pool_missing.close()
 
         # Valid Fernet key works directly.
         fkey = Fernet.generate_key().decode("ascii")

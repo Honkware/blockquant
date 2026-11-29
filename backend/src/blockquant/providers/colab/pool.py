@@ -127,6 +127,7 @@ class ColabAccountPool:
         db: Database,
         *,
         secret_key: str | None = None,
+        allow_missing_key: bool = False,
         oauth_token_url: str | None = None,
         oauth_client_id: str | None = None,
         oauth_client_secret: str | None = None,
@@ -136,8 +137,9 @@ class ColabAccountPool:
         _now: Callable[[], float] = time.time,
     ) -> None:
         self._db = db
-        # None means read BLOCKQUANT_SECRET_KEY lazily from env; "" fails closed explicitly.
         self._secret_key = secret_key
+        if not allow_missing_key:
+            self.require_secret_key()
         self._oauth_token_url = oauth_token_url
         self._oauth_client_id = oauth_client_id
         self._oauth_client_secret = oauth_client_secret
