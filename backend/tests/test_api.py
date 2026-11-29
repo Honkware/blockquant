@@ -241,9 +241,12 @@ def test_preflight_and_quote_endpoints():
             headers=_auth("api-tok"),
             json={"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": "4.0", "provider": "colab", "size_gb": 15.2},
         )
-        assert q_colab.status_code == 200
-        assert q_colab.json()["eligible"] is False
-        assert q_colab.json()["provider_selected"] is None
+        assert q_colab.status_code == 503
+        q_colab_body = q_colab.json()
+        assert q_colab_body["eligible"] is False
+        assert q_colab_body["provider_selected"] is None
+        assert q_colab_body["fallback_to_runpod"] is False
+        assert q_colab_body["detail"]
 
 
 def test_job_lifecycle_approve_run_metadata_deny_cancel_stop_retry_and_leases():
@@ -2639,4 +2642,230 @@ def test_colab_oauth_google_env_fallbacks_and_userinfo_email(monkeypatch):
             assert "https://oauth.custom.test/userinfo" in seen_urls
     finally:
         oauth_http.close()
+
+
+def test_quote_explicit_colab_returns_503_on_hardware_cap_and_empty_pool():
+    from blockquant.db import Database
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db_with_pool = Database(":memory:")
+    pool_ready = ColabAccountPool(db_with_pool, secret_key="colab-quote-cap-key")
+    pool_ready.enroll_account(
+        label="pro-plus-cap",
+        refresh_token="rt-cap-1",
+        tier="pro_plus",
+        cu_balance=100.0,
+    )
+    app_with_pool = create_app(
+        db=db_with_pool,
+        colab_pool=pool_ready,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": ColabBackend(pool=pool_ready), "runpod": _FakeControlBackend()},
+    )
+    try:
+        with TestClient(app_with_pool) as client:
+            r_70b = client.post(
+                "/api/v1/quote",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "meta-llama/Llama-3.3-70B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "colab",
+                    "size_gb": 140.0,
+                    "params_b": 70.0,
+                },
+            )
+            assert r_70b.status_code == 503
+            body_70b = r_70b.json()
+            assert body_70b["eligible"] is False
+            assert body_70b["provider_selected"] is None
+            assert body_70b["fallback_to_runpod"] is False
+            assert body_70b["fallback_reason"]
+            assert body_70b["error"] == body_70b["fallback_reason"]
+            assert body_70b["detail"] == body_70b["fallback_reason"]
+            assert isinstance(body_70b["conflicts"], list)
+    finally:
+        pool_ready.close()
+        db_with_pool.close()
+
+    db_empty = Database(":memory:")
+    pool_empty = ColabAccountPool(db_empty, secret_key="colab-quote-empty-key")
+    app_empty = create_app(
+        db=db_empty,
+        colab_pool=pool_empty,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": ColabBackend(pool=pool_empty), "runpod": _FakeControlBackend()},
+    )
+    try:
+        with TestClient(app_empty) as client:
+            r_7b = client.post(
+                "/api/v1/quote",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "colab",
+                    "size_gb": 15.2,
+                    "params_b": 7.0,
+                },
+            )
+            assert r_7b.status_code == 503
+            body_7b = r_7b.json()
+            assert body_7b["eligible"] is False
+            assert body_7b["provider_selected"] is None
+            assert body_7b["fallback_to_runpod"] is False
+            assert body_7b["fallback_reason"]
+            assert body_7b["detail"] == body_7b["fallback_reason"]
+    finally:
+        pool_empty.close()
+        db_empty.close()
+
+
+def test_quanter_role_pending_cancel_and_atomic_slot_lease_enforcement():
+    backend = _FakeControlBackend()
+    hold = threading.Event()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(hold_event=hold),
+    )
+    with TestClient(app) as client:
+        missing_req = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "role": "quanter",
+            },
+        )
+        assert missing_req.status_code == 422
+
+        # role=quanter stays pending_approval and can be cancelled before approval.
+        j_cancel = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-role-1",
+                "role": "quanter",
+            },
+        )
+        assert j_cancel.status_code == 201
+        assert j_cancel.json()["status"] == "pending_approval"
+        assert j_cancel.json()["config"]["quanter_slot"] is True
+        assert j_cancel.json()["config"]["requester_role"] == "quanter"
+        cancelled = client.post(
+            f"/api/v1/jobs/{j_cancel.json()['id']}/cancel",
+            headers=_auth("api-tok"),
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == "cancelled"
+
+        # Two pending quanter jobs: approving the first blocks creating a third and approving the second.
+        j1 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-role-1",
+                "role": "quanter",
+            },
+        )
+        assert j1.status_code == 201
+        j1_id = j1.json()["id"]
+
+        j2 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["5.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-role-1",
+                "role": "quanter",
+            },
+        )
+        assert j2.status_code == 201
+        j2_id = j2.json()["id"]
+
+        app1 = client.post(
+            f"/api/v1/jobs/{j1_id}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert app1.status_code == 200
+        assert app1.json()["status"] == "queued"
+
+        j3 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["6.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-role-1",
+                "role": "quanter",
+            },
+        )
+        assert j3.status_code == 409
+
+        app2 = client.post(
+            f"/api/v1/jobs/{j2_id}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert app2.status_code == 409
+
+        # Stopping j1 releases the quanter lease so j2 can be approved.
+        for _ in range(50):
+            if client.get(f"/api/v1/jobs/{j1_id}", headers=_auth("api-tok")).json()["runs"]:
+                break
+            time.sleep(0.01)
+        stopped = client.post(
+            f"/api/v1/jobs/{j1_id}/stop",
+            headers=_auth("api-tok"),
+            json={"stopped_by": "admin-1"},
+        )
+        assert stopped.status_code == 200
+        assert stopped.json()["job"]["status"] == "stopped"
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        app2_retry = client.post(
+            f"/api/v1/jobs/{j2_id}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert app2_retry.status_code == 200
+        assert app2_retry.json()["status"] == "queued"
+
+        # role=admin promotes is_admin=True and bypasses single-slot quanter limits.
+        adm_job = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-role-1",
+                "role": "admin",
+                "is_quanter": True,
+            },
+        )
+        assert adm_job.status_code == 201
+        assert adm_job.json()["config"]["quanter_slot"] is False
+
+        hold.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
 

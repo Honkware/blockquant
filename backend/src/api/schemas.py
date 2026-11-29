@@ -103,6 +103,7 @@ class CreateJobRequest(BaseModel):
     provider: Literal["auto", "colab", "runpod"] = "auto"
     requester_id: str = ""
     requester_name: str = ""
+    role: Literal["user", "quanter", "admin"] | None = None
     is_quanter: bool = False
     is_admin: bool = False
     auto_start: bool = False
@@ -175,6 +176,8 @@ class CreateJobRequest(BaseModel):
 
     @model_validator(mode="after")
     def _v_job(self) -> CreateJobRequest:
+        if self.role == "admin":
+            self.is_admin = True
         if self.sc_lite and not self.sc:
             raise ValueError("sc_lite requires sc=True")
         if self.sc and self.head_bits is None:

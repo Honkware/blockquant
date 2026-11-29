@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from api.auth import require_admin_token, require_api_token
 from api.executor import LEASE_TTL_S, _safe_positive_float, _safe_positive_int
@@ -104,7 +104,7 @@ def preflight_endpoint(payload: PreflightRequest, request: Request) -> dict[str,
 
 
 @router.post("/api/v1/quote", dependencies=[Depends(require_api_token)])
-def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
+def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
     settings = request.app.state.db.get_settings()
     max_v = int(settings.get("max_variants", 12))
     if len(payload.variants) > max_v:
@@ -187,6 +187,10 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> dict[str, Any]:
     )
     out = dict(result)
     out["conflicts"] = conflicts
+    if payload.provider == "colab":
+        if not out.get("eligible", False) or out.get("provider_selected") != "colab":
+            reason = out.get("fallback_reason") or out.get("error") or "Colab backend is unavailable"
+            return JSONResponse(status_code=503, content={**out, "detail": reason})
     return out
 
 
@@ -253,6 +257,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             )
 
     immediate_start = bool(payload.auto_start or payload.is_quanter)
+    quanter_scoped = bool((payload.is_quanter or payload.role == "quanter") and not payload.is_admin)
     needs_spend_ack = bool(quote.get("requires_runpod_spend_ack")) or (
         payload.provider == "auto" and quote.get("provider_selected") == "runpod"
     )
@@ -266,15 +271,18 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     acquired_leases: list[str] = []
 
     try:
-        if payload.is_quanter and not payload.is_admin:
+        if quanter_scoped:
             if not payload.requester_id:
                 raise HTTPException(status_code=422, detail="requester_id is required for quanter jobs")
             lease_key = f"quanter:{payload.requester_id}"
             if db.count_active_jobs_for_requester(payload.requester_id) > 0:
                 raise HTTPException(status_code=409, detail="Quanter already has an active job")
-            if not db.acquire_lease(lease_key, job_id, "quanter", LEASE_TTL_S):
+            if immediate_start:
+                if not db.acquire_lease(lease_key, job_id, "quanter", LEASE_TTL_S):
+                    raise HTTPException(status_code=409, detail="Quanter active job slot is already held")
+                acquired_leases.append(lease_key)
+            elif db.get_lease(lease_key) is not None:
                 raise HTTPException(status_code=409, detail="Quanter active job slot is already held")
-            acquired_leases.append(lease_key)
 
         status = "queued" if immediate_start else "pending_approval"
         variants_to_run = [v for v in payload.variants if v not in set(payload.already_uploaded)]
@@ -318,6 +326,8 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "test_prompt": payload.test_prompt,
             "cal_rows": payload.cal_rows,
             "cal_cols": payload.cal_cols,
+            "requester_role": payload.role,
+            "quanter_slot": quanter_scoped,
         }
 
         job = db.create_job(
@@ -442,7 +452,10 @@ def approve_job(
         )
 
     is_catbench = job.get("kind") == "catbench"
+    requester_id = str(job.get("requester_id") or "")
+    is_quanter_slot = (not is_catbench) and bool((job.get("config") or {}).get("quanter_slot")) and bool(requester_id)
     acquired_catbench_lease = False
+    acquired_quanter_lease: str | None = None
     now = time.time()
 
     if is_catbench:
@@ -489,6 +502,55 @@ def approve_job(
         assert updated_row is not None
         updated = db._row_to_job(updated_row)
         acquired_catbench_lease = True
+    elif is_quanter_slot:
+        lease_key = f"quanter:{requester_id}"
+        with db.transaction() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+            if row["status"] != "pending_approval":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Job {job_id!r} cannot be approved from status {row['status']!r}",
+                )
+            conn.execute(
+                "DELETE FROM leases WHERE lease_key = ? AND expires_at <= ?",
+                (lease_key, now),
+            )
+            existing_lease = conn.execute(
+                "SELECT owner_id FROM leases WHERE lease_key = ? AND expires_at > ?",
+                (lease_key, now),
+            ).fetchone()
+            active_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE requester_id = ? AND status IN ('queued', 'running')",
+                (requester_id,),
+            ).fetchone()
+            if existing_lease is not None or (active_row is not None and int(active_row["c"]) > 0):
+                raise HTTPException(status_code=409, detail="Quanter already has an active job")
+            conn.execute(
+                """
+                INSERT INTO leases (lease_key, owner_id, kind, expires_at, acquired_at, updated_at, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (lease_key, job_id, "quanter", now + float(LEASE_TTL_S), now, now, "{}"),
+            )
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'queued', approved_by = ?, approved_at = ?, updated_at = ?
+                WHERE id = ? AND status = 'pending_approval'
+                """,
+                (body.approved_by or None, now, now, job_id),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Job {job_id!r} cannot be approved from status {row['status']!r}",
+                )
+            updated_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        assert updated_row is not None
+        updated = db._row_to_job(updated_row)
+        acquired_quanter_lease = lease_key
     else:
         ok, updated = db.transition_job_status(
             job_id,
@@ -516,6 +578,8 @@ def approve_job(
     except Exception:
         if acquired_catbench_lease:
             db.release_lease("catbench:global", owner_id=job_id)
+        if acquired_quanter_lease:
+            db.release_lease(acquired_quanter_lease, owner_id=job_id)
         raise
     return updated
 
