@@ -496,14 +496,14 @@ def evaluate_colab_eligibility(
 
     pool_available = False
     pool_reason = "No Colab accounts configured"
-    if colab_pool is not None:
-        st = colab_pool.pool_status()
-        pool_available = bool(st.get("available"))
-        pool_reason = st.get("reason") or pool_reason
-    elif colab_backend is not None:
+    if colab_backend is not None:
         qs = colab_backend.quota_status()
         pool_available = bool(qs.available)
         pool_reason = str((qs.details or {}).get("reason") or "Colab quota unavailable")
+    elif colab_pool is not None:
+        st = colab_pool.pool_status()
+        pool_available = bool(st.get("available"))
+        pool_reason = st.get("reason") or pool_reason
 
     if not pool_available:
         return {"eligible": False, "reason": pool_reason}

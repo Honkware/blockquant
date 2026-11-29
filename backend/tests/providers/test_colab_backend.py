@@ -953,3 +953,99 @@ def test_colab_client_delayed_stream_after_execute_reply_and_shell_error_fallbac
             server.shutdown()
             client.close()
             http_client.close()
+
+
+def test_quota_status_refreshes_live_ccu_info_and_handles_exhaustion_and_errors():
+    db = Database(":memory:")
+    try:
+        pool = ColabAccountPool(db, secret_key="live-quota-test-key")
+        acc = pool.enroll_account(
+            label="pro-acct",
+            refresh_token="rt-live-1",
+            access_token="at-live-1",
+            token_expiry=time.time() + 3600.0,
+            tier="pro",
+        )
+        state = {"balance": 140.0, "burn": 5.2, "tier": "pro_plus", "fail": False}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/tun/m/ccu-info"):
+                if state["fail"]:
+                    return httpx.Response(503, text="unavailable")
+                payload = {
+                    "currentBalance": state["balance"],
+                    "consumptionRateHourly": state["burn"],
+                    "proTier": state["tier"],
+                    "eligibleGpus": ["A100", "L4"],
+                }
+                return httpx.Response(200, text=")]}'\n" + json.dumps(payload))
+            return httpx.Response(404)
+
+        http_client = httpx.Client(transport=httpx.MockTransport(handler))
+        client = ColabClient(http_client=http_client, api_base_url="https://colab.test")
+        backend = ColabBackend(pool, client=client, _sleep=lambda _: None)
+        try:
+            q1 = backend.quota_status()
+            assert q1.available is True
+            assert q1.balance == pytest.approx(140.0)
+            assert q1.rate_per_hour == pytest.approx(5.2)
+            assert q1.details["best_tier"] == "pro_plus"
+            stored = pool.get_account(acc["id"])
+            assert stored["cu_balance"] == pytest.approx(140.0)
+            assert stored["tier"] == "pro_plus"
+
+            # Transient ccu-info error must preserve previously cached balances.
+            state["fail"] = True
+            q_err = backend.quota_status()
+            assert q_err.available is True
+            assert q_err.balance == pytest.approx(140.0)
+
+            # Live balance drop to 0.0 must flip available from True to False.
+            state["fail"] = False
+            state["balance"] = 0.0
+            q_zero = backend.quota_status()
+            assert q_zero.available is False
+            assert q_zero.details["eligible_accounts"] == 0
+            assert "out of compute units" in (q_zero.details["reason"] or "")
+        finally:
+            client.close()
+            http_client.close()
+    finally:
+        db.close()
+
+
+def test_quota_status_skips_ccu_refresh_when_secret_key_missing(tmp_path, monkeypatch):
+    db_file = tmp_path / "missing_key.sqlite3"
+    seed_db = Database(db_file)
+    seed_pool = ColabAccountPool(seed_db, secret_key="seed-secret-key")
+    try:
+        seed_pool.enroll_account(
+            label="acct-no-key",
+            refresh_token="rt-secret",
+            access_token="at-secret",
+            token_expiry=time.time() + 3600.0,
+            tier="pro",
+        )
+    finally:
+        seed_pool.close()
+        seed_db.close()
+
+    monkeypatch.setenv("BLOCKQUANT_SECRET_KEY", "")
+    db = Database(db_file)
+    calls: list[str] = []
+
+    class _SpyClient:
+        def ccu_info(self, access_token: str, *, refresh_token_cb=None):
+            calls.append(access_token)
+            return {"cu_balance": 100.0, "cu_burn_rate": 2.0, "tier": "pro_plus"}
+
+    try:
+        pool = ColabAccountPool(db, allow_missing_key=True)
+        backend = ColabBackend(pool, client=_SpyClient(), _sleep=lambda _: None)
+        qs = backend.quota_status()
+        assert qs.available is False
+        assert qs.details["reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
+        assert calls == []
+    finally:
+        db.close()
+

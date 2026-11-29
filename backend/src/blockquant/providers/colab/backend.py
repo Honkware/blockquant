@@ -129,6 +129,7 @@ class ColabBackend(ComputeBackend):
         cooldown_on_quota_s: float = 1800.0,
         cooldown_on_preempt_s: float = 300.0,
         lease_ttl_s: float = 600.0,
+        refresh_quota_on_status: bool = True,
         _sleep: Callable[[float], None] = time.sleep,
         _now: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -138,6 +139,7 @@ class ColabBackend(ComputeBackend):
         self._cooldown_on_quota_s = float(cooldown_on_quota_s)
         self._cooldown_on_preempt_s = float(cooldown_on_preempt_s)
         self._lease_ttl_s = float(lease_ttl_s)
+        self._refresh_quota_on_status = bool(refresh_quota_on_status)
         self._sleep = _sleep
         self._now = _now
 
@@ -175,7 +177,37 @@ class ColabBackend(ComputeBackend):
     def work_root(self, handle: InstanceHandle) -> str:
         return self.WORK_ROOT
 
+    def refresh_pool_quotas(self) -> None:
+        if not self._refresh_quota_on_status or not hasattr(self._client, "ccu_info"):
+            return
+        if not self._pool._resolve_secret_key().strip():
+            return
+        now = self._pool._now()
+        for acc in self._pool.list_accounts(include_disabled=False):
+            cd = acc.get("cooldown_until")
+            if cd is not None and float(cd) > now:
+                continue
+            acc_id = str(acc.get("id") or "")
+            if not acc_id:
+                continue
+            try:
+                token = self._pool.refresh_access_token(acc_id)
+                info = self._client.ccu_info(
+                    token,
+                    refresh_token_cb=lambda aid=acc_id: self._pool.refresh_access_token(aid, force=True),
+                )
+                if isinstance(info, dict):
+                    self._pool.update_quota(
+                        acc_id,
+                        cu_balance=info.get("cu_balance"),
+                        cu_burn_rate=info.get("cu_burn_rate"),
+                        tier=info.get("tier"),
+                    )
+            except Exception:
+                continue
+
     def quota_status(self) -> QuotaStatus:
+        self.refresh_pool_quotas()
         summary = self._pool.pool_status()
         return QuotaStatus(
             provider=self.name,

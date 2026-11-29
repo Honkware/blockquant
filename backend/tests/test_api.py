@@ -1258,7 +1258,7 @@ def test_cross_account_colab_preemption_resume_and_pool_exhaustion():
 
     class _FakeColabResumeBackend(ColabBackend):
         def __init__(self, p: ColabAccountPool) -> None:
-            super().__init__(p)
+            super().__init__(p, refresh_quota_on_status=False)
             self.seq = 0
 
         def provision(self, spec: ComputeSpec) -> InstanceHandle:
@@ -1480,7 +1480,7 @@ def test_health_redacts_colab_cu_balance_and_burn_rate_for_non_admin():
             colab_pool=pool,
             api_token="api-tok",
             admin_token="adm-tok",
-            backends={"colab": ColabBackend(pool)},
+            backends={"colab": ColabBackend(pool, refresh_quota_on_status=False)},
         )
         with TestClient(app) as client:
             for headers in ({}, _auth("api-tok")):
@@ -2662,7 +2662,7 @@ def test_quote_explicit_colab_returns_503_on_hardware_cap_and_empty_pool():
         colab_pool=pool_ready,
         api_token="api-tok",
         admin_token="adm-tok",
-        backends={"colab": ColabBackend(pool=pool_ready), "runpod": _FakeControlBackend()},
+        backends={"colab": ColabBackend(pool=pool_ready, refresh_quota_on_status=False), "runpod": _FakeControlBackend()},
     )
     try:
         with TestClient(app_with_pool) as client:
@@ -3198,4 +3198,96 @@ def test_seeded_colab_db_without_secret_key_reports_colab_unavailable(tmp_path, 
         assert qbody["provider_selected"] is None
         assert qbody["fallback_reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
         assert qbody["detail"] == "BLOCKQUANT_SECRET_KEY is not configured"
+
+
+def test_health_and_auto_quote_reflect_live_colab_ccu_info_and_exhaustion():
+    import json
+
+    import httpx
+
+    from blockquant.db import Database
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.client import ColabClient
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db = Database(":memory:")
+    pool = ColabAccountPool(db, secret_key="live-api-ccu-key")
+    pool.enroll_account(
+        label="live-pro",
+        refresh_token="rt-live-api",
+        access_token="at-live-api",
+        token_expiry=time.time() + 3600.0,
+        tier="pro",
+    )
+    balance_state = {"cu": 140.0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/tun/m/ccu-info"):
+            body = {
+                "currentBalance": balance_state["cu"],
+                "consumptionRateHourly": 6.5,
+                "proTier": "pro_plus",
+            }
+            return httpx.Response(200, text=")]}'\n" + json.dumps(body))
+        return httpx.Response(404)
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    colab_client = ColabClient(http_client=http_client, api_base_url="https://colab.test")
+    colab_be = ColabBackend(pool, client=colab_client, _sleep=lambda _: None)
+    app = create_app(
+        db=db,
+        colab_pool=pool,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": colab_be, "runpod": _FakeControlBackend()},
+    )
+    try:
+        with TestClient(app) as client:
+            h_admin = client.get("/api/v1/health", headers=_auth("adm-tok"))
+            assert h_admin.status_code == 200
+            colab_h = h_admin.json()["providers"]["colab"]
+            assert colab_h["available"] is True
+            assert colab_h["balance"] == pytest.approx(140.0)
+            assert colab_h["rate_per_hour"] == pytest.approx(6.5)
+
+            q1 = client.post(
+                "/api/v1/quote",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "auto",
+                    "size_gb": 15.2,
+                    "params_b": 7.0,
+                },
+            )
+            assert q1.status_code == 200
+            assert q1.json()["provider_selected"] == "colab"
+            assert q1.json()["fallback_to_runpod"] is False
+
+            # Exhaust live CU balance; auto quote must flip to RunPod with explicit spend ack.
+            balance_state["cu"] = 0.0
+            q2 = client.post(
+                "/api/v1/quote",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "auto",
+                    "size_gb": 15.2,
+                    "params_b": 7.0,
+                },
+            )
+            assert q2.status_code == 200
+            body2 = q2.json()
+            assert body2["provider_selected"] == "runpod"
+            assert body2["fallback_to_runpod"] is True
+            assert body2["requires_runpod_spend_ack"] is True
+            assert "out of compute units" in (body2["fallback_reason"] or "")
+    finally:
+        colab_client.close()
+        http_client.close()
+        pool.close()
+        db.close()
+
 

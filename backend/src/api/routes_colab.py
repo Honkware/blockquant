@@ -255,6 +255,29 @@ def colab_oauth_callback(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    if access_token:
+        backends = getattr(request.app.state, "backends", None) or {}
+        colab_be = backends.get("colab")
+        client = getattr(colab_be, "_client", None) if colab_be is not None else None
+        if (
+            client is not None
+            and getattr(colab_be, "_refresh_quota_on_status", True)
+            and hasattr(client, "ccu_info")
+        ):
+            try:
+                info = client.ccu_info(access_token)
+                if isinstance(info, dict):
+                    updated = pool.update_quota(
+                        account["id"],
+                        cu_balance=info.get("cu_balance"),
+                        cu_burn_rate=info.get("cu_burn_rate"),
+                        tier=info.get("tier"),
+                    )
+                    if updated is not None:
+                        account = updated
+            except Exception:
+                pass
+
     return {
         "enrolled": True,
         "id": account["id"],
