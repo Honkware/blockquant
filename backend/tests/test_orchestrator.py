@@ -12,6 +12,7 @@ import pytest
 from blockquant.orchestrator import JobRunSpec, RemoteJobRunner, build_runner_bundle
 from blockquant.providers.base import (
     BackendCapabilities,
+    BackendError,
     BackendTimeoutError,
     BootstrapError,
     ComputeBackend,
@@ -498,3 +499,26 @@ def test_bound_backend_runs_compute_spec_and_cleans_up_on_spawn_error():
     with pytest.raises(RuntimeError, match="spawn exploded"):
         failing_runner.run(spec=spec, job_config={"kind": "quant"}, poll_interval_s=0.01)
     assert len(failing_backend.terminated) == 1
+
+
+def test_cancellation_during_wait_ready_exception_returns_cancelled_and_terminates():
+    cancel_ev = threading.Event()
+    events: list[dict[str, Any]] = []
+
+    class _EvictedWaitReadyBackend(FakeBackend):
+        def wait_ready(self, handle: InstanceHandle, timeout_s: int = 600) -> InstanceHandle:
+            cancel_ev.set()
+            raise BackendError(f"Pod {handle.instance_id} was terminated")
+
+    backend = _EvictedWaitReadyBackend()
+    out = RemoteJobRunner(
+        on_event=events.append,
+        cancel_event=cancel_ev,
+        _sleep=lambda _: None,
+    ).run(backend, _spec())
+
+    assert out.status == "cancelled"
+    assert out.error is None
+    assert backend.terminated == ["inst-1"]
+    assert any(ev.get("stage") == "cancelled" for ev in events)
+

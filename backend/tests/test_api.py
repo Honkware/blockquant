@@ -15,6 +15,7 @@ from api.main import create_app
 from blockquant.orchestrator import RunOutcome
 from blockquant.providers.base import (
     BackendCapabilities,
+    BackendError,
     ComputeBackend,
     ComputeSpec,
     ExecResult,
@@ -3736,4 +3737,184 @@ def test_retry_donor_edge_cases_variant_whitespace_and_none_fallback():
         assert b3["config"]["donor_bpw"] == "6.0"
         assert b3["quote"]["needs_donor"] is True
         assert b3["quote"]["donor_bpw"] == "6.0"
+
+
+def test_stop_race_with_fast_eviction_preserves_stopped_status_and_attribution():
+    def _run_case(*, custom_raising_runner: bool) -> None:
+        in_wait_ready = threading.Event()
+        evicted = threading.Event()
+        term_calls = {"n": 0}
+        term_lock = threading.Lock()
+
+        class _EvictionRaceBackend(_FakeControlBackend):
+            def provision(self, spec: ComputeSpec) -> InstanceHandle:
+                self.provisioned.append(spec)
+                return InstanceHandle(
+                    backend="runpod",
+                    instance_id="pod-race-1",
+                    gpu_type=spec.gpu_type or "NVIDIA GeForce RTX 4090",
+                    gpu_count=spec.gpu_count,
+                    vram_gb=24,
+                    cost_per_hour=0.45,
+                )
+
+            def wait_ready(self, handle: InstanceHandle, timeout_s: int = 600) -> InstanceHandle:
+                in_wait_ready.set()
+                evicted.wait(timeout=5.0)
+                raise BackendError(f"Pod {handle.instance_id} was terminated")
+
+            def terminate(self, handle: InstanceHandle) -> bool:
+                with term_lock:
+                    term_calls["n"] += 1
+                    call_num = term_calls["n"]
+                evicted.set()
+                if call_num == 1:
+                    time.sleep(0.08)
+                self.terminated.append(handle.instance_id)
+                return True
+
+        runner_factory = None
+        if custom_raising_runner:
+            def _raising_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+                class _RaisingRunner:
+                    def run(self, b, spec):
+                        h = b.provision(spec.compute)
+                        if on_handle:
+                            on_handle(h)
+                        try:
+                            b.wait_ready(h, timeout_s=spec.ready_timeout_s)
+                        finally:
+                            b.terminate(h)
+
+                return _RaisingRunner()
+
+            runner_factory = _raising_factory
+
+        backend = _EvictionRaceBackend()
+        app = create_app(
+            db_path=":memory:",
+            api_token="api-tok",
+            admin_token="adm-tok",
+            backends={"runpod": backend},
+            runner_factory=runner_factory,
+        )
+        with TestClient(app) as client:
+            created = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "runpod",
+                    "auto_start": True,
+                },
+            )
+            assert created.status_code == 201
+            job_id = created.json()["id"]
+            assert in_wait_ready.wait(timeout=5.0)
+
+            stopped = client.post(
+                f"/api/v1/jobs/{job_id}/stop",
+                headers=_auth("api-tok"),
+                json={"stopped_by": "ops-race", "reason": "operator abort"},
+            )
+            assert stopped.status_code == 200
+            stop_body = stopped.json()
+            assert "pod-race-1" in stop_body["terminated_instances"]
+            job = stop_body["job"]
+            assert job["status"] == "stopped"
+            assert job["stopped_by"] == "ops-race"
+            assert "BackendError" not in (job.get("error") or "")
+            assert job["failed_at"] is None
+            assert job["stopped_at"] is not None
+
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            settled = client.get(f"/api/v1/jobs/{job_id}", headers=_auth("api-tok")).json()
+            assert settled["status"] == "stopped"
+            assert settled["stopped_by"] == "ops-race"
+            assert "BackendError" not in (settled.get("error") or "")
+            assert settled["failed_at"] is None
+            assert settled["stopped_at"] is not None
+            assert len(settled["runs"]) == 1
+            for run in settled["runs"]:
+                assert run["status"] == "stopped"
+                assert run["error"] is None
+
+    _run_case(custom_raising_runner=False)
+    _run_case(custom_raising_runner=True)
+
+
+def test_concurrent_double_stop_returns_stopped_without_duplicate_events():
+    in_wait = threading.Event()
+    evicted = threading.Event()
+
+    class _SlowStopBackend(_FakeControlBackend):
+        def wait_ready(self, handle: InstanceHandle, timeout_s: int = 600) -> InstanceHandle:
+            in_wait.set()
+            evicted.wait(timeout=5.0)
+            raise BackendError(f"Pod {handle.instance_id} was terminated")
+
+        def terminate(self, handle: InstanceHandle) -> bool:
+            evicted.set()
+            time.sleep(0.05)
+            return super().terminate(handle)
+
+    backend = _SlowStopBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "auto_start": True,
+            },
+        )
+        assert created.status_code == 201
+        job_id = created.json()["id"]
+        assert in_wait.wait(timeout=5.0)
+
+        results: list[tuple[int, dict[str, Any]]] = []
+        barrier = threading.Barrier(2)
+
+        def _do_stop(who: str) -> None:
+            barrier.wait(timeout=5.0)
+            resp = client.post(
+                f"/api/v1/jobs/{job_id}/stop",
+                headers=_auth("api-tok"),
+                json={"stopped_by": who, "reason": "concurrent stop"},
+            )
+            results.append((resp.status_code, resp.json()))
+
+        t1 = threading.Thread(target=_do_stop, args=("op-a",))
+        t2 = threading.Thread(target=_do_stop, args=("op-b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        codes = sorted(code for code, _ in results)
+        assert codes in ([200, 200], [200, 409])
+        for code, body in results:
+            if code == 200:
+                assert body["job"]["status"] == "stopped"
+        final = app.state.db.get_job(job_id, include_runs=True)
+        assert final is not None
+        assert final["status"] == "stopped"
+        assert final["stopped_by"] in ("op-a", "op-b")
+        assert final["failed_at"] is None
+        stopped_events = [
+            ev for ev in app.state.db.list_events(job_id)
+            if ev["kind"] == "status" and ev["payload"].get("status") == "stopped"
+        ]
+        assert len(stopped_events) == 1
 

@@ -515,6 +515,11 @@ class RemoteJobRunner:
                     last_heartbeat = now
 
                 if not backend.is_alive(handle):
+                    if self._cancelled():
+                        self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                        return self._finalize_outcome(
+                            "cancelled", handle, t_provisioned, events_seen, recent_logs
+                        )
                     if terminal_success_seen or terminal_error_msg is not None:
                         break
                     self._emit(
@@ -603,6 +608,11 @@ class RemoteJobRunner:
                 )
 
             if not alive_at_end:
+                if self._cancelled():
+                    self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                    return self._finalize_outcome(
+                        "cancelled", handle, t_provisioned, events_seen, recent_logs
+                    )
                 if terminal_error_msg is not None:
                     return self._finalize_outcome(
                         "failed",
@@ -634,6 +644,12 @@ class RemoteJobRunner:
                     last_offset=events_offset,
                 )
 
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                return self._finalize_outcome(
+                    "cancelled", handle, t_provisioned, events_seen, recent_logs
+                )
+
             return self._finalize_outcome(
                 "failed",
                 handle,
@@ -643,8 +659,20 @@ class RemoteJobRunner:
                 error=terminal_error_msg or _diagnose_failure(list(recent_logs)),
             )
         except PreemptedRun as exc:
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                return self._finalize_outcome(
+                    "cancelled", handle, t_provisioned, events_seen, recent_logs
+                )
             if handle is not None and exc.handle is None:
                 exc.handle = handle
+            raise
+        except Exception:
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                return self._finalize_outcome(
+                    "cancelled", handle, t_provisioned, events_seen, recent_logs
+                )
             raise
         finally:
             if handle is not None:
