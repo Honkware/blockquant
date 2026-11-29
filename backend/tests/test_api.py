@@ -1455,4 +1455,215 @@ def test_executor_pre_run_fast_fail_guard_does_not_clobber_stopped_job():
         db.close()
 
 
+def test_health_redacts_colab_cu_balance_and_burn_rate_for_non_admin():
+    from blockquant.db import Database
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db = Database(":memory:")
+    try:
+        pool = ColabAccountPool(db, secret_key="health-redact-key")
+        pool.enroll_account(
+            label="ops-colab",
+            refresh_token="rt-health",
+            access_token="at-health",
+            token_expiry=time.time() + 3600.0,
+            tier="pro_plus",
+            cu_balance=88.5,
+            cu_burn_rate=4.2,
+        )
+        app = create_app(
+            db=db,
+            colab_pool=pool,
+            api_token="api-tok",
+            admin_token="adm-tok",
+            backends={"colab": ColabBackend(pool)},
+        )
+        with TestClient(app) as client:
+            for headers in ({}, _auth("api-tok")):
+                resp = client.get("/api/v1/health", headers=headers)
+                assert resp.status_code == 200
+                colab = resp.json()["providers"]["colab"]
+                assert colab["available"] is True
+                assert colab["balance"] is None
+                assert colab["rate_per_hour"] is None
+                assert "total_cu_balance" not in colab["details"]
+                assert "burn_rate" not in colab["details"]
+
+            resp_admin = client.get("/api/v1/health", headers=_auth("adm-tok"))
+            assert resp_admin.status_code == 200
+            colab_admin = resp_admin.json()["providers"]["colab"]
+            assert colab_admin["balance"] == 88.5
+            assert colab_admin["rate_per_hour"] == 4.2
+            assert colab_admin["details"]["total_cu_balance"] == 88.5
+            assert colab_admin["details"]["burn_rate"] == 4.2
+    finally:
+        db.close()
+
+
+def test_create_app_custom_colab_backend_consults_quota_status():
+    class _CustomColabBackend(_FakeControlBackend):
+        name = "colab"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.quota_calls = 0
+
+        def capabilities(self) -> BackendCapabilities:
+            return BackendCapabilities(
+                name="colab",
+                max_gpu_count=1,
+                supports_ssh=False,
+                supports_spot_resume=True,
+                supports_disk_sizing=False,
+                gpu_tiers=("L4", "A100", "H100"),
+                billing_unit="cu",
+            )
+
+        def quota_status(self) -> QuotaStatus:
+            self.quota_calls += 1
+            return QuotaStatus(
+                provider="colab",
+                available=True,
+                unit="cu",
+                balance=50.0,
+                rate_per_hour=2.0,
+                details={"available": True, "total_cu_balance": 50.0, "burn_rate": 2.0},
+            )
+
+    custom_colab = _CustomColabBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": custom_colab, "runpod": _FakeControlBackend()},
+    )
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "params_b": 7.0,
+                "provider": "auto",
+            },
+        )
+        assert r.status_code == 200
+        q = r.json()
+        assert q["provider_selected"] == "colab"
+        assert q["fallback_to_runpod"] is False
+        assert custom_colab.quota_calls >= 1
+
+
+def test_executor_propagates_planner_vram_floor_and_rejects_silent_colab_downgrades():
+    from blockquant.db import Database
+    from blockquant.providers.colab.backend import ColabBackend
+    from blockquant.providers.colab.client import ColabAssignment
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    for case_name, size_gb, params_b, expected_floor, assigned_accel, gpu_line in (
+        ("14b_kl_l4_downgrade", 28.0, 14.0, 34, "L4", "NVIDIA L4, 23034"),
+        ("32b_kl_a100_downgrade", 64.0, 32.0, 74, "A100", "NVIDIA A100-SXM4-40GB, 40960"),
+    ):
+        db = Database(":memory:")
+        try:
+            pool = ColabAccountPool(db, secret_key=f"vram-dg-{case_name}")
+            acc = pool.enroll_account(
+                label="acct",
+                refresh_token="rt",
+                access_token="at",
+                token_expiry=time.time() + 3600.0,
+                tier="pro_plus",
+                cu_balance=100.0,
+            )
+            unassigned: list[str] = []
+
+            class _FakeDowngradeClient:
+                def assign(self, token, *, accelerator, notebook_hash, high_ram=True, refresh_token_cb=None):
+                    return ColabAssignment(
+                        endpoint=f"ep-{case_name}",
+                        proxy_url="https://proxy.local",
+                        proxy_token="ptok",
+                        proxy_token_expires_at=time.time() + 3600.0,
+                        accelerator=assigned_accel,
+                    )
+
+                def unassign(self, endpoint, access_token, refresh_token_cb=None):
+                    unassigned.append(endpoint)
+                    return True
+
+                def proxy_status(self, proxy_url, proxy_token):
+                    return {"ok": True}
+
+                def create_kernel(self, proxy_url, proxy_token, name="python3"):
+                    return "k-1"
+
+                def delete_kernel(self, proxy_url, proxy_token, kernel_id):
+                    return None
+
+                def execute_shell_bytes(self, proxy_url, proxy_token, kernel_id, cmd, timeout_s=300.0, env=None):
+                    if "nvidia-smi" in cmd:
+                        return (gpu_line + "\n").encode("utf-8"), b"", 0
+                    if "df -BG" in cmd:
+                        return b" 200G\n", b"", 0
+                    if "/proc/meminfo" in cmd:
+                        return f"{83 * 1024 * 1024}\n".encode("utf-8"), b"", 0
+                    return b"", b"", 0
+
+            backend = ColabBackend(pool, client=_FakeDowngradeClient(), _sleep=lambda _: None)
+            seen_min_vram: list[int] = []
+
+            def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+                class _Runner:
+                    def run(self, b, spec):
+                        seen_min_vram.append(spec.compute.min_vram_gb)
+                        h = b.provision(spec.compute)
+                        try:
+                            b.wait_ready(h, timeout_s=10)
+                        finally:
+                            b.terminate(h)
+                        return RunOutcome(status="complete", handle=h)
+
+                return _Runner()
+
+            app = create_app(
+                db=db,
+                colab_pool=pool,
+                api_token="api-tok",
+                admin_token="adm-tok",
+                backends={"colab": backend},
+                runner_factory=_runner_factory,
+            )
+            with TestClient(app) as client:
+                created = client.post(
+                    "/api/v1/jobs",
+                    headers=_auth("api-tok"),
+                    json={
+                        "model_id": f"org/{case_name}",
+                        "variants": ["4.0"],
+                        "provider": "auto",
+                        "size_gb": size_gb,
+                        "params_b": params_b,
+                        "kl_eval": True,
+                        "auto_start": True,
+                    },
+                )
+                assert created.status_code == 201
+                body = created.json()
+                assert body["provider_selected"] == "colab"
+                assert body["quote"]["min_vram_gb"] == expected_floor
+                app.state.executor.wait_for_idle(timeout_s=5.0)
+
+                final = db.get_job(body["id"])
+                assert final is not None
+                assert final["status"] == "failed"
+                assert seen_min_vram == [expected_floor]
+                assert pool.get_account(acc["id"])["active_count"] == 0
+                assert f"ep-{case_name}" in unassigned
+        finally:
+            db.close()
+
+
 

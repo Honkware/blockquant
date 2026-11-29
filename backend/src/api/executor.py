@@ -431,7 +431,7 @@ class JobExecutor:
                     run_id=cur_run_id,
                     gpu_type=quote.get("gpu_type"),
                     gpu_count=gpu_count,
-                    min_vram_gb=int(cfg.get("min_vram") or 24),
+                    min_vram_gb=max(int(cfg.get("min_vram") or 24), int(quote.get("min_vram_gb") or 0)),
                     min_disk_gb=int(quote.get("container_disk_gb") or 120),
                     min_ram_gb=int(quote.get("min_ram_gb") or cfg.get("min_ram_gb") or 16),
                     cloud_type=str(quote.get("cloud_type") or "ALL"),
