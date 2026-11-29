@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from blockquant.runner.checkpoint import CheckpointManager
+from blockquant.runner.checkpoint import CheckpointManager, normalize_checkpoint_prefix
 from blockquant.runner.cli import _all_variants_verified_published, run_job
 from blockquant.runner.config import RunnerConfig, RunnerPaths
 from blockquant.runner.convert import build_convert_argv, run_convert_variant
@@ -419,3 +419,246 @@ def test_prune_runs_only_after_verified_publish_and_retains_on_failure(tmp_path,
     assert rc_ok == 0
     assert hub.deleted_folders == ["jobs/job-multi"]
     assert not any(k.startswith("jobs/job-multi/") for k in hub.files)
+
+
+def test_checkpoint_prefix_normalization_prune_guard_and_fallback(tmp_path, monkeypatch):
+    # Empty, whitespace/slash-wrapped, and traversal prefixes normalize to empty string.
+    for bad in (
+        None,
+        "",
+        "   ",
+        "/",
+        "///",
+        "   /  ",
+        "/   /",
+        "/ /",
+        " / / ",
+        "\u00a0/\u00a0",
+        "../escape",
+        "jobs/../other",
+        ".",
+        "./jobs",
+        "jobs/.",
+        "jobs\\sub",
+        "jobs/\x00bad",
+        "jobs//bad",
+        "jobs/ /bad",
+    ):
+        assert normalize_checkpoint_prefix(bad) == ""
+
+    assert normalize_checkpoint_prefix("  /jobs/job-42/  ") == "jobs/job-42"
+    assert normalize_checkpoint_prefix("/  /jobs/job-42/  /") == "jobs/job-42"
+
+    hub = _FakeDatasetHub(tmp_path)
+    for bad_prefix in ("", "   ", "/", "///", "   /  ", "/   /", "/ /", " / / ", "../escape", "jobs\\sub"):
+        with pytest.raises(ValueError, match="non-empty"):
+            CheckpointManager(hub, "honkware/bq-checkpoints", bad_prefix, download_fn=hub.download)
+
+    # Mutating mgr.prefix to empty/root/whitespace/traversal must never call delete_folder or delete_file.
+    guarded = CheckpointManager(hub, "honkware/bq-checkpoints", "jobs/safe", download_fn=hub.download)
+    for mutated in ("", "/", "   ", " / / ", "/   /", "../escape"):
+        guarded.prefix = mutated
+        assert guarded.prune() is False
+    assert hub.deleted_folders == []
+
+    class _FileOnlyHub:
+        token = "hf-test"
+
+        def __init__(self) -> None:
+            self.listed = 0
+            self.deleted: list[str] = []
+
+        def list_repo_files(self, *, repo_id: str, repo_type: str = "dataset") -> list[str]:
+            self.listed += 1
+            return ["jobs/safe/state.json"]
+
+        def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str = "dataset", commit_message: str = ""):
+            self.deleted.append(path_in_repo)
+
+    file_hub = _FileOnlyHub()
+    file_mgr = CheckpointManager(file_hub, "honkware/bq-checkpoints", "jobs/safe")
+    for mutated in ("", "/", "   ", " / / "):
+        file_mgr.prefix = mutated
+        assert file_mgr.prune() is False
+    assert file_hub.listed == 0
+    assert file_hub.deleted == []
+
+    # RunnerPaths.from_env and RunnerConfig.from_dict strip slash-wrapped whitespace to empty string.
+    assert RunnerPaths.from_env({"BQ_CHECKPOINT_PREFIX": "/"}).checkpoint_prefix == ""
+    assert RunnerPaths.from_env({"BQ_CHECKPOINT_PREFIX": "/   /"}).checkpoint_prefix == ""
+    assert RunnerPaths.from_env({"BQ_CHECKPOINT_PREFIX": " /jobs/env-1/ "}).checkpoint_prefix == "jobs/env-1"
+    cfg_slash = RunnerConfig.from_dict({"model_id": "org/m", "variants": ["4.0"], "checkpoint_prefix": "/   /"})
+    assert cfg_slash.checkpoint_prefix == ""
+
+    # JobExecutor falls back to jobs/{job_id} when BQ_CHECKPOINT_PREFIX is "/" or "/   /".
+    from api.events import EventBus
+    from api.executor import JobExecutor
+    from blockquant.db import Database
+    from blockquant.orchestrator import RunOutcome
+    from blockquant.providers.base import BackendCapabilities, ComputeBackend, ExecResult, InstanceHandle, LogChunk, QuotaStatus
+
+    class _StubBackend(ComputeBackend):
+        name = "colab"
+
+        def capabilities(self) -> BackendCapabilities:
+            return BackendCapabilities(
+                name="colab",
+                max_gpu_count=1,
+                supports_ssh=False,
+                supports_spot_resume=True,
+                supports_disk_sizing=False,
+                gpu_tiers=("L4",),
+                billing_unit="cu",
+            )
+
+        def quota_status(self) -> QuotaStatus:
+            return QuotaStatus(provider="colab", available=True, unit="cu", balance=10.0)
+
+        def provision(self, spec):
+            return InstanceHandle(backend="colab", instance_id="ep-1", gpu_type="L4", vram_gb=24)
+
+        def wait_ready(self, handle, timeout_s=600):
+            return handle
+
+        def is_alive(self, handle):
+            return True
+
+        def heartbeat(self, handle):
+            return None
+
+        def exec(self, handle, cmd, timeout_s=300, env=None):
+            return ExecResult(stdout="", stderr="", code=0)
+
+        def spawn_detached(self, handle, cmd, log_path, pid_path, env=None):
+            return 1
+
+        def upload_bytes(self, handle, data, remote_path, mode=None):
+            return None
+
+        def download_bytes(self, handle, remote_path):
+            return b"{}"
+
+        def tail_log(self, handle, log_path, offset_bytes=0):
+            return LogChunk(text="", next_offset=offset_bytes)
+
+        def terminate(self, handle):
+            return True
+
+    for env_val in ("/", "/   /"):
+        monkeypatch.setenv("BQ_CHECKPOINT_PREFIX", env_val)
+        seen_specs: list[Any] = []
+
+        def _capture_runner(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+            class _R:
+                def run(self, b, spec):
+                    seen_specs.append(spec)
+                    h = b.provision(spec.compute)
+                    if on_handle:
+                        on_handle(h)
+                    return RunOutcome(status="complete", handle=h, result={"status": "complete", "outputs": []})
+
+            return _R()
+
+        db = Database(":memory:")
+        try:
+            executor = JobExecutor(
+                db=db,
+                event_bus=EventBus(),
+                backends={"colab": _StubBackend()},
+                runner_factory=_capture_runner,
+                checkpoint_repo="honkware/private-ckpts",
+            )
+            job_id = f"job-{len(env_val)}"
+            db.create_job(
+                {
+                    "id": job_id,
+                    "kind": "quant",
+                    "status": "queued",
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "provider_requested": "colab",
+                    "provider_selected": "colab",
+                    "config": {
+                        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                        "variants": ["4.0"],
+                        "checkpoint_prefix": "/   /",
+                    },
+                    "quote": {"provider_selected": "colab", "vram_gb": 24, "min_vram_gb": 24},
+                }
+            )
+            executor.start_job(job_id)
+            executor.wait_for_idle(timeout_s=5.0)
+            assert len(seen_specs) == 1
+            assert seen_specs[0].extra_env["BQ_CHECKPOINT_PREFIX"] == f"jobs/{job_id}"
+            assert seen_specs[0].runner_config["checkpoint_prefix"] == f"jobs/{job_id}"
+        finally:
+            db.close()
+
+    # runner/cli.py falls back to jobs/{cfg.job_id} even if paths.checkpoint_prefix is "/   /".
+    cli_hub = _FakeDatasetHub(tmp_path / "cli_hub")
+    work_root = tmp_path / "cli_work"
+    paths = RunnerPaths(
+        work_root=work_root,
+        config_path=tmp_path / "cli_cfg.json",
+        result_path=tmp_path / "cli_res.json",
+        events_path=tmp_path / "cli_events.jsonl",
+        provider="colab",
+        checkpoint_repo="honkware/bq-checkpoints",
+        checkpoint_prefix="/   /",
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(device_count=lambda: 0, is_available=lambda: False)
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.HfApi = lambda token=None: cli_hub
+    fake_hf.snapshot_download = lambda **kw: str(paths.model_dir)
+    fake_hf.hf_hub_download = lambda *, repo_id, filename, repo_type=None, token=None: str(cli_hub.download(filename))
+    fake_convert_mod = types.ModuleType("exllamav3.conversion.convert_model")
+    fake_convert_mod.main = lambda *a, **k: None
+    fake_convert_mod.parser = argparse.ArgumentParser()
+    fake_convert_mod.prepare = lambda a: (a, {}, True, None)
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "exllamav3", types.ModuleType("exllamav3"))
+    monkeypatch.setitem(sys.modules, "exllamav3.conversion", types.ModuleType("exllamav3.conversion"))
+    monkeypatch.setitem(sys.modules, "exllamav3.conversion.convert_model", fake_convert_mod)
+
+    from blockquant.runner import cli as runner_cli
+
+    def _fake_download_base(cfg, model_dir, events_path=None):
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        return model_dir, "rev-base"
+
+    def _fake_convert_variant(**kw):
+        out_dir = Path(kw["argv"][kw["argv"].index("-o") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "config.json").write_text("{}", encoding="utf-8")
+        return 0.5
+
+    def _fake_publish(variant, out_dir, work_dir, rec, **kw):
+        rec["hf_repo_id"] = f"honkware/m-{variant}bpw"
+        kw["repo_ids"].append(rec["hf_repo_id"])
+
+    def _fake_pin_heads(api, outputs):
+        for o in outputs:
+            o["hf_pinned"] = "sha-ok"
+
+    monkeypatch.setattr(runner_cli, "download_base_model", _fake_download_base)
+    monkeypatch.setattr(runner_cli, "sanitize_model_dir", lambda d: None)
+    monkeypatch.setattr(runner_cli, "run_convert_variant", _fake_convert_variant)
+    monkeypatch.setattr(runner_cli, "publish_variant", _fake_publish)
+    monkeypatch.setattr(runner_cli, "_finalize_cards", lambda *a, **k: None)
+    monkeypatch.setattr(runner_cli.cards, "ensure_collection", lambda **k: None)
+    monkeypatch.setattr(runner_cli, "_pin_heads", _fake_pin_heads)
+
+    cfg = RunnerConfig(
+        model_id="Qwen/Qwen2.5-7B",
+        variants=["4.0"],
+        hf_token="hf-test-token",
+        hf_org="honkware",
+        kl_eval=False,
+        job_id="fallback-job-9",
+        checkpoint_prefix="/",
+    )
+    assert run_job(cfg, paths) == 0
+    assert cli_hub.deleted_folders == ["jobs/fallback-job-9"]

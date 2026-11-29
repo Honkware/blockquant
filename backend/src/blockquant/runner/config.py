@@ -19,6 +19,25 @@ DEFAULT_PROVIDER = "runpod"
 _EVENT_LOCK = threading.Lock()
 
 
+def normalize_checkpoint_prefix(raw: str | None) -> str:
+    """Strip outer slashes and whitespace, rejecting traversal or unsafe checkpoint prefixes."""
+    if raw is None:
+        return ""
+    text = str(raw)
+    if "\x00" in text or "\\" in text:
+        return ""
+    prev = None
+    while text != prev:
+        prev = text
+        text = text.strip().strip("/")
+    if not text:
+        return ""
+    parts = text.split("/")
+    if any(not p.strip() or p.strip() in (".", "..") for p in parts):
+        return ""
+    return "/".join(parts)
+
+
 @dataclass(frozen=True)
 class RunnerPaths:
     work_root: Path
@@ -41,7 +60,7 @@ class RunnerPaths:
         checkpoint_repo = (
             src.get("BQ_CHECKPOINT_REPO") or src.get("BLOCKQUANT_CHECKPOINT_REPO") or ""
         ).strip()
-        checkpoint_prefix = (src.get("BQ_CHECKPOINT_PREFIX") or "").strip().strip("/")
+        checkpoint_prefix = normalize_checkpoint_prefix(src.get("BQ_CHECKPOINT_PREFIX"))
         return cls(
             work_root=work_root,
             config_path=config_path,
@@ -151,7 +170,7 @@ class RunnerConfig:
         raw_hf_token = cfg.get("hf_token")
         hf_token = os.environ.get("HF_TOKEN", "") if raw_hf_token is None else str(raw_hf_token)
         checkpoint_repo = (cfg.get("checkpoint_repo") or "").strip()
-        checkpoint_prefix = (cfg.get("checkpoint_prefix") or "").strip().strip("/")
+        checkpoint_prefix = normalize_checkpoint_prefix(cfg.get("checkpoint_prefix"))
         try:
             ckpt_interval_s = max(0.0, float(cfg.get("checkpoint_interval_s", 120.0)))
         except (TypeError, ValueError):
