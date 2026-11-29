@@ -103,6 +103,7 @@ def create_app(
     pool = colab_pool or ColabAccountPool(
         db=db,
         secret_key=secret_key,
+        allow_missing_key=True,
         oauth_token_url=colab_oauth_token_url,
         oauth_client_id=colab_oauth_client_id,
         oauth_client_secret=colab_oauth_client_secret,

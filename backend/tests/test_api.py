@@ -2869,3 +2869,27 @@ def test_quanter_role_pending_cancel_and_atomic_slot_lease_enforcement():
         app.state.executor.wait_for_idle(timeout_s=5.0)
 
 
+def test_create_app_boots_without_secret_key_and_colab_routes_fail_closed(monkeypatch):
+    monkeypatch.delenv("BLOCKQUANT_SECRET_KEY", raising=False)
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+    )
+    with TestClient(app) as client:
+        health = client.get("/api/v1/health", headers=_auth("api-tok"))
+        assert health.status_code == 200
+
+        oauth_start = client.get("/auth/colab/start", headers=_auth("adm-tok"))
+        assert oauth_start.status_code == 503
+
+        enroll = client.post(
+            "/api/v1/colab/accounts",
+            headers=_auth("adm-tok"),
+            json={"label": "no-key", "refresh_token": "rt-no-key"},
+        )
+        assert enroll.status_code == 503
+
+
+
