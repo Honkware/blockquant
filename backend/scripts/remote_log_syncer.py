@@ -47,7 +47,7 @@ def main():
     )
     args = p.parse_args()
 
-    load_dotenv(Path(__file__).parent.parent.parent / ".env", override=True)
+    load_dotenv(Path(__file__).parent.parent.parent / ".env", override=False)
     if not os.environ.get("RUNPOD_API_KEY"):
         print("ERROR: RUNPOD_API_KEY missing"); sys.exit(1)
 

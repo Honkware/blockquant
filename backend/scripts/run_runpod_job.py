@@ -33,14 +33,12 @@ from blockquant.providers.runpod.pricing import UNKNOWN_PRICE
 from blockquant.poll import poll_remote, DEFAULT_MAX_RUNTIME_S, DEFAULT_STALL_TIMEOUT_S
 from dotenv import load_dotenv
 
-# override=True so .env always wins over stale values in the ambient shell
-# environment. Otherwise a forgotten HF_TOKEN set months ago will silently
-# ride along to the remote pod and fail there.
-load_dotenv(Path(__file__).parent.parent.parent / ".env", override=True)
+# Keep explicit caller environment variables intact while loading unset defaults from .env.
+load_dotenv(Path(__file__).parent.parent.parent / ".env", override=False)
 
 
-# Card prices, conversion speeds and exclusions, shared with the bot's quote
-# (src/services/gpuQuote.js) so both pick the same card.
+# Card prices, conversion speeds and exclusions, shared with blockquant.planner
+# so quoting and launching pick the same card.
 _GPU_TABLE = json.loads((Path(__file__).resolve().parent.parent / "gpu_table.json").read_text())
 
 # Datacenter Blackwell (sm_100). The image used to compile 8.0-9.0 and 12.0
@@ -512,9 +510,9 @@ def _kl_split_saving(gpus: list[dict], base_gb: float | None, kl_floor: int, min
 
     The KL floor is there so the number is not dropped, but it holds the whole
     conversion to that card. NorthCUA-Mini, a 35B MoE, paid an RTX PRO 6000 at
-    $2.59/h for 6925 s so a KL eval that took minutes could fit. Hours are
-    gpuQuote.convertHoursOn's (boot and download, convert, 0.03 h of KL a
-    variant), at static prices, so the bot's quote makes the same call.
+    $2.59/h for 6925 s so a KL eval that took minutes could fit. Hours match
+    planner.convert_hours_on (boot and download, convert, 0.03 h of KL a
+    variant), at static prices, so quoting and launching make the same call.
     """
     from blockquant.providers.runpod.pricing import static_price
     big, small = _rank_cards(gpus, kl_floor), _rank_cards(gpus, min_vram)

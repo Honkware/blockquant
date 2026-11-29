@@ -26,7 +26,7 @@ BPW_PRESETS: dict[str, list[str]] = {
     "ladder": ["2.0", "2.5", "3.0", "3.5", "4.0", "5.0", "6.0"],
 }
 
-# Static fallback anchors matching src/services/runpod.js.
+# Static fallback anchors for offline RunPod duration estimates.
 CONVERT_MIN_PER_GB = 31.0 / 15.26
 FAST_CARD = {"big": 4.5, "small": 2.0}
 SLOW_CARD = {"big": 0.95, "small": 1.0}
@@ -35,6 +35,25 @@ TRACE_H_REF = 132.7 / 60.0
 TRACE_REF_GB = 51.75
 TRACE_REF_DONOR_BPW = 4.0
 DEFAULT_DONOR_BPW = 6.0
+
+
+def _parse_donor_bpw(donor_bpw: Any) -> float:
+    if donor_bpw is None:
+        return DEFAULT_DONOR_BPW
+    if isinstance(donor_bpw, str):
+        clean = donor_bpw.strip()
+        if not clean:
+            return DEFAULT_DONOR_BPW
+        raw: Any = clean
+    else:
+        raw = donor_bpw
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid donor_bpw: {donor_bpw!r}") from exc
+    if not math.isfinite(parsed) or parsed < 1.0 or parsed > 8.0:
+        raise ValueError(f"donor_bpw must be between 1.0 and 8.0, got {donor_bpw!r}")
+    return parsed
 
 
 @lru_cache(maxsize=4)
@@ -250,13 +269,17 @@ def plan_pods(
     kl: bool = True,
     gpu_count: int = 1,
     min_vram: int = MIN_VRAM_GB,
+    max_price_per_hour: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank RunPod (gpu, cloud, hourly_price) candidates matching gpuQuote.js."""
+    """Rank RunPod (gpu, cloud, hourly_price) candidates within VRAM and hourly price caps."""
     floor = max(int(min_vram), vram_floor(size_gb=size_gb, sc=sc, kl=kl, gpu_count=gpu_count, min_vram=min_vram))
     cards_ranked = rank_cards(gpus, floor)
     if not cards_ranked and floor > min_vram:
         cards_ranked = rank_cards(gpus, min_vram)
-    cap = recommend_max_price_per_gpu(size_gb, sc=sc) * max(1, int(gpu_count))
+    if max_price_per_hour is not None and float(max_price_per_hour) > 0:
+        cap = float(max_price_per_hour)
+    else:
+        cap = recommend_max_price_per_gpu(size_gb, sc=sc) * max(1, int(gpu_count))
 
     candidates: list[dict[str, Any]] = []
     for gpu in cards_ranked:
@@ -636,11 +659,14 @@ def quote_job(
     variants_to_run: list[str] | None = None,
     already_uploaded: list[str] | None = None,
     vocab_size: int | None = None,
+    max_price_per_hour: float | None = None,
 ) -> dict[str, Any]:
     """Compute provider routing, GPU recommendation, runtime band, and USD quote for a quant job."""
     norm_provider = (provider or "auto").strip().lower()
     if norm_provider not in ("auto", "colab", "runpod"):
         raise ValueError(f"Unsupported provider: {provider!r}")
+    resolved_donor_bpw = _parse_donor_bpw(donor_bpw) if sc else DEFAULT_DONOR_BPW
+    clean_donor_bpw = (donor_bpw.strip() or None) if isinstance(donor_bpw, str) else donor_bpw
 
     req_variants = list(variants)
     run_variants = list(req_variants if variants_to_run is None else variants_to_run)
@@ -758,7 +784,7 @@ def quote_job(
         low_h = conv["low"] * n_run
         high_h = conv["high"] * n_run
         if sc:
-            cal = calibration_hours(size_gb, donor_bpw=float(donor_bpw or DEFAULT_DONOR_BPW), trace_only=sc_lite)
+            cal = calibration_hours(size_gb, donor_bpw=resolved_donor_bpw, trace_only=sc_lite)
             low_h += cal["low"]
             high_h += cal["high"]
         if needs_donor:
@@ -802,7 +828,7 @@ def quote_job(
             "variants_to_run": run_variants,
             "already_uploaded": done_variants,
             "needs_donor": bool(needs_donor),
-            "donor_bpw": donor_bpw,
+            "donor_bpw": clean_donor_bpw,
             "insufficient_balance": False,
             "error": None,
         }
@@ -828,6 +854,7 @@ def quote_job(
         kl=(kl and split is None),
         gpu_count=gpu_count,
         min_vram=min_vram,
+        max_price_per_hour=max_price_per_hour,
     ) if gpus else []
 
     kl_gpu_type: str | None = None
@@ -835,7 +862,15 @@ def quote_job(
     kl_extra_usd = 0.0
     if split is not None:
         kl_vram_floor = int(split["floor"])
-        kl_candidates = plan_pods(gpus, size_gb=size_gb, sc=False, kl=True, gpu_count=1, min_vram=kl_vram_floor)
+        kl_candidates = plan_pods(
+            gpus,
+            size_gb=size_gb,
+            sc=False,
+            kl=True,
+            gpu_count=1,
+            min_vram=kl_vram_floor,
+            max_price_per_hour=max_price_per_hour,
+        )
         if kl_candidates:
             kl_gpu_type = kl_candidates[0]["gpu_type"]
             kl_extra_usd = (0.08 + float(size_gb or 0.0) / 3600.0 + 0.03 * n_run) * kl_candidates[0]["hourly_usd"]
@@ -853,7 +888,7 @@ def quote_job(
         low_h = conv["low"] * n_run
         high_h = conv["high"] * n_run
         if sc:
-            cal = calibration_hours(size_gb, donor_bpw=float(donor_bpw or DEFAULT_DONOR_BPW), trace_only=sc_lite)
+            cal = calibration_hours(size_gb, donor_bpw=resolved_donor_bpw, trace_only=sc_lite)
             low_h += cal["low"]
             high_h += cal["high"]
         if needs_donor:
@@ -876,13 +911,18 @@ def quote_job(
         fast_spd = FAST_CARD["big" if big else "small"]
         slow_spd = SLOW_CARD["big" if big else "small"]
         low_rate = 0.69 if not big else 1.64
-        high_rate = recommend_max_price_per_gpu(size_gb, sc=sc) * max(1, int(gpu_count))
+        high_rate = (
+            float(max_price_per_hour)
+            if max_price_per_hour is not None and float(max_price_per_hour) > 0
+            else recommend_max_price_per_gpu(size_gb, sc=sc) * max(1, int(gpu_count))
+        )
+        low_rate = min(low_rate, high_rate)
         low_conv = convert_hours_on(fast_spd, size_gb=size_gb, is_moe=is_moe, gpu_count=gpu_count, kl=kl)
         high_conv = convert_hours_on(slow_spd, size_gb=size_gb, is_moe=is_moe, gpu_count=gpu_count, kl=kl)
         low_h = low_conv["low"] * n_run
         high_h = high_conv["high"] * n_run
         if sc:
-            cal = calibration_hours(size_gb, donor_bpw=float(donor_bpw or DEFAULT_DONOR_BPW), trace_only=sc_lite)
+            cal = calibration_hours(size_gb, donor_bpw=resolved_donor_bpw, trace_only=sc_lite)
             low_h += cal["low"]
             high_h += cal["high"]
         if needs_donor:
@@ -940,7 +980,7 @@ def quote_job(
         "variants_to_run": run_variants,
         "already_uploaded": done_variants,
         "needs_donor": bool(needs_donor),
-        "donor_bpw": donor_bpw,
+        "donor_bpw": clean_donor_bpw,
         "insufficient_balance": insufficient_balance,
         "error": None,
     }

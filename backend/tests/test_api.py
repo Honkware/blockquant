@@ -640,7 +640,7 @@ def test_stop_while_queued_leaves_zero_active_runs_and_no_bogus_running_event():
 
     worker_reached = threading.Event()
     release_worker = threading.Event()
-    orig_transition = db.transition_job_status
+    orig_transition = db.transition_job_status_with_event
 
     def _delayed_transition(job_id, expected_statuses, new_status, **extra):
         if new_status == "running":
@@ -648,7 +648,7 @@ def test_stop_while_queued_leaves_zero_active_runs_and_no_bogus_running_event():
             release_worker.wait(timeout=5.0)
         return orig_transition(job_id, expected_statuses, new_status, **extra)
 
-    db.transition_job_status = _delayed_transition
+    db.transition_job_status_with_event = _delayed_transition
 
     with TestClient(app) as client:
         created = client.post(
@@ -4135,5 +4135,418 @@ def test_retry_strips_and_filters_blank_already_uploaded_entries():
         b2 = r2.json()
         assert b2["config"].get("already_uploaded", []) == []
         assert b2["quote"]["already_uploaded"] == []
+
+
+def test_catbench_store_rejects_path_traversal_and_corrupt_images(tmp_path):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGBA", (16, 16), (120, 180, 220, 255)).save(buf, "PNG")
+    valid_png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    corrupt_png_b64 = base64.b64encode(b"not-a-valid-png").decode("ascii")
+
+    mirror_dir = tmp_path / "mirror"
+    app = create_app(
+        db_path=tmp_path / "control.db",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={},
+        catbench_mirror_dir=mirror_dir,
+    )
+    with TestClient(app) as client:
+        app.state.db.create_job(
+            {
+                "id": "cb-store-sec",
+                "kind": "catbench",
+                "status": "completed",
+                "model_id": "Qwen/Qwen3-8B",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "result": {
+                    "model_id": "Qwen/Qwen3-8B",
+                    "svg": "<svg><circle r='5'/></svg>",
+                    "python_source": "import matplotlib.pyplot as plt\n",
+                    "python_png_b64": valid_png_b64,
+                },
+            }
+        )
+
+        for bad_name in ("../../escaped_pwn", "/etc/passwd", "a/b", "..\\x", ".hidden"):
+            resp = client.post(
+                "/api/v1/catbench/cb-store-sec/store",
+                headers=_auth("api-tok"),
+                json={"svg_png_b64": valid_png_b64, "display_name": bad_name, "dry_run": True},
+            )
+            assert resp.status_code == 422, f"Expected 422 for {bad_name!r}, got {resp.status_code}"
+
+        assert not list(tmp_path.glob("escaped*"))
+
+        bad_img = client.post(
+            "/api/v1/catbench/cb-store-sec/store",
+            headers=_auth("api-tok"),
+            json={"svg_png_b64": corrupt_png_b64, "display_name": "Qwen3-8B", "dry_run": True},
+        )
+        assert bad_img.status_code == 422
+        assert "invalid" in bad_img.json()["detail"].lower()
+
+
+def test_startup_reconciliation_unblocks_orphaned_quanter_and_catbench_jobs(tmp_path):
+    from blockquant.db import Database
+
+    db_file = tmp_path / "restart.db"
+    seed_db = Database(db_file)
+    try:
+        seed_db.create_job(
+            {
+                "id": "job-orphan-q1",
+                "kind": "quant",
+                "status": "running",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "requester_id": "quanter-42",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {"variants": ["4.0"], "size_gb": 14.0},
+            }
+        )
+        seed_db.create_run(
+            {"id": "run-orphan-1", "job_id": "job-orphan-q1", "provider": "runpod", "status": "running"}
+        )
+        seed_db.acquire_lease("quanter:quanter-42", "job-orphan-q1", "quanter", ttl_s=1.0, now=1.0)
+
+        seed_db.create_job(
+            {
+                "id": "job-orphan-cb1",
+                "kind": "catbench",
+                "status": "running",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "requester_id": "user-9",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {"model_id": "Qwen/Qwen2.5-7B-Instruct", "size_gb": 14.0},
+            }
+        )
+        seed_db.create_run(
+            {"id": "run-orphan-2", "job_id": "job-orphan-cb1", "provider": "runpod", "status": "provisioning"}
+        )
+        seed_db.acquire_lease("catbench:global", "job-orphan-cb1", "catbench", ttl_s=600.0)
+
+        seed_db.create_job(
+            {
+                "id": "job-pending-keep",
+                "kind": "quant",
+                "status": "pending_approval",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "requester_id": "user-10",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {"variants": ["4.0"], "size_gb": 14.0},
+            }
+        )
+    finally:
+        seed_db.close()
+
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=db_file,
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+        catbench_preflight_fn=lambda model_id, **kw: {"ok": True, "gb": 14.0, "format": "bf16"},
+    )
+    with TestClient(app) as client:
+        health = client.get("/api/v1/health").json()
+        assert health["active_runs"] == 0
+
+        q1 = client.get("/api/v1/jobs/job-orphan-q1", headers=_auth("api-tok")).json()
+        assert q1["status"] == "interrupted"
+        assert q1["runs"][0]["status"] == "failed"
+
+        cb1 = client.get("/api/v1/catbench/job-orphan-cb1", headers=_auth("api-tok")).json()
+        assert cb1["status"] == "interrupted"
+
+        pending = client.get("/api/v1/jobs/job-pending-keep", headers=_auth("api-tok")).json()
+        assert pending["status"] == "pending_approval"
+
+        # Quanter is unblocked and can submit a new job.
+        new_q = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "runpod",
+                "requester_id": "quanter-42",
+                "is_quanter": True,
+            },
+        )
+        assert new_q.status_code == 201
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        # Retrying the interrupted job succeeds.
+        retried = client.post("/api/v1/jobs/job-orphan-q1/retry", headers=_auth("api-tok"))
+        assert retried.status_code == 201
+
+        # CatBench is unblocked.
+        new_cb = client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "Qwen/Qwen2.5-7B-Instruct", "provider": "runpod", "requester_id": "user-9"},
+        )
+        assert new_cb.status_code == 201
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+
+@pytest.mark.asyncio
+async def test_sse_paginates_over_2000_terminal_and_running_events_losslessly():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={},
+        sse_keepalive_s=0.05,
+    )
+    db = app.state.db
+    executor = app.state.executor
+
+    # 1) Terminal job with 2,250 persisted events (including final status=completed).
+    db.create_job({"id": "job-term-2250", "model_id": "Qwen/Qwen2.5-7B-Instruct", "status": "completed"})
+    for idx in range(1, 2250):
+        db.append_event("job-term-2250", "progress", {"seq": idx}, stage="quantize")
+    db.append_event("job-term-2250", "status", {"status": "completed", "seq": 2250}, stage="done")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with client.stream(
+            "GET",
+            "/api/v1/jobs/job-term-2250/events",
+            headers={**_auth("api-tok"), "Last-Event-ID": "0"},
+        ) as resp:
+            assert resp.status_code == 200
+            lines = [line async for line in resp.aiter_lines()]
+
+    events = [json.loads(line[6:]) for line in lines if line.startswith("data: ")]
+    assert len(events) == 2250
+    assert [e["payload"]["seq"] for e in events] == list(range(1, 2251))
+    assert events[-1]["kind"] == "status"
+    assert events[-1]["payload"]["status"] == "completed"
+
+    # 2) Running job with 1,250 persisted events + live completion event pushed after subscribe.
+    db.create_job({"id": "job-run-1250", "model_id": "Qwen/Qwen2.5-7B-Instruct", "status": "running"})
+    for idx in range(1, 1251):
+        db.append_event("job-run-1250", "progress", {"seq": idx}, stage="quantize")
+
+    def _finish_live():
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and app.state.event_bus.subscriber_count("job-run-1250") < 1:
+            time.sleep(0.005)
+        time.sleep(0.05)
+        executor.update_status_atomic("job-run-1250", status="completed", payload={"seq": 1251}, stage="done")
+
+    t = threading.Thread(target=_finish_live, daemon=True)
+    t.start()
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with client.stream(
+            "GET",
+            "/api/v1/jobs/job-run-1250/events",
+            headers={**_auth("api-tok"), "Last-Event-ID": "0"},
+        ) as resp:
+            assert resp.status_code == 200
+            lines2 = [line async for line in resp.aiter_lines()]
+    t.join(timeout=2.0)
+
+    events2 = [json.loads(line[6:]) for line in lines2 if line.startswith("data: ")]
+    assert len(events2) == 1251
+    assert [e["payload"]["seq"] for e in events2] == list(range(1, 1252))
+    assert events2[-1]["payload"]["status"] == "completed"
+    db.close()
+
+
+def test_quote_and_create_job_validate_donor_bpw_and_honor_max_price_per_hour():
+    class _PricedRunPodBackend(_FakeControlBackend):
+        def list_gpus(self, *, gpu_count: int = 1):
+            return [
+                {
+                    "id": "NVIDIA RTX A6000",
+                    "displayName": "RTX A6000",
+                    "memoryInGb": 48,
+                    "communityPrice": 0.79,
+                    "securePrice": 0.99,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+                {
+                    "id": "NVIDIA GeForce RTX 4090",
+                    "displayName": "RTX 4090",
+                    "memoryInGb": 24,
+                    "communityPrice": 0.44,
+                    "securePrice": 0.69,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+            ]
+
+    backend = _PricedRunPodBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        r_ws = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "sc": True,
+                "donor_bpw": "   ",
+                "provider": "runpod",
+            },
+        )
+        assert r_ws.status_code == 200
+
+        r_bad_q = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "sc": True,
+                "donor_bpw": "not-a-number",
+                "provider": "runpod",
+            },
+        )
+        assert r_bad_q.status_code == 422
+
+        r_bad_j = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "sc": True,
+                "head_bits": 6,
+                "needs_donor": True,
+                "donor_bpw": "not-a-number",
+                "provider": "runpod",
+            },
+        )
+        assert r_bad_j.status_code == 422
+
+        r_cap = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "runpod",
+                "max_price_per_hour": 0.20,
+            },
+        )
+        assert r_cap.status_code == 200
+        assert r_cap.json()["live_pricing"] is False
+        assert r_cap.json()["hourly_usd"] is None
+
+        r_job = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "runpod",
+                "max_price_per_hour": 0.50,
+                "auto_start": True,
+            },
+        )
+        assert r_job.status_code == 201
+        assert r_job.json()["config"]["max_price"] == 0.50
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+        assert backend.provisioned[0].max_price_per_hour == 0.50
+
+
+def test_executor_cancel_ev_during_preemption_backoff_finalizes_stopped_status():
+    from blockquant.providers.base import BackendCapabilities, PreemptedRun
+
+    class _PreemptingColabBackend(_FakeControlBackend):
+        def capabilities(self):
+            return BackendCapabilities(
+                name="colab",
+                max_gpu_count=1,
+                supports_ssh=False,
+                supports_spot_resume=True,
+                supports_disk_sizing=False,
+                gpu_tiers=("A100",),
+                billing_unit="cu",
+            )
+
+        def cooldown_account(self, account_id, seconds, *, reason=""):
+            pass
+
+    entered_backoff = threading.Event()
+
+    def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, backend, spec):
+                h = backend.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                entered_backoff.set()
+                raise PreemptedRun("Colab preempted", handle=h)
+
+        return _Runner()
+
+    backend = _PreemptingColabBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"colab": backend},
+        runner_factory=_runner_factory,
+        colab_eligibility_fn=lambda **kw: {"eligible": True, "gpu_type": "A100", "vram_gb": 80, "colab_tier": "pro_plus"},
+        preemption_backoff_s=5.0,
+    )
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "colab",
+                "requester_id": "q-99",
+                "is_quanter": True,
+            },
+        )
+        assert r.status_code == 201
+        job_id = r.json()["id"]
+        assert entered_backoff.wait(timeout=5.0)
+        # Wait briefly until worker enters cancel_ev.wait(backoff), then trigger cancel_ev directly.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            evs = app.state.db.list_events(job_id)
+            if any(ev.get("stage") == "resuming" for ev in evs):
+                break
+            time.sleep(0.01)
+        with app.state.executor._lock:
+            ev_obj = app.state.executor._cancels.get(job_id)
+        assert ev_obj is not None
+        ev_obj.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        final_job = app.state.db.get_job(job_id)
+        assert final_job is not None
+        assert final_job["status"] == "stopped"
+        assert app.state.db.get_lease("quanter:q-99") is None
+
 
 

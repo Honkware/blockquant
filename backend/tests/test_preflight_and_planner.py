@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import types
 from pathlib import Path
 
@@ -505,3 +506,109 @@ def test_expand_variants_and_schema_normalize_bpw_suffix():
     )
     assert req.variants == ["4.0", "5.0"]
     assert req.already_uploaded == ["4.0"]
+
+
+def test_planner_donor_bpw_validation_and_explicit_max_price_per_hour():
+    from api.schemas import CreateJobRequest, QuoteRequest
+    from blockquant.planner import plan_pods
+
+    # Whitespace-only donor_bpw normalizes to None and uses DEFAULT_DONOR_BPW cleanly.
+    q_ws = QuoteRequest(model_id="Qwen/Qwen2.5-7B-Instruct", sc=True, donor_bpw="   ")
+    assert q_ws.donor_bpw is None
+    q_res = quote_job(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        variants=["4.0"],
+        size_gb=14.0,
+        sc=True,
+        donor_bpw="   ",
+        provider="runpod",
+    )
+    assert q_res["donor_bpw"] is None
+
+    for bad in ("not-a-number", "0.5", "9.5", "nan", "inf"):
+        with pytest.raises(ValueError):
+            QuoteRequest(model_id="Qwen/Qwen2.5-7B-Instruct", sc=True, donor_bpw=bad)
+        with pytest.raises(ValueError):
+            CreateJobRequest(model_id="Qwen/Qwen2.5-7B-Instruct", sc=True, head_bits=6, donor_bpw=bad)
+        with pytest.raises(ValueError):
+            quote_job(
+                model_id="Qwen/Qwen2.5-7B-Instruct",
+                variants=["4.0"],
+                size_gb=14.0,
+                sc=True,
+                donor_bpw=bad,
+                provider="runpod",
+            )
+
+    gpus = [
+        {
+            "id": "NVIDIA GeForce RTX 4090",
+            "displayName": "RTX 4090",
+            "memoryInGb": 24,
+            "communityPrice": 0.44,
+            "securePrice": 0.69,
+            "lowestPrice": {"stockStatus": "High"},
+        },
+        {
+            "id": "NVIDIA RTX A6000",
+            "displayName": "RTX A6000",
+            "memoryInGb": 48,
+            "communityPrice": 0.79,
+            "securePrice": 0.99,
+            "lowestPrice": {"stockStatus": "High"},
+        },
+    ]
+    strict_pods = plan_pods(gpus, size_gb=14.0, max_price_per_hour=0.50)
+    assert [p["gpu_type"] for p in strict_pods] == ["NVIDIA GeForce RTX 4090"]
+    assert all(p["hourly_usd"] <= 0.50 for p in strict_pods)
+
+    none_pods = plan_pods(gpus, size_gb=14.0, max_price_per_hour=0.20)
+    assert none_pods == []
+
+    q_capped = quote_job(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        variants=["4.0"],
+        size_gb=14.0,
+        provider="runpod",
+        runpod_gpus=gpus,
+        max_price_per_hour=0.50,
+    )
+    assert q_capped["hourly_usd"] == 0.44
+
+
+def test_standalone_scripts_load_dotenv_without_overriding_caller_env(tmp_path, monkeypatch):
+    import importlib.util
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    for name in (
+        "publish_quant.py",
+        "run_runpod_job.py",
+        "run_catbench_job.py",
+        "pod_watchdog.py",
+        "rescue_upload.py",
+        "remote_log_syncer.py",
+    ):
+        src = (scripts_dir / name).read_text(encoding="utf-8")
+        assert "override=True" not in src, f"{name} must not clobber caller env with override=True"
+
+    # Empirically verify publish_quant.py preserves pre-set HF_TOKEN / HF_ENDPOINT.
+    (tmp_path / ".env").write_text(
+        "HF_TOKEN=dotenv_leaked_token\nHF_ENDPOINT=http://127.0.0.1:1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HF_TOKEN", "caller_explicit_token")
+    monkeypatch.setenv("HF_ENDPOINT", "http://127.0.0.1:19999")
+
+    spec = importlib.util.spec_from_file_location("publish_quant_probe", scripts_dir / "publish_quant.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["publish_quant.py", "--out-dir", str(tmp_path / "missing"), "--repo-id", "Org/M", "--base-repo", "Org/Base"],
+    )
+    with pytest.raises(SystemExit):
+        mod.main()
+    assert os.environ["HF_TOKEN"] == "caller_explicit_token"
+    assert os.environ["HF_ENDPOINT"] == "http://127.0.0.1:19999"
+
