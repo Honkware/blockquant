@@ -3531,3 +3531,80 @@ def test_stop_during_inflight_provision_waits_for_pod_cleanup():
         assert running_pods == set()
         assert len(backend.provisioned) == 1
         assert backend.terminated == ["pod-fake-1"]
+
+
+def test_retry_promotes_uploaded_donor_and_clears_stale_needs_donor():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+    )
+    db = app.state.db
+    with TestClient(app) as client:
+        # Case 1: SC job uploaded its 6.0 donor before failing on target 4.0.
+        sc_job = db.create_job(
+            {
+                "id": "job-sc-donor-retry",
+                "kind": "quant",
+                "status": "failed",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "sc": True,
+                    "needs_donor": True,
+                    "donor_bpw": "6.0",
+                    "donor_repo": None,
+                    "size_gb": 15.2,
+                },
+                "quote": {"needs_donor": True, "donor_bpw": "6.0", "size_gb": 15.2},
+                "result": {
+                    "outputs": [
+                        {
+                            "variant": "6.0",
+                            "donor": True,
+                            "hf_repo_id": "Honkware/Qwen2.5-7B-Instruct-exl3-6.0bpw",
+                        }
+                    ]
+                },
+                "error": "interrupted after donor",
+            }
+        )
+        r1 = client.post(f"/api/v1/jobs/{sc_job['id']}/retry", headers=_auth("api-tok"))
+        assert r1.status_code == 201
+        retried_sc = r1.json()
+        assert retried_sc["config"]["donor_repo"] == "Honkware/Qwen2.5-7B-Instruct-exl3-6.0bpw"
+        assert retried_sc["config"]["donor_bpw"] is None
+        assert retried_sc["config"].get("needs_donor") is not True
+        assert retried_sc["quote"]["needs_donor"] is False
+
+        # Case 2: Non-SC job with stale needs_donor/donor_bpw in config and quote.
+        plain_job = db.create_job(
+            {
+                "id": "job-plain-stale-donor",
+                "kind": "quant",
+                "status": "stopped",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "sc": False,
+                    "needs_donor": True,
+                    "donor_bpw": "6.0",
+                    "size_gb": 15.2,
+                },
+                "quote": {"needs_donor": True, "donor_bpw": "6.0", "size_gb": 15.2},
+            }
+        )
+        r2 = client.post(f"/api/v1/jobs/{plain_job['id']}/retry", headers=_auth("api-tok"))
+        assert r2.status_code == 201
+        retried_plain = r2.json()
+        assert retried_plain["config"]["donor_bpw"] is None
+        assert retried_plain["config"].get("needs_donor") is not True
+        assert retried_plain["quote"]["needs_donor"] is False
+
