@@ -522,3 +522,52 @@ def test_cancellation_during_wait_ready_exception_returns_cancelled_and_terminat
     assert backend.terminated == ["inst-1"]
     assert any(ev.get("stage") == "cancelled" for ev in events)
 
+
+def test_wrapper_exit_nonzero_breaks_on_first_poll_and_fails():
+    backend = FakeBackend()
+    backend.log_chunks = ["ModuleNotFoundError: No module named 'torch'\n[exit] code=1 oom_kills=0 mem_limit=max\n"]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error is not None
+    assert "code 1" in out.error
+    assert backend.terminated == ["inst-1"]
+
+
+def test_wrapper_exit_oom_breaks_on_first_poll_and_classifies_oom():
+    backend = FakeBackend()
+    backend.log_chunks = ["[exit] code=137 oom_kills=1 mem_limit=42949672960\n"]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error is not None
+    assert "OOM-killed" in out.error
+    assert "exit 137" in out.error
+    assert "oom_kills=1" in out.error
+    assert backend.terminated == ["inst-1"]
+
+
+def test_wrapper_exit_zero_with_result_breaks_on_first_poll_and_completes():
+    backend = FakeBackend()
+    backend.log_chunks = ["finished\n[exit] code=0 oom_kills=0 mem_limit=max\n"]
+    backend.process_running = False
+    backend.files["/quant/bq-result.json"] = json.dumps(
+        {"status": "complete", "outputs": [{"variant": "4.0"}]}
+    ).encode("utf-8")
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "complete"
+    assert out.result is not None
+    assert out.result["outputs"][0]["variant"] == "4.0"
+    assert backend.terminated == ["inst-1"]

@@ -139,18 +139,36 @@ def build_runner_bundle() -> bytes:
     return buf.getvalue()
 
 
-def _diagnose_failure(log_lines: list[str]) -> str:
+_EXIT_SENTINEL_RE = re.compile(r"\[exit\]\s+code=(-?\d+)\s+oom_kills=(\d+)")
+
+
+def _format_exit_failure(code: int, kills: int) -> str | None:
+    if kills > 0:
+        return f"Remote process OOM-killed (exit {code}, oom_kills={kills})"
+    if code == 139:
+        return "Remote process segfaulted (exit 139)"
+    if code != 0:
+        return f"Remote process exited with code {code}"
+    return None
+
+
+def _diagnose_failure(
+    log_lines: list[str],
+    *,
+    exit_code: int | None = None,
+    oom_kills: int = 0,
+) -> str:
     """Extract a concise failure reason from the tail of the remote log."""
     text = "\n".join(log_lines)
-    oom = re.search(r"\[exit\] code=(\d+) oom_kills=(\d+)", text)
+    oom = _EXIT_SENTINEL_RE.search(text)
     if oom:
-        code, kills = int(oom.group(1)), int(oom.group(2))
-        if kills > 0:
-            return f"Remote process OOM-killed (exit {code}, oom_kills={kills})"
-        if code == 139:
-            return "Remote process segfaulted (exit 139)"
-        if code != 0:
-            return f"Remote process exited with code {code}"
+        msg = _format_exit_failure(int(oom.group(1)), int(oom.group(2)))
+        if msg:
+            return msg
+    elif exit_code is not None:
+        msg = _format_exit_failure(exit_code, oom_kills)
+        if msg:
+            return msg
     if "cuda out of memory" in text.lower() or "outofmemoryerror" in text.lower():
         return "CUDA out of memory during remote run"
     for line in reversed(log_lines):
@@ -409,6 +427,9 @@ class RemoteJobRunner:
             last_lease = t_start
             terminal_success_seen = False
             terminal_error_msg: str | None = None
+            wrapper_exit_seen = False
+            wrapper_exit_code: int | None = None
+            wrapper_oom_kills = 0
             consecutive_stopped = 0
 
             def _record_terminal(evt: dict[str, Any]) -> None:
@@ -462,6 +483,7 @@ class RemoteJobRunner:
 
             def _drain_raw_log() -> None:
                 nonlocal log_offset, last_activity, terminal_success_seen
+                nonlocal wrapper_exit_seen, wrapper_exit_code, wrapper_oom_kills
                 try:
                     chunk = backend.tail_log(handle, log_path, offset_bytes=log_offset)
                 except Exception:
@@ -474,6 +496,11 @@ class RemoteJobRunner:
                         recent_logs.append(line)
                         if "[done]" in line:
                             terminal_success_seen = True
+                        m = _EXIT_SENTINEL_RE.search(line)
+                        if m:
+                            wrapper_exit_seen = True
+                            wrapper_exit_code = int(m.group(1))
+                            wrapper_oom_kills = int(m.group(2))
 
             def _process_alive() -> bool:
                 if pid is not None:
@@ -543,7 +570,7 @@ class RemoteJobRunner:
                     consecutive_stopped = 0
                 else:
                     consecutive_stopped += 1
-                    if consecutive_stopped >= 2:
+                    if wrapper_exit_seen or consecutive_stopped >= 2:
                         break
 
                 if (now - t_start) > spec.max_runtime_s:
@@ -656,7 +683,12 @@ class RemoteJobRunner:
                 t_provisioned,
                 events_seen,
                 recent_logs,
-                error=terminal_error_msg or _diagnose_failure(list(recent_logs)),
+                error=terminal_error_msg
+                or _diagnose_failure(
+                    list(recent_logs),
+                    exit_code=wrapper_exit_code,
+                    oom_kills=wrapper_oom_kills,
+                ),
             )
         except PreemptedRun as exc:
             if self._cancelled():
