@@ -867,3 +867,84 @@ def test_provision_without_default_ssh_key_omits_public_key_but_explicit_missing
         b_explicit.provision(
             ComputeSpec(job_id="j2", run_id="r2", gpu_type="NVIDIA A40", gpu_count=1, cloud_type="COMMUNITY")
         )
+
+
+def test_terminate_does_not_block_on_ssh_connect_retry_and_aborts_wait(tmp_path):
+    import threading
+    import time
+
+    key = _make_ssh_key(tmp_path)
+    delete_requests: list[str] = []
+    first_connect_failed = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            delete_requests.append(str(request.url))
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "GET":
+            if delete_requests:
+                return httpx.Response(404)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "pod-race",
+                    "desiredStatus": "RUNNING",
+                    "publicIp": "203.0.113.5",
+                    "portMappings": {"22": 2222},
+                },
+            )
+        return httpx.Response(404)
+
+    class _FailingSSHClient:
+        def set_missing_host_key_policy(self, _policy):
+            pass
+
+        def connect(self, **_kwargs):
+            first_connect_failed.set()
+            raise OSError("Connection refused")
+
+        def close(self):
+            pass
+
+    b = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    b._paramiko = types.SimpleNamespace(
+        SSHClient=_FailingSSHClient,
+        AutoAddPolicy=lambda: object(),
+        SSHException=RuntimeError,
+    )
+    h = InstanceHandle(
+        backend="runpod",
+        instance_id="pod-race",
+        gpu_type="NVIDIA A40",
+        metadata={"ssh_host": "203.0.113.5", "ssh_port": 2222},
+    )
+
+    worker_error: list[BaseException] = []
+
+    def _worker():
+        try:
+            b._acquire_ssh_client(h, connect_retries=5)
+        except BaseException as exc:
+            worker_error.append(exc)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    assert first_connect_failed.wait(timeout=2.0)
+
+    t0 = time.monotonic()
+    ok = b.terminate(h, verify=True, poll_interval_s=0.05)
+    term_elapsed = time.monotonic() - t0
+    assert ok is True
+    assert term_elapsed < 1.0, f"terminate() blocked for {term_elapsed:.2f}s"
+    assert delete_requests == ["https://rest.runpod.io/v1/pods/pod-race"]
+
+    t.join(timeout=1.0)
+    assert not t.is_alive(), "SSH connect retry thread did not wake and abort on terminate()"
+    assert len(worker_error) == 1
+    assert isinstance(worker_error[0], BackendError)
+    assert "terminated" in str(worker_error[0]).lower()
+

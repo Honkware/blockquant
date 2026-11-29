@@ -99,6 +99,7 @@ class JobExecutor:
         catbench_store_fn: Callable[..., dict[str, Any]] | None = None,
         catbench_mirror_dir: str | Path | None = None,
         catbench_dataset: str = "",
+        stop_join_timeout_s: float = 0.5,
     ) -> None:
         self._db = db
         self._bus = event_bus
@@ -131,6 +132,7 @@ class JobExecutor:
         self._catbench_store_fn = catbench_store_fn
         self._catbench_mirror_dir = Path(catbench_mirror_dir) if catbench_mirror_dir is not None else (Path("data") / "catbench")
         self._catbench_dataset = (catbench_dataset or "").strip()
+        self._stop_join_timeout_s = max(0.0, float(stop_join_timeout_s))
         self._lock = threading.Lock()
         self._cancels: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -225,6 +227,7 @@ class JobExecutor:
             if cancel_ev is not None:
                 cancel_ev.set()
             live_handle = self._handles.get(job_id)
+            worker_thread = self._threads.get(job_id)
 
         terminated: list[str] = []
         failed: list[str] = []
@@ -255,19 +258,60 @@ class JobExecutor:
                     )
                 )
 
-        for provider_name, handle in handles_to_kill:
-            backend = self._backends.get(provider_name)
-            if backend is None:
-                failed.append(handle.instance_id)
-                continue
-            try:
-                ok = backend.terminate(handle)
-                if ok:
-                    terminated.append(handle.instance_id)
-                else:
+        def _terminate_targets(targets: list[tuple[str, InstanceHandle]]) -> None:
+            for provider_name, handle in targets:
+                backend = self._backends.get(provider_name)
+                if backend is None:
                     failed.append(handle.instance_id)
-            except Exception:
-                failed.append(handle.instance_id)
+                    continue
+                try:
+                    ok = backend.terminate(handle)
+                    if ok:
+                        terminated.append(handle.instance_id)
+                    else:
+                        failed.append(handle.instance_id)
+                except Exception:
+                    failed.append(handle.instance_id)
+
+        _terminate_targets(handles_to_kill)
+
+        if (
+            not handles_to_kill
+            and worker_thread is not None
+            and worker_thread.is_alive()
+            and self._stop_join_timeout_s > 0
+        ):
+            worker_thread.join(timeout=self._stop_join_timeout_s)
+            with self._lock:
+                late_handle = self._handles.get(job_id)
+            late_targets: list[tuple[str, InstanceHandle]] = []
+            if late_handle is not None and late_handle.instance_id not in seen_ids:
+                seen_ids.add(late_handle.instance_id)
+                late_targets.append((late_handle.backend, late_handle))
+            seen_run_ids = {r["id"] for r in active_runs}
+            for run in self._db.get_active_runs(job_id):
+                if run["id"] not in seen_run_ids:
+                    active_runs.append(run)
+                    seen_run_ids.add(run["id"])
+                inst_id = run.get("instance_id")
+                if inst_id and inst_id not in seen_ids:
+                    seen_ids.add(inst_id)
+                    late_targets.append(
+                        (
+                            run["provider"],
+                            InstanceHandle(
+                                backend=run["provider"],
+                                instance_id=inst_id,
+                                gpu_type=run.get("gpu_type") or "",
+                                gpu_count=int(run.get("gpu_count") or 1),
+                                vram_gb=int(run.get("vram_gb") or 0),
+                                cost_per_hour=float(run.get("cost_per_hour") or 0.0),
+                                account_id=run.get("account_id"),
+                                metadata=dict(run.get("metadata") or {}),
+                            ),
+                        )
+                    )
+            _terminate_targets(late_targets)
 
         ok, updated, ev = self._db.transition_job_status_with_event(
             job_id,
