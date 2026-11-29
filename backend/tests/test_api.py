@@ -25,6 +25,12 @@ from blockquant.providers.base import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _clear_ambient_hf_env(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
+
 class _FakeControlBackend(ComputeBackend):
     name = "runpod"
 
@@ -917,10 +923,7 @@ def test_settings_max_variants_rejects_above_12_and_quote_preflight_fallback(mon
         assert q.json()["gpu_type"] == "NVIDIA GeForce RTX 4090"
 
 
-def test_oom_retry_recomputes_quote_and_provisions_higher_vram_gpu(monkeypatch):
-    monkeypatch.delenv("HF_TOKEN", raising=False)
-    monkeypatch.delenv("HF_ENDPOINT", raising=False)
-
+def test_oom_retry_recomputes_quote_and_provisions_higher_vram_gpu():
     class _MultiTierBackend(_FakeControlBackend):
         def list_gpu_types(self, gpu_count: int = 1) -> list[dict[str, Any]]:
             return [
@@ -4698,5 +4701,37 @@ def test_preflight_endpoint_expands_variant_presets_and_rejects_invalid_variants
         assert bad_variant.status_code == 422
 
 
-
-
+def test_non_finite_json_floats_return_422_across_endpoints():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        secret_key="non-finite-test-secret",
+        backends={"runpod": _FakeControlBackend()},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    json_headers_api = {**_auth("api-tok"), "Content-Type": "application/json"}
+    json_headers_admin = {**_auth("adm-tok"), "Content-Type": "application/json"}
+    cases = [
+        ("/api/v1/quote", json_headers_api, b'{"model_id":"org/m1","size_gb":1e309}', "inf"),
+        ("/api/v1/quote", json_headers_api, b'{"model_id":"org/m1","size_gb":-1e309}', "-inf"),
+        ("/api/v1/quote", json_headers_api, b'{"model_id":"org/m1","size_gb":NaN}', "nan"),
+        ("/api/v1/quote", json_headers_api, b'{"model_id":"org/m1","size_gb":Infinity}', "inf"),
+        ("/api/v1/jobs", json_headers_api, b'{"model_id":"org/m1","size_gb":1e309}', "inf"),
+        ("/api/v1/jobs", json_headers_api, b'{"model_id":"org/m1","size_gb":10.0,"max_price":1e309}', "inf"),
+        ("/api/v1/catbench/preflight", json_headers_api, b'{"model_id":"org/m1","max_gb":1e309}', "inf"),
+        ("/api/v1/catbench", json_headers_api, b'{"model_id":"org/m1","max_price":1e309}', "inf"),
+        (
+            "/api/v1/colab/accounts",
+            json_headers_admin,
+            b'{"label":"a","refresh_token":"rt","cu_balance":1e309}',
+            "inf",
+        ),
+    ]
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for path, headers, payload, expected_input in cases:
+            resp = client.post(path, headers=headers, content=payload)
+            assert resp.status_code == 422, f"{path} with {payload!r} returned {resp.status_code}: {resp.text}"
+            body = resp.json()
+            assert isinstance(body.get("detail"), list) and body["detail"]
+            assert body["detail"][0]["input"] == expected_input

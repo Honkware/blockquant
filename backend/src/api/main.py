@@ -1,6 +1,7 @@
 """FastAPI control plane app factory and module-level ASGI entrypoint."""
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from collections.abc import Callable
@@ -9,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from api.events import EventBus
 from api.executor import JobExecutor
@@ -37,6 +41,23 @@ def _default_backends(colab_pool: ColabAccountPool) -> dict[str, ComputeBackend]
             default_image=os.environ.get("RUNPOD_IMAGE", ""),
         )
     return out
+
+
+def _sanitize_validation_errors(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {
+            _sanitize_validation_errors(k): _sanitize_validation_errors(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_validation_errors(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_validation_errors(v) for v in value)
+    return value
 
 
 def create_app(
@@ -185,6 +206,18 @@ def create_app(
     fastapi_app.state.catbench_dataset = resolved_cb_dataset
     fastapi_app.state.colab_eligibility_fn = resolved_colab_elig
     fastapi_app.state.sse_keepalive_s = float(sse_keepalive_s)
+
+    @fastapi_app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        # Starlette's JSONResponse serializes with allow_nan=False, so non-finite
+        # floats from overflowing JSON literals (e.g. 1e309) must be stringified.
+        encoded = jsonable_encoder(_sanitize_validation_errors(exc.errors()))
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_validation_errors(encoded)},
+        )
 
     fastapi_app.include_router(admin_router)
     fastapi_app.include_router(colab_router)
