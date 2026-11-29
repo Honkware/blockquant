@@ -842,6 +842,19 @@ class ColabAccountPool:
                 "reason": "No Colab accounts configured",
             }
 
+        if not self._resolve_secret_key().strip():
+            enabled_n = sum(1 for acc in all_accounts if not acc.get("disabled"))
+            return {
+                "available": False,
+                "total_accounts": len(all_accounts),
+                "enabled_accounts": enabled_n,
+                "eligible_accounts": 0,
+                "total_cu_balance": None,
+                "burn_rate": None,
+                "best_tier": None,
+                "reason": "BLOCKQUANT_SECRET_KEY is not configured",
+            }
+
         lease_rows = self._db._read(
             "SELECT lease_key, metadata_json FROM leases WHERE kind = ? AND expires_at > ?",
             (COLAB_LEASE_KIND, ts),
