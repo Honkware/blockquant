@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from blockquant import cards
-from blockquant.runner.checkpoint import CheckpointManager
+from blockquant.runner.checkpoint import CheckpointManager, normalize_checkpoint_prefix
 from blockquant.runner.config import (
     RunnerConfig,
     RunnerPaths,
@@ -129,11 +129,18 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
         ckpt: CheckpointManager | None = None
         completed_by_variant: dict[str, dict[str, Any]] = {}
         ckpt_repo = (paths.checkpoint_repo or cfg.checkpoint_repo).strip()
-        ckpt_prefix = (
-            paths.checkpoint_prefix
-            or cfg.checkpoint_prefix
-            or (f"jobs/{cfg.job_id}" if cfg.job_id else "")
-        ).strip("/")
+        ckpt_prefix = next(
+            (
+                p
+                for p in (
+                    normalize_checkpoint_prefix(paths.checkpoint_prefix),
+                    normalize_checkpoint_prefix(cfg.checkpoint_prefix),
+                    normalize_checkpoint_prefix(f"jobs/{cfg.job_id}" if cfg.job_id else ""),
+                )
+                if p
+            ),
+            "",
+        )
         if ckpt_repo and ckpt_prefix and api is not None:
             ckpt = CheckpointManager(
                 api=api,

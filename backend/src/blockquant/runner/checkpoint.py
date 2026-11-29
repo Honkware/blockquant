@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from blockquant.runner.config import emit_event
+from blockquant.runner.config import emit_event, normalize_checkpoint_prefix
 
 MANIFEST_FILENAME = "checkpoint_manifest.json"
 STATE_FILENAME = "state.json"
@@ -137,7 +137,7 @@ class CheckpointManager:
     ) -> None:
         self.api = api
         self.repo_id = repo_id.strip()
-        self.prefix = prefix.strip().strip("/")
+        self.prefix = normalize_checkpoint_prefix(prefix)
         if not self.prefix:
             raise ValueError("checkpoint prefix must be non-empty")
         self._token = token if token is not None else getattr(api, "token", None)
@@ -529,35 +529,36 @@ class CheckpointManager:
 
     def prune(self) -> bool:
         """Delete all checkpoint files under this job's prefix after verified publish."""
-        if not self.prefix:
-            return False
         with self._lock:
+            clean_prefix = normalize_checkpoint_prefix(self.prefix)
+            if not clean_prefix:
+                return False
             try:
                 delete_folder = getattr(self.api, "delete_folder", None)
                 if callable(delete_folder):
                     delete_folder(
-                        path_in_repo=self.prefix,
+                        path_in_repo=clean_prefix,
                         repo_id=self.repo_id,
                         repo_type="dataset",
-                        commit_message=f"prune checkpoint {self.prefix} after verified publish",
+                        commit_message=f"prune checkpoint {clean_prefix} after verified publish",
                     )
                 else:
                     files = self.api.list_repo_files(repo_id=self.repo_id, repo_type="dataset")
-                    prefix_slash = self.prefix + "/"
+                    prefix_slash = clean_prefix + "/"
                     for path in files:
-                        if path == self.prefix or path.startswith(prefix_slash):
+                        if path == clean_prefix or path.startswith(prefix_slash):
                             self.api.delete_file(
                                 path_in_repo=path,
                                 repo_id=self.repo_id,
                                 repo_type="dataset",
-                                commit_message=f"prune checkpoint {self.prefix}",
+                                commit_message=f"prune checkpoint {clean_prefix}",
                             )
-                print(f"[checkpoint] pruned {self.repo_id}/{self.prefix}", flush=True)
+                print(f"[checkpoint] pruned {self.repo_id}/{clean_prefix}", flush=True)
                 emit_event(
                     "checkpoint_prune",
                     "cleanup",
-                    msg=f"pruned {self.prefix}",
-                    extra={"repo_id": self.repo_id, "prefix": self.prefix},
+                    msg=f"pruned {clean_prefix}",
+                    extra={"repo_id": self.repo_id, "prefix": clean_prefix},
                     events_path=self._events_path,
                 )
                 return True
@@ -565,7 +566,7 @@ class CheckpointManager:
                 if _is_not_found_error(exc):
                     return True
                 print(
-                    f"[checkpoint] WARN prune failed for {self.prefix} ({type(exc).__name__}: {exc})",
+                    f"[checkpoint] WARN prune failed for {clean_prefix} ({type(exc).__name__}: {exc})",
                     flush=True,
                 )
                 return False

@@ -21,6 +21,7 @@ from blockquant.providers.base import (
     PreemptedRun,
     QuotaExhaustedError,
 )
+from blockquant.runner.checkpoint import normalize_checkpoint_prefix
 
 log = logging.getLogger(__name__)
 
@@ -329,11 +330,18 @@ class JobExecutor:
                 or self._checkpoint_repo
                 or (os.environ.get("BLOCKQUANT_CHECKPOINT_REPO") or os.environ.get("BQ_CHECKPOINT_REPO") or "").strip()
             )
-            ckpt_prefix = (
-                str(cfg.get("checkpoint_prefix") or "").strip()
-                or (os.environ.get("BQ_CHECKPOINT_PREFIX") or "").strip()
-                or f"jobs/{job_id}"
-            ).strip("/")
+            ckpt_prefix = next(
+                (
+                    p
+                    for p in (
+                        normalize_checkpoint_prefix(cfg.get("checkpoint_prefix")),
+                        normalize_checkpoint_prefix(os.environ.get("BQ_CHECKPOINT_PREFIX")),
+                        normalize_checkpoint_prefix(f"jobs/{job_id}"),
+                    )
+                    if p
+                ),
+                "",
+            )
 
             while True:
                 cur_job = self._db.get_job(job_id)

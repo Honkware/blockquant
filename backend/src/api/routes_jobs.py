@@ -64,6 +64,12 @@ def _safe_positive_float(value: Any) -> float:
     return 0.0
 
 
+def _safe_positive_int(value: Any) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+        return int(value)
+    return 0
+
+
 def _runpod_catalog_and_balance(request: Request, gpu_count: int) -> tuple[list[dict[str, Any]], float | None]:
     rp = request.app.state.backends.get("runpod")
     if rp is None:
@@ -523,7 +529,7 @@ def retry_job(
     executor = request.app.state.executor
     new_id = uuid.uuid4().hex[:16]
 
-    old = db.get_job(job_id)
+    old = db.get_job(job_id, include_runs=True)
     if old is None:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
     if old.get("retried_as"):
@@ -543,7 +549,23 @@ def retry_job(
     remaining = [v for v in all_variants if v not in succeeded] or all_variants
 
     errors = [e for e in (old.get("error"),) if e]
-    bumped_vram = retry_min_vram(errors, prev=old_cfg.get("min_vram"))
+    bumped_vram: int | None = None
+    if retry_min_vram(errors, prev=None) is not None:
+        old_runs = old.get("runs") if isinstance(old.get("runs"), list) else []
+        last_run_vram = 0
+        for run in reversed(old_runs):
+            if isinstance(run, dict):
+                rv = _safe_positive_int(run.get("vram_gb"))
+                if rv:
+                    last_run_vram = rv
+                    break
+        effective_prev = max(
+            _safe_positive_int(old_cfg.get("min_vram")),
+            _safe_positive_int(old_quote.get("min_vram_gb")),
+            _safe_positive_int(old_quote.get("vram_gb")),
+            last_run_vram,
+        )
+        bumped_vram = retry_min_vram(errors, prev=effective_prev or None)
     new_cfg = dict(old_cfg)
     new_cfg["variants"] = remaining
     if bumped_vram is not None:
@@ -563,7 +585,7 @@ def retry_job(
     kl_split = bool(settings.get("kl_split", True))
     needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
     donor_bpw = old_cfg.get("donor_bpw") or old_quote.get("donor_bpw")
-    provider_req = old.get("provider_requested") or "auto"
+    provider_req = (old.get("provider_requested") or "auto").strip().lower()
 
     gpus, balance = _runpod_catalog_and_balance(request, gpu_count)
     qfn = request.app.state.quote_fn or quote_job
@@ -587,6 +609,13 @@ def retry_job(
         colab_eligibility_fn=request.app.state.colab_eligibility_fn,
         already_uploaded=already_uploaded,
     )
+
+    if provider_req == "colab":
+        if not new_quote.get("eligible", False) or new_quote.get("provider_selected") != "colab":
+            raise HTTPException(
+                status_code=503,
+                detail=new_quote.get("fallback_reason") or new_quote.get("error") or "Colab backend is unavailable",
+            )
 
     with db.transaction() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

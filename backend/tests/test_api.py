@@ -1666,4 +1666,224 @@ def test_executor_propagates_planner_vram_floor_and_rejects_silent_colab_downgra
             db.close()
 
 
+def test_oom_retry_bumps_from_planner_vram_floor_and_actual_tier():
+    from blockquant.db import Database
+    from blockquant.providers.colab.pool import ColabAccountPool
 
+    class _MultiTierRunPod(_FakeControlBackend):
+        def list_gpu_types(self, gpu_count: int = 1) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "NVIDIA H100 80GB HBM3",
+                    "displayName": "H100 80GB",
+                    "memoryInGb": 80,
+                    "communityPrice": 2.19,
+                    "securePrice": 2.49,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+                {
+                    "id": "NVIDIA RTX PRO 6000 Blackwell",
+                    "displayName": "RTX PRO 6000 96GB",
+                    "memoryInGb": 96,
+                    "communityPrice": 1.89,
+                    "securePrice": 2.19,
+                    "lowestPrice": {"stockStatus": "High"},
+                },
+            ]
+
+    class _FakeColabTierBackend(_FakeControlBackend):
+        name = "colab"
+
+        def capabilities(self) -> BackendCapabilities:
+            return BackendCapabilities(
+                name="colab",
+                max_gpu_count=1,
+                supports_ssh=False,
+                supports_spot_resume=True,
+                supports_disk_sizing=False,
+                gpu_tiers=("L4", "A100", "H100"),
+                billing_unit="cu",
+            )
+
+        def provision(self, spec: ComputeSpec) -> InstanceHandle:
+            self.provisioned.append(spec)
+            tier = str(spec.metadata.get("colab_tier") or "L4").upper()
+            vram = {"L4": 24, "A100": 40, "H100": 80}.get(tier, 24)
+            return InstanceHandle(
+                backend="colab",
+                instance_id=f"colab-{tier}-{len(self.provisioned)}",
+                gpu_type=spec.gpu_type or tier,
+                vram_gb=vram,
+                cost_per_hour=0.0,
+            )
+
+    fail_message = {"error": "CUDA out of memory during remote run"}
+
+    def _runner_factory(*, on_event=None, on_handle=None, on_lease_renew=None, cancel_event=None):
+        class _Runner:
+            def run(self, b, spec):
+                h = b.provision(spec.compute)
+                if on_handle:
+                    on_handle(h)
+                return RunOutcome(
+                    status="failed",
+                    handle=h,
+                    error=fail_message["error"],
+                    result={"status": "failed", "outputs": []},
+                )
+
+        return _Runner()
+
+    db = Database(":memory:")
+    try:
+        pool = ColabAccountPool(db, secret_key="oom-retry-floor-key")
+        pool.enroll_account(
+            label="pro-acct",
+            refresh_token="rt-1",
+            access_token="at-1",
+            token_expiry=time.time() + 3600.0,
+            tier="pro_plus",
+            cu_balance=100.0,
+        )
+        app = create_app(
+            db=db,
+            colab_pool=pool,
+            api_token="api-tok",
+            admin_token="adm-tok",
+            backends={"colab": _FakeColabTierBackend(), "runpod": _MultiTierRunPod()},
+            runner_factory=_runner_factory,
+        )
+        with TestClient(app) as client:
+            # 14B + KL OOM on Colab A100 (40GB) bumps 40 -> 48 and upgrades to H100 (80GB).
+            j14 = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-14B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 28.0,
+                    "params_b": 14.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j14.status_code == 201
+            assert j14.json()["quote"]["colab_tier"] == "A100"
+            assert j14.json()["quote"]["vram_gb"] == 40
+            assert j14.json()["quote"]["min_vram_gb"] == 34
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r14 = client.post(f"/api/v1/jobs/{j14.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r14.status_code == 201
+            b14 = r14.json()
+            assert b14["config"]["min_vram"] == 48
+            assert b14["provider_selected"] == "colab"
+            assert b14["quote"]["colab_tier"] == "H100"
+            assert b14["quote"]["vram_gb"] == 80
+            assert b14["quote"]["min_vram_gb"] == 48
+
+            # 32B + KL OOM on Colab H100 (80GB) bumps 80 -> 96 and falls back to RunPod with spend ack.
+            j32 = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 64.0,
+                    "params_b": 32.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j32.status_code == 201
+            assert j32.json()["quote"]["colab_tier"] == "H100"
+            assert j32.json()["quote"]["vram_gb"] == 80
+            assert j32.json()["quote"]["min_vram_gb"] == 74
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r32 = client.post(f"/api/v1/jobs/{j32.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r32.status_code == 201
+            b32 = r32.json()
+            assert b32["config"]["min_vram"] == 96
+            assert b32["provider_selected"] == "runpod"
+            assert b32["quote"]["fallback_to_runpod"] is True
+            assert b32["quote"]["requires_runpod_spend_ack"] is True
+            assert b32["quote"]["min_vram_gb"] == 96
+
+            # Explicit provider=colab fails cleanly with 503 when OOM bumps past 80GB cap.
+            j32_colab = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 64.0,
+                    "params_b": 32.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "colab",
+                    "auto_start": True,
+                },
+            )
+            assert j32_colab.status_code == 201
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r32_colab = client.post(f"/api/v1/jobs/{j32_colab.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r32_colab.status_code == 503
+            assert "96 GB" in r32_colab.json()["detail"]
+            assert db.get_job(j32_colab.json()["id"])["retried_as"] is None
+
+            # 7B OOM on Colab L4 (24GB) still bumps 24 -> 32 and upgrades to A100 (40GB).
+            j7 = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 14.0,
+                    "params_b": 7.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j7.status_code == 201
+            assert j7.json()["quote"]["colab_tier"] == "L4"
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r7 = client.post(f"/api/v1/jobs/{j7.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r7.status_code == 201
+            assert r7.json()["config"]["min_vram"] == 32
+            assert r7.json()["quote"]["colab_tier"] == "A100"
+
+            # Non-OOM failure preserves min_vram unchanged.
+            fail_message["error"] = "HF upload failed: HTTP 500"
+            j_non_oom = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-14B-Instruct",
+                    "variants": ["4.0"],
+                    "size_gb": 28.0,
+                    "params_b": 14.0,
+                    "kl_eval": True,
+                    "min_vram": 24,
+                    "provider": "auto",
+                    "auto_start": True,
+                },
+            )
+            assert j_non_oom.status_code == 201
+            app.state.executor.wait_for_idle(timeout_s=5.0)
+
+            r_non_oom = client.post(f"/api/v1/jobs/{j_non_oom.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r_non_oom.status_code == 201
+            assert r_non_oom.json()["config"]["min_vram"] == 24
+            assert r_non_oom.json()["quote"]["min_vram_gb"] == 34
+            assert r_non_oom.json()["quote"]["colab_tier"] == "A100"
+    finally:
+        db.close()
