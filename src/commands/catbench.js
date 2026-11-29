@@ -45,7 +45,7 @@ function cooldownLeft(userId) {
  */
 function resultEmbeds({ name, svgImage, pythonImage, footer }) {
   const head = new EmbedBuilder()
-    .setTitle(`🐱 CatBench · ${truncate(name, 80)}`)
+    .setTitle(`CatBench · ${truncate(name, 80)}`)
     .setColor(COLOR)
     .setURL(gallery.GALLERY_URL);
   const embeds = [];
@@ -171,10 +171,10 @@ async function announce(interaction, modelId, sources) {
     res = { ok: false, why: err.message };
   }
   const line = !res.ok
-    ? `📮 Not contributed: ${truncate(res.why, 160)}`
+    ? `Not contributed: ${truncate(res.why, 160)}`
     : res.skipped
-      ? `📮 \`${res.stem}\` is already in the gallery, nothing to send.`
-      : `📮 ${res.added ? 'Pushed' : 'Already on the branch'} \`${res.stem}\` · ` +
+      ? `\`${res.stem}\` is already in the gallery, nothing to send.`
+      : `${res.added ? 'Pushed' : 'Already on the branch'} \`${res.stem}\` · ` +
         `${res.pending} waiting · open the PR when you want: <${res.url}>`;
   log.info(`contribute ${modelId}: ${line}`);
   await interaction.followUp({ content: line }).catch(async () => {
@@ -182,6 +182,27 @@ async function announce(interaction, modelId, sources) {
       || (await interaction.client.channels.fetch(interaction.channelId).catch(() => null));
     await ch?.send({ content: `<@${interaction.user.id}> ${line}` }).catch(() => {});
   });
+}
+
+export function formatGalleryList(names, maxChars = 3900) {
+  const sep = ' · ';
+  const full = names.join(sep);
+  if (full.length <= maxChars) return full;
+  const out = [];
+  let len = 0;
+  for (let i = 0; i < names.length; i++) {
+    const token = names[i];
+    const next = out.length ? len + sep.length + token.length : token.length;
+    const afterRemaining = names.length - (i + 1);
+    const reserve = afterRemaining > 0 ? sep.length + `...and ${afterRemaining} more`.length : 0;
+    if (next + reserve > maxChars) {
+      out.push(`...and ${names.length - i} more`);
+      break;
+    }
+    out.push(token);
+    len = next;
+  }
+  return out.join(sep);
 }
 
 async function showList(interaction) {
@@ -193,11 +214,10 @@ async function showList(interaction) {
   }
   // Discord caps a description at 4096; the roster is short but grow-proof it.
   const names = all.map((e) => `\`${e.name}\``);
-  let body = names.join(' · ');
-  if (body.length > 3900) body = `${body.slice(0, 3900)}…`;
+  const body = formatGalleryList(names, 3900);
 
   const embed = new EmbedBuilder()
-    .setTitle(`🐱 Benched already · ${all.length}`)
+    .setTitle(`Benched already · ${all.length}`)
     .setColor(COLOR)
     .setURL(gallery.GALLERY_URL)
     .setDescription(body)
@@ -208,7 +228,7 @@ async function showList(interaction) {
 /**
  * Autocomplete the model argument with what is already benched, so the free,
  * instant path is the one that surfaces while you type. Anything not in the
- * list is still accepted — the option is a plain string, the choices are only
+ * list is still accepted: the option is a plain string, the choices are only
  * a hint.
  */
 export async function autocompleteCatbench(interaction) {
@@ -279,12 +299,12 @@ export async function handleCatbench(interaction) {
     return interaction.editReply({
       content:
         `Contributing is off on this box: ${upstream.whyDisabled()}. ` +
-        'A token with write access to the fork is all it needs — the bot pushes there ' +
+        'A token with write access to the fork is all it needs; the bot pushes there ' +
         'and a person opens the pull request.',
     });
   }
 
-  // Cached first, before any validation — an upstream hit needs no HF lookup,
+  // Cached first, before any validation: an upstream hit needs no HF lookup,
   // no pod, no GPU.
   let entry = null;
   if (!refresh) {
@@ -308,7 +328,7 @@ export async function handleCatbench(interaction) {
       });
     } else if (wantsPr) {
       await interaction
-        .followUp({ content: '📮 That one is upstream\'s own entry, nothing to contribute.' })
+        .followUp({ content: 'That one is upstream\'s own entry, nothing to contribute.' })
         .catch(() => {});
     }
     return;
@@ -333,7 +353,7 @@ export async function handleCatbench(interaction) {
   const busy = inFlight();
   if (busy) {
     return interaction.editReply({
-      content: `A CatBench run is already going (\`${busy}\`). One pod at a time — try again when it lands.`,
+      content: `A CatBench run is already going (\`${busy}\`). One pod at a time; try again when it lands.`,
     });
   }
   // Claim the slot before the size check, not after: the check takes seconds
@@ -345,7 +365,7 @@ export async function handleCatbench(interaction) {
     // Size gate. Runs against the HF API, before a pod exists.
     const gate = await preflight(modelId, revision);
     if (!gate.ok) {
-      return interaction.editReply({ content: `❌ ${gate.error}` });
+      return interaction.editReply({ content: gate.error });
     }
     lastRun.set(userId, Date.now());
     const status = (stage, message) =>
@@ -353,10 +373,10 @@ export async function handleCatbench(interaction) {
         .editReply({
           embeds: [
             new EmbedBuilder()
-              .setTitle(`🐱 Benching \`${truncate(name, 60)}\``)
+              .setTitle(`Benching \`${truncate(name, 60)}\``)
               .setColor(COLOR)
               .setDescription(
-                `**${stage}** · ${truncate(message || '…', 90)}\n` +
+                `**${stage}** · ${truncate(message || '...', 90)}\n` +
                   `~${gate.gb} GB of weights · ${Math.floor((Date.now() - started) / 60000)}m elapsed`
               ),
           ],
@@ -398,8 +418,8 @@ export async function handleCatbench(interaction) {
 
     // Rasterize the SVG here, with resvg: a static renderer with no script
     // engine and no network, fed sanitized markup. Posting the .svg itself is
-    // not an option — Discord will not render an SVG attachment inline, it
-    // shows a file stub — so the embed gets a PNG.
+    // not an option (Discord will not render an SVG attachment inline, it
+    // shows a file stub), so the embed gets a PNG.
     const files = [];
     let svgImage = null;
     let svgPng = null;
@@ -438,7 +458,7 @@ export async function handleCatbench(interaction) {
       return deliver(interaction, `${modelId} drew nothing usable (${why})`, {
         embeds: [
           new EmbedBuilder()
-            .setTitle(`🐱 CatBench · ${truncate(name, 80)}`)
+            .setTitle(`CatBench · ${truncate(name, 80)}`)
             .setColor(COLOR)
             .setURL(gallery.GALLERY_URL)
             .setDescription(`Nothing renderable came back.\n${why}`)
@@ -494,7 +514,7 @@ export async function handleCatbench(interaction) {
     log.error(`catbench failed for ${modelId}`, { error: err.message });
     await deliver(interaction, `${modelId} failed`, {
       embeds: [],
-      content: `❌ ${toUserMessage(err)}`,
+      content: toUserMessage(err),
     });
   } finally {
     running = null;

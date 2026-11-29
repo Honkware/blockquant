@@ -24,8 +24,8 @@ def get_provider(name: str, **kwargs) -> Provider:
     if cls:
         return cls(**kwargs)
     if name == "runpod":
-        # Lazy-loaded — has heavyweight SDK (paramiko, runpod) we don't
-        # want to import when only the local path is used.
+        # Lazy-loaded: pulls in heavyweight SDK deps (paramiko, runpod) we
+        # avoid importing when only the local path is used.
         from blockquant.providers.runpod import RunPodProvider
         return RunPodProvider(**kwargs)
     raise ValueError(

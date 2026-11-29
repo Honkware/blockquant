@@ -52,7 +52,7 @@ Repos are named `{model}-exl3-{bpw}bpw`. A self-calibrated one is `-exl3-SC-{bpw
 | `/health`, `/diag` | Uptime, live controllers, RunPod balance; `/diag` is admin-only and more verbose |
 | `/pause`, `/resume` | Admin. Paused, approvals are refused and quanter jobs wait for approval. Running jobs keep going |
 | `/catbench [model]` | Ask a model for a cute kitten twice, as SVG and as Python, and post what comes out |
-| `/config quanter-role`, `/cache` | Admin settings |
+| `/config quanter-role` | Admin settings |
 
 ## What a job does
 
@@ -87,10 +87,7 @@ One model is resident at a time. The reference writes its logits to disk, then t
 ```bash
 # what the bot runs, one controller per pod
 backend/venv/bin/python backend/scripts/run_runpod_job.py \
-    --model Qwen/Qwen3-8B --variants 4.0 --hf-org yourorg --image ghcr.io/honkware/blockquant:sha-<commit>
-
-# local GPU pipeline (the bot does not use it)
-cd backend/src && ../venv/bin/python -m blockquant --model Qwen/Qwen3-8B --variants 4.0 --provider local
+    --model Qwen/Qwen3-8B --variants 4.0 --hf-org yourorg --image docker.io/honkware69/blockquant:sha-<commit>
 ```
 
 `run_runpod_job.py --help` has the rest, including `--sc`, `--sc-lite`, `--gpu`, `--max-price` and `--keep-pod` (leave the pod up after a failure, to rescue the output with `rescue_upload.py`).
@@ -116,8 +113,7 @@ backend/src/blockquant/
   providers/runpod/           renting, SSH, health checks, prices
   cards.py                    repo names and model cards
   selfcal/                    vendored exllamav3 scripts, see VENDOR_MANIFEST.json
-  pipeline.py, stages/        the local GPU pipeline
-backend/src/api/              FastAPI + Celery front end for the local pipeline
+backend/src/api/              FastAPI service entry point
 docker/                       the RunPod image
 ```
 
@@ -126,4 +122,3 @@ docker/                       the RunPod image
 - Self-calibration runs turboderp's scripts as shipped, but ezexl3 notes that MoE sensitivity measurement is still unvalidated, and most of the SC figures in the quote come from one 27B run.
 - A model whose unquantized weights do not fit one 96 GB card gets no KL number unless the job asks for more GPUs.
 - Card speeds not marked measured in `gpu_table.json` are estimates. A wrong one costs money, not quality.
-- The API dashboard and `python -m blockquant` only see the local pipeline, not RunPod jobs.

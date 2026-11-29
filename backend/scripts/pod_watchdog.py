@@ -313,7 +313,7 @@ def fetch_rest(api_key):
                                  headers={"Authorization": f"Bearer {api_key}"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         body = json.load(resp)
-    rows = body if isinstance(body, list) else body.get("data", [])
+    rows = body if isinstance(body, list) else (body.get("pods") or body.get("data") or [])
     return [_pod(p) for p in rows
             if (p.get("desiredStatus") or "RUNNING") == "RUNNING"]
 
@@ -350,10 +350,20 @@ def describe(pod, v):
 
 
 def terminate(api_key, pod_id):
-    import runpod
+    import urllib.error
 
-    runpod.api_key = api_key
-    runpod.terminate_pod(pod_id)
+    req = urllib.request.Request(
+        f"https://rest.runpod.io/v1/pods/{pod_id}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20):
+            return
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return
+        raise
 
 
 def main():

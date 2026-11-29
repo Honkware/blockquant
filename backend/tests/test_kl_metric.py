@@ -71,7 +71,7 @@ def test_the_card_quotes_the_median_not_the_mean():
     assert 'rec["kl_stats"] = stats' in src
 
 
-# ── The card has to state the method, not describe it from memory ───────────
+# The card has to state the method, not describe it from memory
 
 @pytest.fixture
 def cards():

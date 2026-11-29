@@ -33,27 +33,8 @@ export async function handleApproval(interaction) {
     return true;
   }
 
-  const jobs = await db.loadJobs();
-  const job = jobs[jobId];
-  if (!job) {
-    await interaction.reply({
-      content: 'That request is no longer available.',
-      flags: MessageFlags.Ephemeral,
-    });
-    return true;
-  }
-
-  if (job.status !== db.JOB_STATUS.pending_approval) {
-    await interaction.reply({
-      content: `This request was already handled (status: ${job.status}).`,
-      flags: MessageFlags.Ephemeral,
-    });
-    return true;
-  }
-
-  // Synchronous re-entry lock: must come before any await so two near-
-  // simultaneous clicks can't both pass. Only the approve path launches pods,
-  // but lock here so a deny can't race an approve either.
+  // Synchronous re-entry lock before the first await so concurrent clicks
+  // cannot both pass db.loadJobs() and launch duplicate pods.
   if (inFlightApprovals.has(jobId)) {
     await interaction.reply({
       content: 'This request is already being handled.',
@@ -63,11 +44,29 @@ export async function handleApproval(interaction) {
   }
   inFlightApprovals.add(jobId);
 
-  // The same card, edited in place: who decided and when, buttons gone so a
-  // second admin can't double-act.
-  const decided = (state) => requestCard(job, { state, by: interaction.user.id, at: Date.now() });
-
   try {
+    const jobs = await db.loadJobs();
+    const job = jobs[jobId];
+    if (!job) {
+      await interaction.reply({
+        content: 'That request is no longer available.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return true;
+    }
+
+    if (job.status !== db.JOB_STATUS.pending_approval) {
+      await interaction.reply({
+        content: `This request was already handled (status: ${job.status}).`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return true;
+    }
+
+    // The same card, edited in place: who decided and when, buttons gone so a
+    // second admin can't double-act.
+    const decided = (state) => requestCard(job, { state, by: interaction.user.id, at: Date.now() });
+
     if (action === 'deny') {
       await db.patchJob(jobId, {
         status: db.JOB_STATUS.rejected,

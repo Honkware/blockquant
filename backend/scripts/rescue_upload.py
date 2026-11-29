@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Rescue upload — runs upload from a still-alive pod after the in-pod
+"""Rescue upload: runs upload from a still-alive pod after the in-pod
 upload step failed (e.g. wrong repo_id format).
 
-Connects to the pod by ID, uploads a tiny fix script that re-runs
+Connects to the pod by ID, uploads a small fix script that re-runs
 HfApi.upload_folder() with a properly-namespaced repo_id, executes it,
 then optionally terminates the pod.
 
 Usage:
     rescue_upload.py --pod kw1vcy4bdrwtmr \\
         --repo blockblockblock/Qwen3.6-35B-A3B-Claude-4.7-Opus-Reasoning-Distilled-exl3-4.5bpw \\
-        --remote-dir /workspace/blockquant/output-4.5bpw \\
+        --remote-dir /quant/output-4.5bpw \\
         --terminate
 """
 from __future__ import annotations
@@ -30,25 +30,39 @@ from blockquant.providers.runpod import RunPodProvider
 
 FIX_SCRIPT = r'''#!/usr/bin/env python3
 """One-shot HF upload using a properly-namespaced repo_id."""
-import json, os, sys
-from huggingface_hub import HfApi, login
+import os
+import sys
+from huggingface_hub import HfApi
 
-cfg = json.loads(open("/root/bq-config.json").read())
-hf_token = cfg["hf_token"]
-login(token=hf_token)
+TOKEN_PATH = "/root/.bq-rescue-token"
+hf_token = os.environ.get("HF_TOKEN", "")
+if not hf_token and os.path.exists(TOKEN_PATH):
+    try:
+        with open(TOKEN_PATH, encoding="utf-8") as fh:
+            hf_token = fh.read().strip()
+    finally:
+        try:
+            os.unlink(TOKEN_PATH)
+        except OSError:
+            pass
+if not hf_token:
+    print("ERROR: HF_TOKEN missing", file=sys.stderr)
+    sys.exit(1)
+
+os.environ["HF_TOKEN"] = hf_token
 api = HfApi(token=hf_token)
 
 repo_id = "__REPO_ID__"
 folder = "__FOLDER__"
 
-print(f"[rescue] uploading {folder}  ->  {repo_id}", flush=True)
+print(f"[rescue] uploading {folder} -> {repo_id}", flush=True)
 api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True, private=False)
 api.upload_folder(
     folder_path=folder,
     repo_id=repo_id,
     repo_type="model",
 )
-print(f"[rescue] done — https://huggingface.co/{repo_id}", flush=True)
+print(f"[rescue] done: https://huggingface.co/{repo_id}", flush=True)
 '''
 
 
@@ -63,29 +77,29 @@ def main():
     load_dotenv(Path(__file__).parent.parent.parent / ".env", override=True)
     if not os.environ.get("RUNPOD_API_KEY"):
         print("ERROR: RUNPOD_API_KEY missing"); sys.exit(1)
+    hf_token = os.environ.get("HF_TOKEN", "")
+    if not hf_token:
+        print("ERROR: HF_TOKEN missing"); sys.exit(1)
 
     provider = RunPodProvider()
-    provider._pod_id = args.pod  # skip create — pod already exists
+    provider._pod_id = args.pod  # skip create: pod already exists
 
     print(f"[rescue] connecting to pod {args.pod} ...")
-    # Probe: pod must be alive and ssh-able
     endpoint = provider._get_ssh_endpoint(args.pod, timeout=120)
     print(f"[rescue] ssh endpoint: {endpoint['host']}:{endpoint['port']}")
 
-    # Confirm output folder exists + has weights
     ls = provider.run(args.pod, f"ls -lh {args.remote_dir} 2>&1 | head -20")
     print(f"[rescue] {args.remote_dir} contents:")
     print(ls["stdout"])
     if ls["code"] != 0 or "No such" in ls["stdout"]:
-        print(f"ERROR: remote dir missing"); sys.exit(2)
+        print("ERROR: remote dir missing"); sys.exit(2)
 
-    # Push fix script
     script = (FIX_SCRIPT
               .replace("__REPO_ID__", args.repo)
               .replace("__FOLDER__", args.remote_dir))
-    provider._upload_bytes(args.pod, script.encode("utf-8"), "/root/upload_fix.py")
+    provider._upload_bytes(args.pod, script.encode("utf-8"), "/root/upload_fix.py", mode=0o700)
+    provider._upload_bytes(args.pod, hf_token.encode("utf-8"), "/root/.bq-rescue-token", mode=0o600)
 
-    # Find the python interpreter that has huggingface_hub
     py_probe = provider.run(
         args.pod,
         "for p in python python3 python3.11 python3.12; do "
@@ -95,23 +109,25 @@ def main():
     py = py_probe["stdout"].strip() or "python3"
     print(f"[rescue] using interpreter: {py}")
 
-    # Run it (this is the long part — multiple GB upload to HF)
-    print(f"[rescue] starting upload (may take 5-15 min for ~18GB)...")
-    res = provider.run(args.pod, f"{py} /root/upload_fix.py 2>&1")
+    print("[rescue] starting upload (may take 5-15 min for ~18GB)...")
+    try:
+        res = provider.run(args.pod, f"{py} /root/upload_fix.py 2>&1", timeout=3600)
+    finally:
+        provider.run(args.pod, "rm -f /root/.bq-rescue-token /root/upload_fix.py", timeout=30)
     print(res["stdout"][-3000:])
     if res["code"] != 0:
         print(f"ERROR: upload failed exit {res['code']}")
         print(res["stderr"][-2000:])
         sys.exit(3)
 
-    print(f"[rescue] ✓ upload OK  →  https://huggingface.co/{args.repo}")
+    print(f"[rescue] upload OK -> https://huggingface.co/{args.repo}")
 
     if args.terminate:
         print(f"[rescue] terminating pod {args.pod}...")
         provider.terminate(args.pod)
     else:
-        print(f"[rescue] pod left alive (no --terminate flag). "
-              f"Don't forget to call cleanup_pods.py when done.")
+        print("[rescue] pod left alive (no --terminate flag). "
+              "Don't forget to call cleanup_pods.py when done.")
 
 
 if __name__ == "__main__":

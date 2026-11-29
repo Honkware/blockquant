@@ -1,8 +1,4 @@
-"""Pydantic models matching the existing bot's data shapes.
-
-This mirrors what the Node.js queue.js expects so the API
-responses fit directly into the existing bot's job tracking.
-"""
+"""Pydantic models for quantization job configuration and status."""
 from __future__ import annotations
 from enum import Enum
 import re
@@ -77,7 +73,7 @@ def validate_variants(format: QuantFormat, variants: list[str]) -> list[str]:
 
 
 class QuantConfig(BaseModel):
-    """Job configuration — maps to what the Discord bot collects."""
+    """Job configuration collected by the Discord bot or CLI."""
 
     model_id: str  # e.g., "mistralai/Mistral-7B-Instruct"
     format: QuantFormat = QuantFormat.EXL3
@@ -100,7 +96,7 @@ class QuantConfig(BaseModel):
     head_bits_8_bpws: list[str] = Field(default_factory=list)   # -hb 8 applied to these variants
     # Quality verification
     verify_quality: bool = True  # Run KL + PPL after quantization
-    # Cloud provider settings — RunPod
+    # Cloud provider settings (RunPod)
     runpod_api_key: str = ""
     runpod_gpu_type: str = "NVIDIA H100 80GB HBM3"
     runpod_cloud_type: RunPodCloudType = RunPodCloudType.COMMUNITY
@@ -148,7 +144,7 @@ class VerificationResult(BaseModel):
 
 
 class QuantOutput(BaseModel):
-    """Single quantized output — one per variant."""
+    """Single quantized output (one per variant)."""
 
     variant: str  # bpw, e.g. "4.0"
     format: QuantFormat
@@ -172,7 +168,7 @@ class StageResult(BaseModel):
 
 
 class PipelineResult(BaseModel):
-    """Full job result — this is what the API returns to the bot."""
+    """Full job result returned by the API."""
 
     job_id: str = ""
     config: QuantConfig

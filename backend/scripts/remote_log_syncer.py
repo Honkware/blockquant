@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Periodic remote → local log sync for stalled poll loops.
+"""Periodic remote-to-local log sync for stalled poll loops.
 
-When run_runpod_job.py's poll loop hangs on a stuck SSH call (rare but
-real — paramiko can wedge if the underlying TCP gets weird), this script
-keeps the dashboard fed by tailing the remote log on its own schedule
-and appending only new lines locally.
+When run_runpod_job.py's poll loop hangs on a stuck SSH call (rare, when
+paramiko wedges on a broken TCP socket), this script tails the remote log on
+its own schedule and appends only new lines locally.
 
 Idempotent by line-count offset: on each tick, it fetches remote lines
 starting from the next unread position (``tail -n +N``) and appends
-them. This correctly handles repeated log lines and does not grow any
-in-memory state without bound.
-Safe to leave running indefinitely; exits cleanly on KeyboardInterrupt.
+them. Exits automatically once the pod finishes ([done]) or disappears.
 """
 from __future__ import annotations
 import argparse
@@ -27,8 +24,8 @@ try:
 except Exception:
     pass
 
-# Silence paramiko's transient WARN-level reconnects — our retry layer
-# in RunPodProvider.run handles them and they only add ledger noise.
+# Silence paramiko's transient WARN-level reconnects; RunPodProvider.run
+# already handles retries.
 logging.getLogger("paramiko.transport").setLevel(logging.ERROR)
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -92,30 +89,33 @@ def main():
           + (f"  header={args.header_from}" if args.header_from else ""))
     while True:
         try:
+            if prov.pod_is_gone(args.pod):
+                print(f"[syncer] pod {args.pod} is gone; exiting", flush=True)
+                break
             # Fetch only lines we haven't seen yet by starting from the
-            # next unread line (tail line numbers are 1-based).
-            # Note: if the remote log is rotated or truncated between ticks,
-            # local_line_count will exceed the remote line count and tail
-            # will return nothing until new lines are appended past that
-            # offset. This is acceptable for a best-effort syncer.
-            res = prov.run(args.pod, f"tail -n +{remote_offset + 1} {args.remote_log} 2>/dev/null")
+            # next unread line (tail line numbers are 1-based). If the remote
+            # log is truncated between ticks, tail returns nothing until new
+            # lines pass that offset.
+            res = prov.run(args.pod, f"tail -n +{remote_offset + 1} {args.remote_log} 2>/dev/null", timeout=30)
             text = res.get("stdout") or ""
             new_lines = text.splitlines()
             if new_lines:
                 with open(args.local_log, "a", encoding="utf-8") as f:
                     f.write("\n".join(new_lines) + "\n")
                 remote_offset += len(new_lines)
-                # Status line every tick where we actually appended something
                 last_meaningful = next(
                     (ln for ln in reversed(new_lines)
                      if "Quantized:" in ln or "[upload]" in ln
                      or "Estimated remaining" in ln or "huggingface.co" in ln),
                     new_lines[-1] if new_lines else "",
                 )
-                print(f"[syncer] +{len(new_lines)} lines · last: {last_meaningful[:120]}",
+                print(f"[syncer] +{len(new_lines)} lines | last: {last_meaningful[:120]}",
                       flush=True)
+                if any("[done]" in ln for ln in new_lines):
+                    print(f"[syncer] saw [done] for pod {args.pod}; exiting", flush=True)
+                    break
             else:
-                print(f"[syncer] no new lines this tick", flush=True)
+                print("[syncer] no new lines this tick", flush=True)
         except KeyboardInterrupt:
             break
         except Exception as e:

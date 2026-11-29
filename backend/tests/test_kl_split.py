@@ -115,6 +115,39 @@ def test_the_kl_pod_gets_its_keys_from_the_environment(rj, monkeypatch, capsys):
     assert "published without a KL number" in capsys.readouterr().out
 
 
+def test_the_kl_pod_forwards_cloud_price_and_quant_flags(rj, monkeypatch):
+    seen = {}
+
+    class Popen:
+        def __init__(self, cmd, env):
+            seen["cmd"] = cmd
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(rj.subprocess, "Popen", Popen)
+    args = types.SimpleNamespace(
+        model="b/M", hf_org="o", subfolder="BF16", job_id="j1", image="img",
+        head_bits=6, cal_rows=128, codebook="mul1", cloud="SECURE",
+        _cli_passed_cloud=True, max_price=2.5, keep_pod=True,
+        vision_bits=6, mtp_bits=4.5, ngram_bits=4, hq=2,
+        hf_token="hf_secret", runpod_api_key="rpa_secret",
+    )
+    result = {"outputs": [{"variant": "4.0", "hf_repo_id": "o/M-exl3-4.0bpw"}]}
+    assert rj._run_kl_pod(args, result, 81) == 0
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("--cloud") + 1] == "SECURE"
+    assert cmd[cmd.index("--max-price") + 1] == "2.5"
+    assert "--keep-pod" in cmd
+    assert cmd[cmd.index("--vision-bits") + 1] == "6"
+    assert cmd[cmd.index("--mtp-bits") + 1] == "4.5"
+    assert cmd[cmd.index("--ngram-bits") + 1] == "4"
+    assert cmd[cmd.index("--hq") + 1] == "2"
+
+
 def test_the_launcher_turns_kl_off_only_for_a_split_job():
     src = (ROOT / "scripts/run_runpod_job.py").read_text()
     assert "kl_eval=False if split_kl else None" in src
@@ -167,7 +200,7 @@ def pod(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     state = {"stats": {"kld_median": 0.0315, "kld": 0.0716}}
 
-    def kl_eval(qdir, model_dir, rows):
+    def kl_eval(qdir, model_dir, rows, trace_path=None, ref_state=None):
         calls.append(("eval", Path(qdir).name, rows))
         if isinstance(state["stats"], Exception):
             raise state["stats"]
@@ -240,3 +273,76 @@ def test_the_kl_pod_scores_against_the_base_the_quant_was_built_from():
     main = main[main.index("def main() -> int:"):]
     assert main.index('base_revision = (_bq.get("base_model") or {}).get("revision")') \
         < main.index("revision=base_revision,")
+
+
+def test_kl_only_preserves_sc_metadata_and_restores_trace(monkeypatch, tmp_path):
+    seen = {}
+    trace_src = tmp_path / "remote_trace.json"
+    trace_src.write_text('{"rows": []}')
+
+    class Op:
+        def __init__(self, path_in_repo, path_or_fileobj):
+            self.path, self.data = path_in_repo, path_or_fileobj
+
+    class Api:
+        def __init__(self, token=None):
+            pass
+
+        def create_commit(self, **kw):
+            pass
+
+    sc_prov = {
+        "schema": 1,
+        "quant": {
+            "repo_id": "o/M-exl3-4.0bpw-H6-SC",
+            "bits": 4.0,
+            "head_bits": 6,
+            "vision_bits": 6,
+            "calibration": "self-sampled, measured",
+            "donor_repo": "o/M-exl3-6.0bpw",
+        },
+        "quality": None,
+    }
+
+    def snapshot_download(repo, local_dir, token=None, allow_patterns=None):
+        d = Path(local_dir)
+        d.mkdir(parents=True)
+        (d / "blockquant.json").write_text(json.dumps(sc_prov))
+
+    def hf_hub_download(repo_id, filename, repo_type=None, token=None):
+        assert repo_id == "o/M-exl3-selfcal"
+        assert filename == "trace.json"
+        assert repo_type == "dataset"
+        return str(trace_src)
+
+    hub = types.SimpleNamespace(
+        CommitOperationAdd=Op, HfApi=Api,
+        snapshot_download=snapshot_download, hf_hub_download=hf_hub_download,
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+
+    def kl_eval(qdir, model_dir, rows, trace_path=None, ref_state=None):
+        seen["trace_exists"] = bool(trace_path and trace_path.is_file())
+        return {"kld_median": 0.021, "kld": 0.05}, "qbench · self-sampled trace · 40 rows"
+
+    def finalize(outputs, *a, donor_repo="", drafter_repo=None, **k):
+        seen["name_parts"] = outputs[0]["_name_parts"]
+        seen["donor_repo"] = donor_repo
+
+    ns = {
+        "json": json, "Path": Path, "traceback": traceback,
+        "_written_quant_config": lambda d: {"head_bits": 6, "vision_bits": 6, "codebook": "mul1"},
+        "_dir_size_gb": lambda d: 18.0,
+        "_kl_div_eval": kl_eval,
+        "_finalize_cards": finalize,
+        "_pin_heads": lambda api, outputs: None,
+    }
+    fn = _lift("_kl_only", ns)
+    fn(["o/M-exl3-4.0bpw-H6-SC"], ["4.0"], model_dir=tmp_path / "model", scratch=tmp_path,
+       model_id="b/M", model_name="M", owner="o", hf_token="t", head_bits=None,
+       cal_rows=None, codebook="mul1", kl_rows=40)
+    assert seen["trace_exists"] is True
+    assert seen["name_parts"]["sc"] is True
+    assert seen["name_parts"]["head_bits"] == 6
+    assert seen["name_parts"]["vision_bits"] == 6
+    assert seen["donor_repo"] == "o/M-exl3-6.0bpw"

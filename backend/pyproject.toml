@@ -1,7 +1,7 @@
 [project]
 name = "blockquant-backend"
 version = "0.1.0"
-description = "BlockQuant Python backend — multi-format quantization pipeline"
+description = "BlockQuant Python backend: EXL3 quantization pipeline"
 requires-python = ">=3.10"
 dependencies = [
     "huggingface-hub>=0.21.0",
@@ -11,8 +11,6 @@ dependencies = [
     "requests>=2.31",
     "fastapi>=0.100",
     "uvicorn>=0.23",
-    "celery>=5.3",
-    "redis>=5.0",
     # ML / quantization runtime deps
     "torch>=2.0",
     "numpy>=1.24",

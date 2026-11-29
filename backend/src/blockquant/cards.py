@@ -203,16 +203,18 @@ def _arch_family(archs: list) -> str:
 def derive_model_facts(config: dict, model_name: str = "") -> dict:
     """Pull architecture facts out of a HuggingFace ``config.json`` dict."""
     archs = config.get("architectures") or []
-    layers = (
-        config.get("num_hidden_layers")
-        or config.get("n_layer")
-        or config.get("num_layers")
-        or config.get("n_layers")
+    scopes = [config, config.get("text_config") or {}]
+    layers = next(
+        (s[k] for s in scopes
+         for k in ("num_hidden_layers", "n_layer", "num_layers", "n_layers")
+         if isinstance(s, dict) and s.get(k)),
+        None,
     )
-    experts = (
-        config.get("num_local_experts")
-        or config.get("num_experts")
-        or config.get("n_routed_experts")
+    experts = next(
+        (s[k] for s in scopes
+         for k in ("num_local_experts", "num_experts", "n_routed_experts")
+         if isinstance(s, dict) and s.get(k)),
+        None,
     )
     is_moe = bool(experts)
 

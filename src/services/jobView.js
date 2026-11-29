@@ -9,8 +9,9 @@ import * as db from './db.js';
 
 const S = db.JOB_STATUS;
 const ICON = {
-  [S.running]: '▶️', [S.queued]: '⏳', [S.pending_approval]: '🕓', [S.completed]: '✅',
-  [S.failed]: '❌', [S.stopped]: '⏹️', [S.rejected]: '✖️', [S.interrupted]: '⚠️',
+  [S.running]: '[running]', [S.queued]: '[queued]', [S.pending_approval]: '[pending]',
+  [S.completed]: '[done]', [S.failed]: '[failed]', [S.stopped]: '[stopped]',
+  [S.rejected]: '[rejected]', [S.interrupted]: '[interrupted]',
 };
 const FINISHED = [S.completed, S.failed, S.stopped, S.rejected, S.interrupted];
 

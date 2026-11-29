@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CatBench entrypoint — runs inside the RunPod pod.
+"""CatBench entrypoint - runs inside the RunPod pod.
 
 Reads ``/root/bq-catbench-config.json``, downloads the weights from
 HuggingFace, asks the model the two CatBench prompts, renders the matplotlib
@@ -25,6 +25,7 @@ import os
 import ast
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -79,23 +80,21 @@ def _arm_self_terminate_backstop(pod_id: str, api_key: str, grace_seconds: float
     """Detached process that kills the pod after `grace_seconds`.
 
     Only fires if the controller died before terminating us, so it can never
-    orphan a pod or race a live controller. Same idea as remote/quant.py's.
+    orphan a pod or race a live controller. Uses urllib REST DELETE with Bearer
+    auth and passes credentials via env so they never appear in /proc/cmdline.
     """
     if not pod_id or not api_key:
         return
     code = (
-        "import time,sys\n"
-        f"time.sleep({float(grace_seconds)})\n"
-        "try:\n"
-        "    import runpod\n"
-        f"    runpod.api_key = {api_key!r}\n"
-        f"    runpod.terminate_pod({pod_id!r})\n"
-        "except Exception as e:\n"
-        "    print('backstop failed', e, file=sys.stderr)\n"
+        "import os, time, urllib.request as u;"
+        f"time.sleep({float(grace_seconds)});"
+        "u.urlopen(u.Request('https://rest.runpod.io/v1/pods/' + os.environ['BQ_POD'], "
+        "method='DELETE', headers={'Authorization': 'Bearer ' + os.environ['BQ_KEY']}), timeout=20)"
     )
     try:
         subprocess.Popen(
             [sys.executable, "-c", code],
+            env={**os.environ, "BQ_POD": pod_id, "BQ_KEY": api_key},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -104,7 +103,7 @@ def _arm_self_terminate_backstop(pod_id: str, api_key: str, grace_seconds: float
         print(f"[progress] WARN backstop not armed: {e}", flush=True)
 
 
-# ── The sandbox ──────────────────────────────────────────────────────────────
+# Sandbox execution for untrusted model-written Python.
 
 # Runs as root under `unshare -n` (no network interfaces at all), then drops to
 # an unprivileged uid, clamps rlimits, blinds the socket module, and only then
@@ -212,7 +211,7 @@ sys.exit(0)
 # fatal even when a figure exists, there is no wrote-its-own-file fallback, and
 # it saves the CURRENT figure rather than the first one holding axes. Checking
 # it costs a few seconds and is the difference between contributing a kitten and
-# contributing a `⚠ render failed`.
+# contributing a render failure.
 _TAIL_UPSTREAM = r'''
 # Bare argv, so an argparse.parse_args() in the script sees no positionals.
 sys.argv = [CODE]
@@ -372,16 +371,25 @@ def run_untrusted_python(code: str, mode: str = "ours") -> tuple[bytes | None, s
         else:
             print("[progress] WARN no netns; sandbox is rlimits + socket block only", flush=True)
 
+        proc = subprocess.Popen(
+            argv, env=env, cwd=str(work),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                argv, env=env, cwd=str(work), timeout=SBX_TIMEOUT_S,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
+            _, stderr_bytes = proc.communicate(timeout=SBX_TIMEOUT_S)
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
             return None, f"script exceeded the {SBX_TIMEOUT_S}s sandbox timeout"
 
-        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        err = (stderr_bytes or b"").decode("utf-8", "replace").strip()
         if out_path.exists() and out_path.stat().st_size:
             return out_path.read_bytes(), (err[-600:] if proc.returncode else None)
         return None, (err[-600:] or f"script exited {proc.returncode} with no figure")
@@ -391,7 +399,7 @@ def run_untrusted_python(code: str, mode: str = "ours") -> tuple[bytes | None, s
         shutil.rmtree(work, ignore_errors=True)
 
 
-# ── Generation ───────────────────────────────────────────────────────────────
+# Model loading and generation.
 
 def _ensure_matplotlib() -> None:
     try:

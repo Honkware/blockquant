@@ -57,7 +57,7 @@ async function save(filename, data) {
   });
 }
 
-// ── Public API ──────────────────────────────────────────────────────────────
+// Public API
 
 const FILES = { users: 'users.json', models: 'models.json', settings: 'settings.json' };
 const JOB_STATUS = Object.freeze({

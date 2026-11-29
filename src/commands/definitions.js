@@ -74,7 +74,7 @@ export const commands = [
         .setDescription('EXL3 trellis codebook (default auto)')
         .setRequired(false)
         .addChoices(
-          { name: 'auto — mul1 for dense, mcg for MoE (default)', value: 'auto' },
+          { name: 'auto: mul1 for dense, mcg for MoE (default)', value: 'auto' },
           { name: 'mul1', value: 'mul1' },
           { name: 'mcg', value: 'mcg' },
           { name: '3inst', value: '3inst' }
@@ -185,18 +185,4 @@ export const commands = [
 
   new SlashCommandBuilder().setName('resume').setDescription('(Admin) Resume the job queue'),
   new SlashCommandBuilder().setName('diag').setDescription('(Admin) Detailed diagnostics'),
-  new SlashCommandBuilder()
-    .setName('cache')
-    .setDescription('(Admin) Cache operations')
-    .addStringOption((opt) =>
-      opt
-        .setName('action')
-        .setDescription('Operation to run')
-        .setRequired(false)
-        .addChoices(
-          { name: 'Status', value: 'status' },
-          { name: 'Prune', value: 'prune' },
-          { name: 'Clear', value: 'clear' }
-        )
-    ),
 ];

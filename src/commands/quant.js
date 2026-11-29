@@ -8,20 +8,18 @@ import {
 import { randomUUID } from 'node:crypto';
 import config from '../config.js';
 import * as hf from '../services/huggingface.js';
-import * as queue from '../services/queue.js';
-import * as quantizer from '../services/quantizer.js';
 import * as db from '../services/db.js';
 import * as embeds from '../utils/embeds.js';
 import * as cards from '../utils/cards.js';
 import { sanitizeErrorText, toUserMessage } from '../errors/taxonomy.js';
 import { defaultHeadBits } from '../utils/archSupport.js';
 import { exl3RepoName } from '../utils/hfExl3.js';
-import { isApiAvailable, submitJob, pollJob } from '../services/api-client.js';
 import {
   getBalance, convertHours, calibrationHours,
 } from '../services/runpod.js';
 import { runViaCli, attachToCli, runVariantWithRetry, finalizeCollection } from '../services/runpodCli.js';
-import { answerOf, extractSvg, renderSvgToPng } from '../utils/svg.js';
+import { answerOf, extractSvg, renderSvgToPng, sanitizeSvg } from '../utils/svg.js';
+import { truncate } from '../utils/format.js';
 import { claimRunSlot, releaseRunSlot } from '../services/access.js';
 import { findExl3Quants } from '../services/exl3Index.js';
 import { quoteCost } from '../services/gpuQuote.js';
@@ -29,12 +27,14 @@ import { notifyAdmins, cardUrl } from '../services/approvalNotify.js';
 import { stopButtons } from './stop.js';
 
 const log = getLogger('cmd:quant');
+const MAX_VARIANTS = 12;
+const DONOR_KEY = '__donor__';
 
 /**
  * Throttle progress embed edits to max once per `ms` (leading + trailing), so
  * a burst of progress events becomes a smooth ~once-per-4s cadence instead of
  * spamming Discord (which rate-limits message edits and would freeze the embed).
- * Exposes `.cancel()` to drop any pending trailing edit — call it before a final
+ * Exposes `.cancel()` to drop any pending trailing edit; call it before a final
  * embed write so a late trailing render can't clobber the "Complete" frame.
  */
 function throttle(fn, ms = 4000) {
@@ -173,7 +173,7 @@ export function podGroups(variants, sc) {
   return sc ? [variants.slice()] : variants.map((v) => [v]);
 }
 
-// ── What the request card says ──────────────────────────────────────────────
+// What the request card says
 
 /** "27.8B dense with vision, 55.6 GB". */
 export function modelLine({ paramsB = null, isMoe = false, hasVision = false, sizeGb = 0, subfolder = null }) {
@@ -315,7 +315,7 @@ export async function handleQuant(interaction) {
   const format = 'exl3';
   const provider = 'runpod';
 
-  // ── Parse & validate variant list ─────────────────────────────────────────
+  // Parse and validate variant list
   let variants = expandBpw(bpwInput);
   if (variants.length === 0) {
     return interaction.editReply({
@@ -337,10 +337,15 @@ export async function handleQuant(interaction) {
   }
 
   // By value, so 4 and 4.0 are one variant, not two pods.
-  const bpws = [...new Set(variants.map((s) => parseFloat(s)).filter((n) => !isNaN(n)))];
+  let bpws = [...new Set(variants.map((s) => parseFloat(s)).filter((n) => !isNaN(n)))];
   if (bpws.length === 0) {
     return interaction.editReply({
       embeds: [embeds.error('Invalid BPW', 'Provide comma-separated numbers, e.g. `3.0,4.0,5.0`')],
+    });
+  }
+  if (bpws.length > MAX_VARIANTS) {
+    return interaction.editReply({
+      embeds: [embeds.error('Too Many Variants', `At most ${MAX_VARIANTS} variants per job (got ${bpws.length}).`)],
     });
   }
   const invalid = bpws.filter((b) => b < 1 || b > 8);
@@ -396,7 +401,7 @@ export async function handleQuant(interaction) {
     });
   }
 
-  // ── Parse model URL ───────────────────────────────────────────────────────
+  // Parse model URL
   let modelId;
   try {
     modelId = hf.parseModelId(urlInput);
@@ -406,7 +411,7 @@ export async function handleQuant(interaction) {
     });
   }
 
-  // ── Pre-flight: validate HF token + model exists ──────────────────────────
+  // Pre-flight: validate HF token and model existence
   await interaction.editReply({
     embeds: [embeds.info('Running pre-flight checks...', 'Verifying HuggingFace credentials and model access...')],
   });
@@ -463,25 +468,16 @@ export async function handleQuant(interaction) {
     });
   }
 
-  // ── Runtime setup checks (local EXL3 only) ────────────────────────────────
-  if (format === 'exl3' && provider === 'local') {
-    try {
-      await quantizer.validateSetup();
-    } catch (err) {
-      log.error('Quantizer setup check failed', { error: err.message, userId });
-      return interaction.editReply({
-        embeds: [embeds.error('Quantizer Setup Error', toUserMessage(err) || err.message)],
-      });
-    }
-  }
-
-  // ── Pre-check upload targets for idempotency (EXL3 local only) ────────────
+  // Pre-check upload targets for idempotency
   const modelName = modelId.split('/').pop();
   const precheckedRepos = {};
   const alreadyUploaded = [];
+  const uploadedVariants = new Set();
   if (format === 'exl3') {
     try {
-      for (const bpw of bpws) {
+      for (let i = 0; i < bpws.length; i++) {
+        const bpw = bpws[i];
+        const variantStr = variants[i];
         const repoName = exl3RepoName(modelName, bpw, {
           sc,
           scLite,
@@ -506,15 +502,8 @@ export async function handleQuant(interaction) {
             embeds: [
               embeds.error(
                 'Existing Repo Conflict',
-                // vision_tower_differs is the one worth spelling out. The plain
-                // name means "the tower default of the day", and that default
-                // moved at 1.4.9 from copying the tower whole to quantizing a
-                // validated one -- so the existing repo and a re-run today are
-                // different weights under one name. Naming every VL repo -V{n}
-                // to avoid this would be noise on the many to serve the few, so
-                // say it here instead, where it actually bites.
                 String(state.reason).includes('vision_tower_differs')
-                  ? `\`${state.repoId}\` has an fp16 vision tower — it predates tower ` +
+                  ? `\`${state.repoId}\` has an fp16 vision tower: it predates tower ` +
                     'quantization, so a re-run now would be different weights under the same ' +
                     'name. Pass `vision_bits:16` to rebuild it as-is, or `vision_bits:6` to ' +
                     'quantize the tower and publish alongside it as `-V6`.'
@@ -525,6 +514,7 @@ export async function handleQuant(interaction) {
         }
         if (state.exists && state.settingsMatch) {
           alreadyUploaded.push(`${bpw} bpw`);
+          uploadedVariants.add(variantStr);
         }
       }
     } catch (err) {
@@ -538,14 +528,13 @@ export async function handleQuant(interaction) {
         ],
       });
     }
+    if (uploadedVariants.size > 0) {
+      variants = variants.filter((v) => !uploadedVariants.has(v));
+      bpws = variants.map(Number);
+    }
   }
 
-  // ── Self-calibration donor ────────────────────────────────────────────────
-  // The trace is generated by a quant OF THIS MODEL: sc_rfn_probe walks both
-  // module trees together and sc_measure runs that trace through this model's
-  // embedding, so a quant of anything else fails in two different ways. Look
-  // for one already on the hub rather than making the requester find it, and
-  // refuse clearly when there is none -- a plain quant has to exist first.
+  // Self-calibration donor
   let donorRepo = null;
   let donorBpw = null;
   if (sc) {
@@ -558,9 +547,6 @@ export async function handleQuant(interaction) {
         embeds: [embeds.error('Could not look for a donor', toUserMessage(err))],
       });
     }
-    // No donor yet: build one first rather than making the requester run a
-    // separate command and watch for it to finish. The donor requirement is an
-    // implementation detail of self-calibration, not something to hand back.
     if (!donorRepo) {
       donorBpw = donorBitrateFor(wanted);
       log.info(`SC has no donor for ${modelId}; will build ${donorBpw}bpw first`);
@@ -569,11 +555,8 @@ export async function handleQuant(interaction) {
     }
   }
 
-  // ── Cost gate: refuse if RunPod can't even afford the optimistic estimate ─
-  // The work to actually do is the variants minus the ones already uploaded.
-  const billable = Math.max(1, variants.length - alreadyUploaded.length);
-  // One set of options for the gate and the quote. The gate used to price a
-  // plain quant of unknown size, so an SC job on a 27B cleared it at $1.50.
+  // Cost gate: refuse if RunPod can't even afford the optimistic estimate
+  const billable = Math.max(1, variants.length);
   const costOpts = {
     sc, scLite, sizeGb: flight.sizeGb, needsDonor: !!donorBpw, isMoe: !!flight.isMoe,
     gpuCount: gpuCount || 1,
@@ -594,18 +577,8 @@ export async function handleQuant(interaction) {
     }
   }
 
-  // ── Persist the request, then run it or post it for approval ──────────────
-  // A quanter's job starts here instead of waiting on a button, so the one-job
-  // cap in claimRunSlot is the only thing between one of them and a wallet's
-  // worth of pods.
+  // Persist the request, then run it or post it for approval
   const slot = await claimRunSlot({ userId, member: interaction.member });
-  // Paused: a quanter's job waits for approval like anyone's, rather than
-  // starting on its own while an admin has said nothing new should.
-  const paused = !!(await db.loadSettings().catch(() => ({}))).paused;
-  if (paused && slot.quanter) {
-    releaseRunSlot(userId);
-    slot.quanter = false;
-  }
   if (!slot.ok) {
     return interaction.editReply({
       embeds: [
@@ -617,6 +590,13 @@ export async function handleQuant(interaction) {
         ),
       ],
     });
+  }
+  // Paused: a quanter's job waits for approval like anyone's, rather than
+  // starting on its own while an admin has said nothing new should.
+  const paused = !!(await db.loadSettings().catch(() => ({}))).paused;
+  if (paused && slot.quanter) {
+    releaseRunSlot(userId);
+    slot.quanter = false;
   }
 
   const jobId = randomUUID();
@@ -710,7 +690,7 @@ export async function handleQuant(interaction) {
       embeds: [
         embeds.success(
           'Request started',
-          'Your quantization is starting — watch the thread. `/stop` ends it and terminates its pods.'
+          'Your quantization is starting; watch the thread. `/stop` ends it and terminates its pods.'
         ),
       ],
     });
@@ -773,10 +753,8 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
     userId,
     username,
     modelId,
-    url: urlInput,
     format,
     variants,
-    bpws,
     testPrompt = null,
     codebook = config.CODEBOOK,
     visionBits = null,
@@ -797,7 +775,6 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
     minVram = null,
     categories,
     provider,
-    precheckedRepos = {},
   } = job;
   const category = (categories && categories[0]) || 'General';
   const startedAt = resumeFrom ? job.startedAt ?? job.approvedAt ?? Date.now() : Date.now();
@@ -815,7 +792,7 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
   const thread = resumeFrom
     ? await channel.threads.fetch(job.threadId).catch(() => null)
     : await channel.threads.create({
-        name: `${modelId.split('/').pop()} [${username || 'request'}]`,
+        name: truncate(`${modelId.split('/').pop()} [${username || 'request'}]`, 100),
         autoArchiveDuration: 1440,
       });
   if (!thread) throw new Error(`Progress thread ${job.threadId} is gone; nothing to resume into.`);
@@ -838,15 +815,6 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
         threadId: thread.id,
         progressMessageId: progressMsg.id,
       });
-
-  // The local and API paths, which only know a stage and a percent.
-  const updateEmbed = throttle(async (data) => {
-    try {
-      await progressMsg.edit({ embeds: [embeds.jobProgress({ url: modelId, userId, ...data })] });
-    } catch (err) {
-      log.debug(`Failed to update embed: ${err.message}`);
-    }
-  });
 
   // Assigned by the runpod path below; declared here so finish() can cancel
   // its pending render before the result goes up.
@@ -883,7 +851,7 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
       const svg = extractSvg(answerOf(r.sample));
       if (!svg) continue;
       try {
-        files.push({ attachment: renderSvgToPng(svg), name: `sample-${r.bpw}bpw.png` });
+        files.push({ attachment: renderSvgToPng(sanitizeSvg(svg)), name: `sample-${r.bpw}bpw.png` });
       } catch (e) {
         log.debug(`SVG render failed for ${r.bpw} bpw: ${e.message}`);
       }
@@ -929,7 +897,6 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
     }
   }
 
-  const handleComplete = (results) => finish(results);
   const handleError = (err) => finish(
     variants.map((v) => ({ bpw: v, variant: v, url: null, pushed: false, reused: false, error: err.message })),
     { error: err.message }
@@ -1001,9 +968,11 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
     const MAX_ATTEMPTS = 3;
 
     const ROW_KEYS = ['stage', 'overall', 'message', 'provStep', 'scStage', 'gpu', 'layer', 'layers', 'etaAt', 'dl'];
+    let activeResume = resumeFrom;
+
     // Progress handler shared by a fresh run and a resumed one, so a reattached
     // job draws the same card the original was drawing.
-    const onGroupProgress = (vs) => (d) => {
+    const onGroupProgress = (stateKeys) => (d) => {
       if (d.podId && !podIds.has(d.podId)) {
         podIds.add(d.podId);
         db.patchJob(jobId, { podIds: [...podIds] }).catch((err) =>
@@ -1011,47 +980,45 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
         );
       }
       if (d.podId && d.rate && !livePods.has(d.podId)) {
-        livePods.set(d.podId, { rate: d.rate, at: d.podAt || Date.now(), group: vs[0] });
+        livePods.set(d.podId, { rate: d.rate, at: d.podAt || Date.now(), group: stateKeys[0] });
       }
-      // Provisioning, download and calibration are one pod's work for the whole
-      // group, so every row in it shows them. Once the converter starts the
-      // stream names a bitrate, and only that row moves.
-      const targets = d.currentBPW && vs.includes(d.currentBPW) ? [d.currentBPW] : vs;
-      for (const v of targets) {
-        const row = { ...pstate[v] };
+      const targets = d.currentBPW && stateKeys.includes(d.currentBPW) ? [d.currentBPW] : stateKeys;
+      for (const kKey of targets) {
+        const row = { ...pstate[kKey] };
         for (const k of ROW_KEYS) if (d[k] !== undefined && d[k] !== null) row[k] = d[k];
-        pstate[v] = row;
+        pstate[kKey] = row;
       }
       renderParallel();
     };
 
-    // A group's pods are done billing once it returns; what they cost is in
-    // its [cost] lines.
-    function settle(vs, costs) {
-      for (const [id, p] of livePods) if (p.group === vs[0]) livePods.delete(id);
+    function settle(stateKeys, costs) {
+      for (const [id, p] of livePods) if (p.group === stateKeys[0]) livePods.delete(id);
       spentDone += (costs || []).reduce((a, c) => a + c.cost, 0);
     }
 
-    // Each variant takes its own row's url/sample from the group's result.
-    function markComplete(vs, res) {
+    function markComplete(stateKeys, vs, res) {
       const byVariant = new Map((res || []).map((r) => [String(r.variant ?? r.bpw), r]));
-      for (const x of vs) {
-        const r = byVariant.get(String(x));
-        pstate[x] = { ...pstate[x], stage: r?.pushed ? 'Complete' : 'Failed', overall: r?.pushed ? 100 : pstate[x].overall,
-                      error: r?.error ?? null };
-      }
+      stateKeys.forEach((kKey, idx) => {
+        const r = byVariant.get(String(vs[idx]));
+        pstate[kKey] = {
+          ...pstate[kKey],
+          stage: r?.pushed ? 'Complete' : 'Failed',
+          overall: r?.pushed ? 100 : pstate[kKey].overall,
+          error: r?.error ?? null,
+        };
+      });
       renderParallel();
     }
 
-    function markFailed(vs, err) {
-      for (const x of vs) pstate[x] = { ...pstate[x], stage: 'Failed', error: err.message };
+    function markFailed(stateKeys, err) {
+      for (const kKey of stateKeys) pstate[kKey] = { ...pstate[kKey], stage: 'Failed', error: err.message };
       renderParallel();
     }
 
     async function runGroup(vs, over = {}) {
       const v = vs[0];
-      // Every pod this group rented, retries included, so the completion can
-      // say what the job really cost.
+      const stateKeys = over.donor ? [DONOR_KEY] : vs;
+      const effSc = over.sc ?? sc;
       const spent = [];
       const withSpend = (res) => {
         if (res?.length && spent.length) {
@@ -1059,29 +1026,27 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
         }
         return res;
       };
-      // Resuming: the controller is already running and owns the pod. Attach to
-      // its log instead of spawning a second one, and do not retry -- a retry
-      // here would rent a pod alongside the one still working.
-      const handle = resumeFrom?.get(v);
+      const handle = activeResume?.get(over.donor ? DONOR_KEY : v)
+        ?? (over.donor ? activeResume?.get(v) : undefined);
       if (handle) {
         try {
-          const res = await attachToCli(handle, { variants: vs, onProgress: onGroupProgress(vs), sc });
+          const res = await attachToCli(handle, {
+            variants: vs, onProgress: onGroupProgress(stateKeys), sc: effSc,
+          });
           if (res[0]?.podCosts) spent.push(...res[0].podCosts);
-          settle(vs, res[0]?.podCosts);
-          markComplete(vs, res);
+          settle(stateKeys, res[0]?.podCosts);
+          markComplete(stateKeys, vs, res);
           return withSpend(res);
         } catch (err) {
           if (err.podCosts) spent.push(...err.podCosts);
-          settle(vs, err.podCosts);
-          markFailed(vs, err);
+          settle(stateKeys, err.podCosts);
+          markFailed(stateKeys, err);
           return withSpend(vs.map((x) => ({ bpw: x, variant: x, url: null, pushed: false, reused: false, duration: '', error: err.message })));
         }
       }
-      // A resumed bitrate with no controller left has no log to read, and
-      // starting it over would rent a pod nobody approved twice.
-      if (resumeFrom) {
+      if (activeResume) {
         const err = new Error('Interrupted by a bot restart');
-        markFailed(vs, err);
+        markFailed(stateKeys, err);
         return vs.map((x) => ({ bpw: x, variant: x, url: null, pushed: false, reused: false, duration: '', error: err.message }));
       }
       try {
@@ -1107,68 +1072,82 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
               donorRepo,
               minVram,
               maxRuntimeH: podRuntimeHours({
-                sc: over.sc ?? sc, scLite: over.scLite ?? scLite, sizeGb, isMoe, nVariants: vs.length,
+                sc: effSc, scLite: over.scLite ?? scLite, sizeGb, isMoe, nVariants: vs.length,
               }),
               ...over,
-              onProgress: onGroupProgress(vs),
+              onProgress: onGroupProgress(stateKeys),
             }).catch((err) => {
               if (err.podCosts) spent.push(...err.podCosts);
-              settle(vs, err.podCosts);
+              settle(stateKeys, err.podCosts);
               throw err;
             });
             if (res[0]?.podCosts) spent.push(...res[0].podCosts);
-            settle(vs, res[0]?.podCosts);
-            markComplete(vs, res);
+            settle(stateKeys, res[0]?.podCosts);
+            markComplete(stateKeys, vs, res);
             return res;
           },
           onRetry: (next, max) => {
-            for (const x of vs) {
-              pstate[x] = { ...pstate[x], stage: 'Retrying', overall: 0, message: `attempt ${next}/${max}` };
+            for (const kKey of stateKeys) {
+              pstate[kKey] = { ...pstate[kKey], stage: 'Retrying', overall: 0, message: `attempt ${next}/${max}` };
             }
             renderParallel();
           },
         }));
       } catch (err) {
-        markFailed(vs, err);
+        markFailed(stateKeys, err);
         return withSpend(vs.map((x) => ({ bpw: x, variant: x, url: null, pushed: false, reused: false, duration: '', error: err.message })));
       }
     }
 
-    // Self-calibration with no donor: build one first, on its own pod, and hand
-    // it to the run that needs it. Two pods rather than one -- the saving from
-    // merging them is about seven minutes on a job of several hours, and
-    // splitting keeps each side clear of the 8h max_runtime, which is the
-    // failure that actually costs something. The donor publishes either way, so
-    // a later SC failure still leaves a usable quant behind.
     let effDonorRepo = donorRepo;
     let donorResult = null;
     if (sc && !effDonorRepo && donorBpw) {
-      renderVariants = [donorBpw, ...variants];
-      pstate[donorBpw] = { variant: donorBpw, label: `${donorBpw} bpw donor`, stage: 'Provisioning', overall: 0, provStep: 1 };
+      renderVariants = [DONOR_KEY, ...variants];
+      pstate[DONOR_KEY] = {
+        variant: donorBpw,
+        label: `${donorBpw} bpw donor`,
+        stage: 'Provisioning',
+        overall: 0,
+        provStep: 1,
+      };
       for (const v of variants) pstate[v] = { ...pstate[v], stage: 'Queued', message: 'Waiting for the donor' };
       renderParallel();
-      // A plain build with exllamav3's defaults, whatever the job pinned: it is
-      // published as a plain quant and found again by its plain name, and a
-      // -HQ2 or -M3 donor would be neither.
       const res = await runGroup([donorBpw], {
-        sc: false, scLite: false, donorRepo: null, mtpBits: null, ngramBits: null, hq: null,
+        donor: true, sc: false, scLite: false, donorRepo: null, mtpBits: null, ngramBits: null, hq: null,
       });
       effDonorRepo = res?.[0]?.url
         ? res[0].url.replace('https://huggingface.co/', '')
         : null;
       if (!effDonorRepo) {
+        const afterDonor = (await db.loadJobs().catch(() => ({})))[jobId];
+        const donorResults = [{ ...res[0], donor: true }];
+        if (afterDonor?.status === db.JOB_STATUS.stopped) {
+          renderParallel.cancel();
+          await progressMsg
+            .edit({
+              embeds: [cards.stoppedCard(afterDonor, {
+                where: whereNow(renderVariants.map((kKey) => pstate[kKey])),
+                spend: jobSpend(donorResults),
+                startedAt,
+              })],
+              components: [],
+            })
+            .catch((err) => log.debug(`stopped card edit failed: ${err.message}`));
+          await db.patchJob(jobId, { actualCost: jobSpend(donorResults), partialResults: donorResults }).catch(() => {});
+          return { thread };
+        }
         const why = cards.errorLine(res?.[0]?.error || 'no upload URL seen');
         await finish([{ ...res[0], donor: true },
           ...variants.map((v) => ({ bpw: v, variant: v, url: null, pushed: false, reused: false,
             error: `The ${donorBpw} bpw donor failed: ${why}` }))]);
         return { thread };
       }
-      // It is a real published quant, not scaffolding, so it belongs in the
-      // result alongside the variant that was asked for.
       donorResult = { ...res[0], donor: true };
       log.info(`built SC donor ${effDonorRepo} for ${modelId}`);
       await db.patchJob(jobId, { donorRepo: effDonorRepo })
         .catch((err) => log.debug(`could not record donor: ${err.message}`));
+      // Clear resume state so SC variants launch normally after a resumed donor finishes.
+      activeResume = null;
     }
 
     const groups = podGroups(variants, sc);
@@ -1201,76 +1180,11 @@ export async function runApprovedJob({ interaction, job, resumeFrom = null, lost
     return { thread };
   }
 
-  const useApi = await isApiAvailable();
-
-  if (useApi) {
-    try {
-      const apiJob = await submitJob({
-        model_id: modelId,
-        format,
-        variants,
-        provider,
-        hf_org: config.HF_ORG,
-        codebook,
-      });
-
-      await db.patchJob(jobId, {
-        status: db.JOB_STATUS.running,
-        startedAt: Date.now(),
-        apiJobId: apiJob.job_id,
-      });
-      updateEmbed({ stage: 'Queued', progress: 0, overall: 0, message: `API job ${apiJob.job_id} queued` });
-
-      const totalBPWs = bpws.length;
-      const apiResult = await pollJob(apiJob.job_id, (status, result, error, progress) => {
-        if (status === 'complete') {
-          updateEmbed({ stage: 'Complete', progress: 100, overall: 100, message: 'Done' });
-        } else if (status === 'failed') {
-          updateEmbed({ stage: 'Failed', progress: 0, overall: 0, message: error || 'Failed' });
-        } else {
-          const stage = progress?.stage || status;
-          const msg = progress?.message || status;
-          const pct = progress?.percent ?? (status === 'running' ? 50 : 0);
-          updateEmbed({ stage, progress: pct, overall: pct, message: msg, currentBPW: bpws[0], bpwIndex: 0, totalBPWs });
-        }
-      });
-
-      const outputs = apiResult?.outputs || [];
-      const results = outputs.map((o) => ({
-        bpw: o.variant,
-        variant: o.variant,
-        duration: `${(apiResult?.total_wall_time ?? 0).toFixed(1)}s`,
-        url: o.hf_url,
-        treeUrl: o.hf_url,
-        pushed: !!o.hf_url,
-        reused: false,
-        error: null,
-      }));
-
-      await handleComplete(results);
-    } catch (err) {
-      log.error('API job failed', { error: err.message });
-      await handleError(err);
-    }
-  } else {
-    queue.enqueue({
-      jobId,
-      url: urlInput,
-      bpws,
-      categories: [category],
-      quantOptions: { headBits },
-      precheckedRepos,
-      userId,
-      onProgress: (data) => updateEmbed(data),
-      onComplete: handleComplete,
-      onError: handleError,
-    });
-  }
-
+  await handleError(new Error(`Unsupported execution target: provider=${provider}, format=${format}`));
   return { thread };
 }
 
-// ── Retry ───────────────────────────────────────────────────────────────────
+// Retry
 
 const VRAM_TIERS = [24, 32, 48, 80, 96];
 const inFlightRetries = new Set();
@@ -1298,22 +1212,23 @@ const RUN_STATE = ['status', 'createdAt', 'approvedAt', 'approvedBy', 'startedAt
  */
 export async function handleRetry(interaction) {
   const jobId = interaction.customId.split(':')[2];
-  const job = (await db.loadJobs())[jobId];
   const reply = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
-  if (!job) return reply('That job is no longer on record.');
-  if (job.userId !== interaction.user.id && !config.ADMIN_IDS.includes(interaction.user.id)) {
-    return reply('Only the requester or an admin can retry this.');
-  }
-  if (job.retriedAs || inFlightRetries.has(jobId)) return reply('This job was already retried.');
-  // The quote and the balance below can take longer than the 3 seconds
-  // Discord gives a button to answer.
-  await interaction.deferUpdate();
-  const channel = await interaction.client.channels.fetch(job.channelId).catch(() => null);
-  if (!channel) {
-    return interaction.followUp({ content: 'The channel this job came from is gone.', flags: MessageFlags.Ephemeral });
-  }
+  if (inFlightRetries.has(jobId)) return reply('This job was already retried.');
   inFlightRetries.add(jobId);
   try {
+    const job = (await db.loadJobs())[jobId];
+    if (!job) return reply('That job is no longer on record.');
+    if (job.userId !== interaction.user.id && !config.ADMIN_IDS.includes(interaction.user.id)) {
+      return reply('Only the requester or an admin can retry this.');
+    }
+    if (job.retriedAs) return reply('This job was already retried.');
+    // The quote and the balance below can take longer than the 3 seconds
+    // Discord gives a button to answer.
+    await interaction.deferUpdate();
+    const channel = await interaction.client.channels.fetch(job.channelId).catch(() => null);
+    if (!channel) {
+      return interaction.followUp({ content: 'The channel this job came from is gone.', flags: MessageFlags.Ephemeral });
+    }
     const failed = (job.partialResults || []).filter((r) => !r.pushed && !r.donor && !r.drafter);
     const variants = failed.length ? failed.map((r) => String(r.variant ?? r.bpw)) : job.variants;
     const minVram = retryMinVram(failed.map((r) => r.error), job.minVram);
@@ -1330,8 +1245,10 @@ export async function handleRetry(interaction) {
       alreadyUploaded: [],
       retryOf: jobId,
     };
-    const q = await quoteCost(variants.length, { ...(job.costOpts || {}), minVram: minVram || undefined })
-      .catch(() => null);
+    const needsDonor = !!(next.sc && !next.donorRepo && next.donorBpw);
+    const retryCostOpts = { ...(job.costOpts || {}), needsDonor, minVram: minVram || undefined };
+    next.costOpts = retryCostOpts;
+    const q = await quoteCost(variants.length, retryCostOpts).catch(() => null);
     const bal = await getBalance().catch(() => null);
     next.card = { ...(job.card || {}), ...quoteFacts(q), balance: bal?.balance ?? null, options: optionsLine(next),
                   note: null };

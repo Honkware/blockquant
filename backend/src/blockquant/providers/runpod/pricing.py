@@ -1,4 +1,4 @@
-"""RunPod GPU catalogue lookups — price, and how many fit in one pod."""
+"""RunPod GPU catalogue lookups: price and max cards per pod."""
 
 import json
 from pathlib import Path
@@ -28,14 +28,17 @@ def lookup_live_price(runpod_sdk, api_key: str, gpu_type: str, cloud_type: str) 
     gpu = runpod_sdk.get_gpu(gpu_type)
     if not gpu:
         return None
-    if cloud_type == "SECURE":
-        price = gpu.get("securePrice") or gpu.get("communityPrice")
+    ct = (cloud_type or "ALL").strip().upper()
+    if ct == "SECURE":
+        price = gpu.get("securePrice")
+    elif ct == "COMMUNITY":
+        price = gpu.get("communityPrice")
     else:
         price = gpu.get("communityPrice") or gpu.get("securePrice")
-    if not price:
-        lowest_price = gpu.get("lowestPrice")
-        if isinstance(lowest_price, dict):
-            price = lowest_price.get("uninterruptablePrice")
+        if not price:
+            lowest_price = gpu.get("lowestPrice")
+            if isinstance(lowest_price, dict):
+                price = lowest_price.get("uninterruptablePrice")
     if isinstance(price, (int, float)) and price > 0:
         return float(price)
     return None

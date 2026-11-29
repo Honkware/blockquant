@@ -54,7 +54,7 @@ def verdict(p, procs=None, now=NOW, strikes=0, holds=frozenset(), c=None):
                        now, c or cfg(), set(holds), strikes)
 
 
-# ── Name and clock parsing ──────────────────────────────────────────────────
+# Name and clock parsing
 
 def test_a_real_pod_name_yields_its_controller_pid_and_creation_time():
     assert wd.parse_run_tag(LIVE_NAME) == (4119069, POD_TS)
@@ -99,7 +99,7 @@ def test_a_pod_with_no_clock_at_all_has_no_age():
     assert wd.pod_age(pod("exliberate7"), NOW) is None
 
 
-# ── Is anyone driving this pod ──────────────────────────────────────────────
+# Is anyone driving this pod
 
 def test_a_running_controller_counts_as_alive():
     assert wd.controller_alive(4119069, POD_TS, controller()) is True
@@ -129,7 +129,7 @@ def test_an_unknown_start_time_is_given_the_benefit_of_the_doubt():
     assert wd.controller_alive(4119069, POD_TS, controller(started=None)) is True
 
 
-# ── The night it was found: a live job must survive ─────────────────────────
+# The night it was found: a live job must survive
 
 def test_a_live_quant_is_kept_however_old_it_gets():
     # Nine hours in, controller still working. The old script killed this.
@@ -174,7 +174,7 @@ def test_the_broadcast_node_is_never_touched():
     assert verdict(p).action == wd.KEEP
 
 
-# ── Unsure means leave it alone ─────────────────────────────────────────────
+# Unsure means leave it alone
 
 def test_an_unreadable_process_table_stops_the_watchdog_reaping():
     p = pod("exliberate7", rented=NOW - 30 * 3600)
@@ -187,7 +187,7 @@ def test_a_pod_of_unknown_age_is_kept_and_shouted_about():
     assert v.action == wd.KEEP and v.alert and v.reason == "age unknown"
 
 
-# ── What it does reap ───────────────────────────────────────────────────────
+# What it does reap
 
 def test_an_orphaned_quant_under_the_ceiling_is_only_watched():
     p = pod(bq_name(NOW - 20 * 60), rented=NOW - 20 * 60)
@@ -223,7 +223,7 @@ def test_an_unattended_pod_is_flagged_well_before_it_is_reaped():
     assert v.action == wd.KEEP and v.alert
 
 
-# ── Holds file ──────────────────────────────────────────────────────────────
+# Holds file
 
 def test_the_holds_file_ignores_comments_and_blanks(tmp_path):
     f = tmp_path / "holds.txt"
@@ -235,7 +235,7 @@ def test_a_missing_holds_file_is_simply_no_holds(tmp_path):
     assert wd.read_holds(tmp_path / "nope.txt") == set()
 
 
-# ── End to end, and the env fault that started all this ─────────────────────
+# End to end, and the env fault that started all this
 
 @pytest.fixture
 def run(tmp_path, monkeypatch, capsys):

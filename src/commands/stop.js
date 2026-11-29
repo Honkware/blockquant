@@ -90,11 +90,26 @@ export async function stopJob(
     else failed.push(id);
   }
 
+  const signalTarget = (pid, sig) => {
+    try {
+      kill(-pid, sig);
+      return -pid;
+    } catch (err) {
+      if (err?.code === 'ESRCH' || err?.code === 'EPERM') {
+        kill(pid, sig);
+        return pid;
+      }
+      throw err;
+    }
+  };
+
   const killed = [];
+  const targets = new Map();
   for (const c of controllers) {
     try {
-      kill(c.pid, 'SIGTERM');
+      const target = signalTarget(c.pid, 'SIGTERM');
       killed.push(c.pid);
+      targets.set(c.pid, target);
     } catch (err) {
       log.debug(`controller ${c.pid} was already gone: ${err.message}`);
     }
@@ -103,9 +118,10 @@ export async function stopJob(
   if (killed.length) {
     await sleep(config.PROCESS_KILL_GRACE_MS);
     for (const pid of killed) {
+      const target = targets.get(pid) ?? -pid;
       try {
-        kill(pid, 0);
-        kill(pid, 'SIGKILL');
+        kill(target, 0);
+        kill(target, 'SIGKILL');
       } catch {
         /* it took the SIGTERM */
       }
@@ -152,7 +168,7 @@ function summary(result) {
   const pods = result.pods.length ? `Terminated ${result.pods.join(', ')}.` : 'No pod was up to terminate.';
   const ctl = result.killed.length ? ` Killed controller ${result.killed.join(', ')}.` : '';
   const bad = result.failedPods.length
-    ? ` RunPod refused to terminate ${result.failedPods.join(', ')} — check the console.`
+    ? ` RunPod refused to terminate ${result.failedPods.join(', ')}; check the console.`
     : '';
   return `${pods}${ctl}${bad}`;
 }
@@ -180,7 +196,7 @@ async function liveJobList() {
     .join('\n');
 }
 
-/** /stop [job] — no job means the caller's own running one. */
+/** /stop [job]: no job means the caller's own running one. */
 export async function handleStop(interaction) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
@@ -200,19 +216,18 @@ export async function handleStop(interaction) {
     });
   }
 
-  if (!(await canStop({ userId: interaction.user.id, member: interaction.member, job }))) {
-    return interaction.editReply({
-      embeds: [
-        embeds.error('Not allowed', 'An admin can stop any job, and a quanter can stop their own.'),
-      ],
-    });
-  }
-
   if (stopping.has(job.id)) {
     return interaction.editReply({ embeds: [embeds.warning('Already stopping', 'That job is being stopped.')] });
   }
   stopping.add(job.id);
   try {
+    if (!(await canStop({ userId: interaction.user.id, member: interaction.member, job }))) {
+      return interaction.editReply({
+        embeds: [
+          embeds.error('Not allowed', 'An admin can stop any job, and a quanter can stop their own.'),
+        ],
+      });
+    }
     const result = await stopJob(job, { by: interaction.user.id });
     await announceStopped(interaction.client, job.id);
     return interaction.editReply({
@@ -226,28 +241,35 @@ export async function handleStop(interaction) {
 /** The Stop button on the request card and on the progress embed. */
 export async function handleStopButton(interaction) {
   const jobId = interaction.customId.split(':')[2];
-  const job = (await db.loadJobs())[jobId];
-  if (!job) {
-    await interaction.reply({ content: 'That job is no longer available.', flags: MessageFlags.Ephemeral });
-    return true;
-  }
-  if (!(await canStop({ userId: interaction.user.id, member: interaction.member, job }))) {
+  if (stopping.has(jobId)) {
     await interaction.reply({
-      content: 'An admin can stop any job, and a quanter can stop their own.',
+      content: 'That job is already being stopped.',
       flags: MessageFlags.Ephemeral,
     });
     return true;
   }
-  if (!STOPPABLE.includes(job.status) || stopping.has(jobId)) {
-    await interaction.reply({
-      content: `That job is not running (status: ${job.status}).`,
-      flags: MessageFlags.Ephemeral,
-    });
-    return true;
-  }
-
   stopping.add(jobId);
   try {
+    const job = (await db.loadJobs())[jobId];
+    if (!job) {
+      await interaction.reply({ content: 'That job is no longer available.', flags: MessageFlags.Ephemeral });
+      return true;
+    }
+    if (!(await canStop({ userId: interaction.user.id, member: interaction.member, job }))) {
+      await interaction.reply({
+        content: 'An admin can stop any job, and a quanter can stop their own.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return true;
+    }
+    if (!STOPPABLE.includes(job.status)) {
+      await interaction.reply({
+        content: `That job is not running (status: ${job.status}).`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return true;
+    }
+
     await interaction.deferUpdate();
     const result = await stopJob(job, { by: interaction.user.id });
     await announceStopped(interaction.client, jobId);
