@@ -2171,3 +2171,203 @@ def test_retry_handles_corrupted_min_vram_and_alignment_fixes(monkeypatch):
         assert stale_list.status_code == 200
         assert any(item["id"] == old_job["id"] for item in stale_list.json()["jobs"])
 
+
+def test_non_oom_retry_persists_sanitized_config_and_executor_handles_corrupt_rows():
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        # 1) Non-OOM failed job with corrupted min_vram / gpu_count / size_gb in DB.
+        app.state.db.create_job(
+            {
+                "id": "corrupt-retry-1",
+                "kind": "quant",
+                "status": "failed",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "variants": ["4.0"],
+                    "min_vram": "bad",
+                    "gpu_count": -2,
+                    "size_gb": "nan-text",
+                },
+                "quote": {"provider_selected": "runpod", "size_gb": 14.0, "gpu_count": 1},
+                "error": "transient network error",
+            }
+        )
+        retried = client.post("/api/v1/jobs/corrupt-retry-1/retry", headers=_auth("api-tok"))
+        assert retried.status_code == 201
+        new_job = retried.json()
+        assert new_job["config"]["min_vram"] == 24
+        assert new_job["config"]["gpu_count"] == 1
+        assert new_job["config"]["size_gb"] == 14.0
+
+        approved = client.post(
+            f"/api/v1/jobs/{new_job['id']}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert approved.status_code == 200
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        done_retry = client.get(f"/api/v1/jobs/{new_job['id']}", headers=_auth("api-tok")).json()
+        assert done_retry["status"] == "completed"
+        assert backend.provisioned[0].min_vram_gb == 24
+        assert backend.provisioned[0].gpu_count == 1
+
+        # 2) Direct approval of a pre-existing corrupted row must not crash JobExecutor with ValueError.
+        app.state.db.create_job(
+            {
+                "id": "corrupt-direct-1",
+                "kind": "quant",
+                "status": "pending_approval",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "variants": ["4.0"],
+                    "min_vram": "bad",
+                    "gpu_count": "nope",
+                    "max_price": "invalid",
+                    "size_gb": "bad",
+                },
+                "quote": {"provider_selected": "runpod", "min_vram_gb": "bad", "gpu_count": "bad"},
+            }
+        )
+        approved_direct = client.post(
+            "/api/v1/jobs/corrupt-direct-1/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert approved_direct.status_code == 200
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        done_direct = client.get("/api/v1/jobs/corrupt-direct-1", headers=_auth("api-tok")).json()
+        assert done_direct["status"] == "completed"
+        assert backend.provisioned[1].min_vram_gb == 24
+        assert backend.provisioned[1].gpu_count == 1
+
+
+def test_catbench_rejects_zero_size_gb_and_enforces_preflight(monkeypatch):
+    import api.routes_jobs as routes_jobs
+
+    pf_calls: list[str] = []
+
+    def _mock_preflight(model_id: str, *, revision: str = "", hf_token: str = "", max_gb: float = 64.0):
+        pf_calls.append(model_id)
+        return {
+            "ok": False,
+            "model_id": model_id,
+            "revision": revision,
+            "gb": 200.0,
+            "format": "bf16",
+            "error": f"{model_id} exceeds {max_gb} GB limit",
+        }
+
+    monkeypatch.setattr(routes_jobs, "preflight_catbench", _mock_preflight)
+
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        # size_gb=0 and negative values must be rejected by schema validation (HTTP 422).
+        for bad_size in (0, 0.0, -4.0):
+            resp = client.post(
+                "/api/v1/catbench",
+                headers=_auth("api-tok"),
+                json={"model_id": "Org/Huge200GBModel", "size_gb": bad_size, "provider": "runpod"},
+            )
+            assert resp.status_code == 422
+
+        # Omitting size_gb must always invoke preflight_catbench and fail closed on oversized model.
+        omitted = client.post(
+            "/api/v1/catbench",
+            headers=_auth("api-tok"),
+            json={"model_id": "Org/Huge200GBModel", "provider": "runpod"},
+        )
+        assert omitted.status_code == 422
+        assert pf_calls == ["Org/Huge200GBModel"]
+
+
+def test_catbench_retry_rejected_and_approve_enforces_global_lease():
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        # Retrying a failed CatBench job via /jobs/{id}/retry must return HTTP 409.
+        app.state.db.create_job(
+            {
+                "id": "cb-failed-1",
+                "kind": "catbench",
+                "status": "failed",
+                "model_id": "Qwen/Qwen3-8B",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {"model_id": "Qwen/Qwen3-8B", "size_gb": 16.0},
+                "error": "boom",
+            }
+        )
+        retry_resp = client.post("/api/v1/jobs/cb-failed-1/retry", headers=_auth("api-tok"))
+        assert retry_resp.status_code == 409
+        assert "POST /api/v1/catbench" in retry_resp.json()["detail"]
+
+        # Approving a pending CatBench job must fail with 409 while catbench:global is held.
+        app.state.db.create_job(
+            {
+                "id": "cb-pending-1",
+                "kind": "catbench",
+                "status": "pending_approval",
+                "model_id": "Qwen/Qwen3-8B",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {"model_id": "Qwen/Qwen3-8B", "size_gb": 16.0},
+                "quote": {"provider_selected": "runpod", "min_vram_gb": 24},
+            }
+        )
+        assert app.state.db.acquire_lease("catbench:global", "active-cb", "catbench", 300.0) is True
+        blocked = client.post(
+            "/api/v1/jobs/cb-pending-1/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert blocked.status_code == 409
+        assert "already active" in blocked.json()["detail"]
+        assert app.state.db.get_job("cb-pending-1")["status"] == "pending_approval"
+
+        # Approving a non-pending CatBench job after releasing lease must not leak catbench:global.
+        app.state.db.release_lease("catbench:global", owner_id="active-cb")
+        bad_approve = client.post(
+            "/api/v1/jobs/cb-failed-1/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert bad_approve.status_code == 409
+
+        # Now approving the pending CatBench job succeeds and releases the lease on completion.
+        ok_approve = client.post(
+            "/api/v1/jobs/cb-pending-1/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-1"},
+        )
+        assert ok_approve.status_code == 200
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+        assert app.state.db.get_job("cb-pending-1")["status"] == "completed"
+        assert app.state.db.acquire_lease("catbench:global", "probe-after", "catbench", 60.0) is True
+
+

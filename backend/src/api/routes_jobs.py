@@ -449,25 +449,38 @@ def approve_job(
             detail="Approval requires ack_runpod_spend=true because this job fell back to RunPod",
         )
 
-    ok, updated = db.transition_job_status(
-        job_id,
-        {"pending_approval"},
-        "queued",
-        approved_by=body.approved_by or None,
-        approved_at=time.time(),
-    )
-    if updated is None:
-        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
-    if not ok:
-        raise HTTPException(status_code=409, detail=f"Job {job_id!r} cannot be approved from status {updated['status']!r}")
+    is_catbench = job.get("kind") == "catbench"
+    if is_catbench:
+        if not db.acquire_lease("catbench:global", job_id, "catbench", LEASE_TTL_S):
+            raise HTTPException(status_code=409, detail="Another CatBench job is already active")
 
-    executor.emit_and_persist(
-        job_id,
-        "status",
-        {"status": "queued", "approved_by": body.approved_by},
-        stage="approved",
-    )
-    executor.start_job(job_id)
+    try:
+        ok, updated = db.transition_job_status(
+            job_id,
+            {"pending_approval"},
+            "queued",
+            approved_by=body.approved_by or None,
+            approved_at=time.time(),
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+        if not ok:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job {job_id!r} cannot be approved from status {updated['status']!r}",
+            )
+
+        executor.emit_and_persist(
+            job_id,
+            "status",
+            {"status": "queued", "approved_by": body.approved_by},
+            stage="approved",
+        )
+        executor.start_job(job_id)
+    except Exception:
+        if is_catbench:
+            db.release_lease("catbench:global", owner_id=job_id)
+        raise
     return updated
 
 
@@ -566,6 +579,11 @@ def retry_job(
     old = db.get_job(job_id, include_runs=True)
     if old is None:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if old.get("kind") == "catbench":
+        raise HTTPException(
+            status_code=409,
+            detail="CatBench jobs cannot be retried via /jobs/{id}/retry; submit a new run via POST /api/v1/catbench",
+        )
     if old.get("retried_as"):
         raise HTTPException(status_code=409, detail=f"Job {job_id!r} was already retried as {old['retried_as']!r}")
     if old["status"] in ("pending_approval", "queued", "running"):
@@ -615,6 +633,9 @@ def retry_job(
     size_gb = _safe_positive_float(old_cfg.get("size_gb")) or _safe_positive_float(old_quote.get("size_gb"))
     gpu_count = _safe_positive_int(old_cfg.get("gpu_count")) or _safe_positive_int(old_quote.get("gpu_count")) or 1
     min_vram = _safe_positive_int(new_cfg.get("min_vram")) or MIN_VRAM_GB
+    new_cfg["min_vram"] = min_vram
+    new_cfg["gpu_count"] = gpu_count
+    new_cfg["size_gb"] = size_gb
     kl_eval = settings.get("kl_eval", True) if old_cfg.get("kl_eval") is None else old_cfg.get("kl_eval")
     kl_split = bool(settings.get("kl_split", True))
     needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
@@ -656,6 +677,11 @@ def retry_job(
         if row is None:
             raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
         cur = db._row_to_job(row)
+        if cur.get("kind") == "catbench":
+            raise HTTPException(
+                status_code=409,
+                detail="CatBench jobs cannot be retried via /jobs/{id}/retry; submit a new run via POST /api/v1/catbench",
+            )
         if cur.get("retried_as"):
             raise HTTPException(status_code=409, detail=f"Job {job_id!r} was already retried as {cur['retried_as']!r}")
         if cur["status"] in ("pending_approval", "queued", "running"):
@@ -791,7 +817,7 @@ def create_catbench_job(payload: CreateCatBenchRequest, request: Request) -> dic
     if settings.get("paused"):
         raise HTTPException(status_code=409, detail="Job submissions are currently paused")
 
-    size_gb = _safe_positive_float(payload.size_gb) if payload.size_gb is not None else None
+    size_gb = _safe_positive_float(payload.size_gb) or None
     fmt = payload.format or "bf16"
     if request.app.state.catbench_preflight_fn is not None or size_gb is None:
         pf_fn = request.app.state.catbench_preflight_fn or preflight_catbench
