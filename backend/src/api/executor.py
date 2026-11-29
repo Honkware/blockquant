@@ -137,6 +137,7 @@ class JobExecutor:
         self._cancels: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._handles: dict[str, InstanceHandle] = {}
+        self._stopping_counts: dict[str, int] = {}
 
     @staticmethod
     def _default_runner_factory(**kwargs) -> RemoteJobRunner:
@@ -223,80 +224,28 @@ class JobExecutor:
             return None, [], []
 
         with self._lock:
+            self._stopping_counts[job_id] = self._stopping_counts.get(job_id, 0) + 1
             cancel_ev = self._cancels.get(job_id)
             if cancel_ev is not None:
                 cancel_ev.set()
             live_handle = self._handles.get(job_id)
             worker_thread = self._threads.get(job_id)
 
-        terminated: list[str] = []
-        failed: list[str] = []
-        active_runs = self._db.get_active_runs(job_id)
-        now = time.time()
+        try:
+            terminated: list[str] = []
+            failed: list[str] = []
+            active_runs = self._db.get_active_runs(job_id)
+            now = time.time()
 
-        handles_to_kill: list[tuple[str, InstanceHandle]] = []
-        if live_handle is not None:
-            handles_to_kill.append((live_handle.backend, live_handle))
-        seen_ids = {h.instance_id for _, h in handles_to_kill}
-        for run in active_runs:
-            inst_id = run.get("instance_id")
-            if inst_id and inst_id not in seen_ids:
-                seen_ids.add(inst_id)
-                handles_to_kill.append(
-                    (
-                        run["provider"],
-                        InstanceHandle(
-                            backend=run["provider"],
-                            instance_id=inst_id,
-                            gpu_type=run.get("gpu_type") or "",
-                            gpu_count=int(run.get("gpu_count") or 1),
-                            vram_gb=int(run.get("vram_gb") or 0),
-                            cost_per_hour=float(run.get("cost_per_hour") or 0.0),
-                            account_id=run.get("account_id"),
-                            metadata=dict(run.get("metadata") or {}),
-                        ),
-                    )
-                )
-
-        def _terminate_targets(targets: list[tuple[str, InstanceHandle]]) -> None:
-            for provider_name, handle in targets:
-                backend = self._backends.get(provider_name)
-                if backend is None:
-                    failed.append(handle.instance_id)
-                    continue
-                try:
-                    ok = backend.terminate(handle)
-                    if ok:
-                        terminated.append(handle.instance_id)
-                    else:
-                        failed.append(handle.instance_id)
-                except Exception:
-                    failed.append(handle.instance_id)
-
-        _terminate_targets(handles_to_kill)
-
-        if (
-            not handles_to_kill
-            and worker_thread is not None
-            and worker_thread.is_alive()
-            and self._stop_join_timeout_s > 0
-        ):
-            worker_thread.join(timeout=self._stop_join_timeout_s)
-            with self._lock:
-                late_handle = self._handles.get(job_id)
-            late_targets: list[tuple[str, InstanceHandle]] = []
-            if late_handle is not None and late_handle.instance_id not in seen_ids:
-                seen_ids.add(late_handle.instance_id)
-                late_targets.append((late_handle.backend, late_handle))
-            seen_run_ids = {r["id"] for r in active_runs}
-            for run in self._db.get_active_runs(job_id):
-                if run["id"] not in seen_run_ids:
-                    active_runs.append(run)
-                    seen_run_ids.add(run["id"])
+            handles_to_kill: list[tuple[str, InstanceHandle]] = []
+            if live_handle is not None:
+                handles_to_kill.append((live_handle.backend, live_handle))
+            seen_ids = {h.instance_id for _, h in handles_to_kill}
+            for run in active_runs:
                 inst_id = run.get("instance_id")
                 if inst_id and inst_id not in seen_ids:
                     seen_ids.add(inst_id)
-                    late_targets.append(
+                    handles_to_kill.append(
                         (
                             run["provider"],
                             InstanceHandle(
@@ -311,39 +260,97 @@ class JobExecutor:
                             ),
                         )
                     )
-            _terminate_targets(late_targets)
 
-        ok, updated, ev = self._db.transition_job_status_with_event(
-            job_id,
-            ("queued", "running", "interrupted"),
-            "stopped",
-            event_kind="status",
-            event_payload={
-                "status": "stopped",
-                "stopped_by": stopped_by,
-                "reason": reason,
-            },
-            stage="done",
-            stopped_by=stopped_by or None,
-            stopped_at=now,
-            error=reason or "Stopped by operator",
-        )
-        final_job = updated or self._db.get_job(job_id)
-        if ok or (final_job is not None and final_job.get("status") == "stopped"):
-            for run in active_runs:
-                cur_run = self._db.update_run(run["id"])
-                if cur_run and cur_run.get("status") in ("provisioning", "bootstrapping", "running"):
-                    self._db.update_run(
-                        run["id"],
-                        status="stopped",
-                        error=reason or "Stopped by operator",
-                        ended_at=now,
-                    )
-        if ok and ev is not None:
-            self._bus.publish_threadsafe(job_id, ev)
-        if final_job is not None:
-            self._release_job_leases(final_job)
-        return final_job, terminated, failed
+            def _terminate_targets(targets: list[tuple[str, InstanceHandle]]) -> None:
+                for provider_name, handle in targets:
+                    backend = self._backends.get(provider_name)
+                    if backend is None:
+                        failed.append(handle.instance_id)
+                        continue
+                    try:
+                        ok = backend.terminate(handle)
+                        if ok:
+                            terminated.append(handle.instance_id)
+                        else:
+                            failed.append(handle.instance_id)
+                    except Exception:
+                        failed.append(handle.instance_id)
+
+            _terminate_targets(handles_to_kill)
+
+            if (
+                not handles_to_kill
+                and worker_thread is not None
+                and worker_thread.is_alive()
+                and self._stop_join_timeout_s > 0
+            ):
+                worker_thread.join(timeout=self._stop_join_timeout_s)
+                with self._lock:
+                    late_handle = self._handles.get(job_id)
+                late_targets: list[tuple[str, InstanceHandle]] = []
+                if late_handle is not None and late_handle.instance_id not in seen_ids:
+                    seen_ids.add(late_handle.instance_id)
+                    late_targets.append((late_handle.backend, late_handle))
+                seen_run_ids = {r["id"] for r in active_runs}
+                for run in self._db.get_active_runs(job_id):
+                    if run["id"] not in seen_run_ids:
+                        active_runs.append(run)
+                        seen_run_ids.add(run["id"])
+                    inst_id = run.get("instance_id")
+                    if inst_id and inst_id not in seen_ids:
+                        seen_ids.add(inst_id)
+                        late_targets.append(
+                            (
+                                run["provider"],
+                                InstanceHandle(
+                                    backend=run["provider"],
+                                    instance_id=inst_id,
+                                    gpu_type=run.get("gpu_type") or "",
+                                    gpu_count=int(run.get("gpu_count") or 1),
+                                    vram_gb=int(run.get("vram_gb") or 0),
+                                    cost_per_hour=float(run.get("cost_per_hour") or 0.0),
+                                    account_id=run.get("account_id"),
+                                    metadata=dict(run.get("metadata") or {}),
+                                ),
+                            )
+                        )
+                _terminate_targets(late_targets)
+
+            ok, updated, ev = self._db.transition_job_status_with_event(
+                job_id,
+                ("queued", "running", "interrupted"),
+                "stopped",
+                event_kind="status",
+                event_payload={
+                    "status": "stopped",
+                    "stopped_by": stopped_by,
+                    "reason": reason,
+                },
+                stage="done",
+                stopped_by=stopped_by or None,
+                stopped_at=now,
+                error=reason or "Stopped by operator",
+            )
+            final_job = updated or self._db.get_job(job_id)
+            if ok or (final_job is not None and final_job.get("status") == "stopped"):
+                for run in active_runs:
+                    self._finalize_run_if_active(run["id"], status="stopped", ended_at=now)
+            if ok and ev is not None:
+                self._bus.publish_threadsafe(job_id, ev)
+            if final_job is not None:
+                self._release_job_leases(final_job)
+            return final_job, terminated, failed
+        finally:
+            with self._lock:
+                remaining = self._stopping_counts.get(job_id, 0) - 1
+                if remaining > 0:
+                    self._stopping_counts[job_id] = remaining
+                else:
+                    self._stopping_counts.pop(job_id, None)
+
+    def _is_stopping(self, job_id: str) -> bool:
+        with self._lock:
+            return self._stopping_counts.get(job_id, 0) > 0
 
     def _finalize_run_if_active(
         self,
@@ -351,10 +358,58 @@ class JobExecutor:
         *,
         status: str = "stopped",
         ended_at: float | None = None,
+        actual_cost_usd: float | None = None,
     ) -> None:
         cur_run = self._db.update_run(run_id)
-        if cur_run and cur_run.get("status") in ("provisioning", "bootstrapping", "running"):
-            self._db.update_run(run_id, status=status, ended_at=ended_at or time.time())
+        if not cur_run:
+            return
+        if cur_run.get("status") in ("provisioning", "bootstrapping", "running"):
+            updates: dict[str, Any] = {
+                "status": status,
+                "error": None,
+                "ended_at": ended_at or time.time(),
+            }
+            if actual_cost_usd is not None:
+                updates["actual_cost_usd"] = actual_cost_usd
+            self._db.update_run(run_id, **updates)
+        elif (
+            status == "stopped"
+            and cur_run.get("status") == "stopped"
+            and actual_cost_usd is not None
+            and cur_run.get("actual_cost_usd") is None
+        ):
+            self._db.update_run(run_id, actual_cost_usd=actual_cost_usd)
+
+    def _finalize_cancelled_attempt(
+        self,
+        job_id: str,
+        run_id: str | None,
+        *,
+        end_ts: float,
+        actual_cost_usd: float | None = None,
+    ) -> None:
+        if run_id is not None:
+            self._finalize_run_if_active(
+                run_id,
+                status="stopped",
+                ended_at=end_ts,
+                actual_cost_usd=actual_cost_usd,
+            )
+        # Defer job status transition to stop_job while it is active so operator attribution stays intact.
+        if self._is_stopping(job_id):
+            return
+        ok, _, ev = self._db.transition_job_status_with_event(
+            job_id,
+            ("queued", "running", "interrupted"),
+            "stopped",
+            event_kind="status",
+            event_payload={"status": "stopped"},
+            run_id=run_id,
+            stage="done",
+            stopped_at=end_ts,
+        )
+        if ok and ev is not None:
+            self._bus.publish_threadsafe(job_id, ev)
 
     def _fail_pre_run_if_queued(self, job_id: str, err: str) -> None:
         now = time.time()
@@ -405,7 +460,10 @@ class JobExecutor:
 
             now = time.time()
             ok, _ = self._db.transition_job_status(job_id, {"queued"}, "running", started_at=now)
-            if not ok or cancel_ev.is_set():
+            if not ok:
+                return
+            if cancel_ev.is_set():
+                self._finalize_cancelled_attempt(job_id, None, end_ts=time.time())
                 return
             self.emit_and_persist(job_id, "status", {"status": "running", "provider": provider_name}, stage="init")
 
@@ -594,6 +652,9 @@ class JobExecutor:
                     end_ts = time.time()
                     with self._lock:
                         self._handles.pop(job_id, None)
+                    if cancel_ev.is_set():
+                        self._finalize_cancelled_attempt(job_id, cur_run_id, end_ts=end_ts)
+                        return
                     preempted_handle = exc.handle or attempt_state["handle"]
                     acct_id = preempted_handle.account_id if preempted_handle is not None else None
                     inst_id = preempted_handle.instance_id if preempted_handle is not None else None
@@ -687,6 +748,9 @@ class JobExecutor:
                             return
                     continue
                 except QuotaExhaustedError as exc:
+                    if cancel_ev.is_set():
+                        self._finalize_cancelled_attempt(job_id, cur_run_id, end_ts=time.time())
+                        return
                     if resumes > 0:
                         end_ts = time.time()
                         reason = f"Resumed attempt failed due to exhausted quota: {exc}"
@@ -772,22 +836,13 @@ class JobExecutor:
                             self._bus.publish_threadsafe(job_id, ev)
                     else:
                         self._finalize_run_if_active(cur_run_id, status="stopped", ended_at=end_ts)
-                elif outcome.status == "cancelled":
-                    ok, _, ev = self._db.transition_job_status_with_event(
+                elif outcome.status == "cancelled" or cancel_ev.is_set():
+                    self._finalize_cancelled_attempt(
                         job_id,
-                        ("queued", "running", "interrupted"),
-                        "stopped",
-                        event_kind="status",
-                        event_payload={"status": "stopped"},
-                        run_id=cur_run_id,
-                        stage="done",
-                        stopped_at=end_ts,
+                        cur_run_id,
+                        end_ts=end_ts,
+                        actual_cost_usd=outcome.estimated_cost_usd,
                     )
-                    self._finalize_run_if_active(cur_run_id, status="stopped", ended_at=end_ts)
-                    if ok:
-                        self._db.update_run(cur_run_id, actual_cost_usd=outcome.estimated_cost_usd)
-                        if ev is not None:
-                            self._bus.publish_threadsafe(job_id, ev)
                 else:
                     err_msg = outcome.error or f"Run ended with status {outcome.status}"
                     ok, _, ev = self._db.transition_job_status_with_event(
@@ -818,6 +873,9 @@ class JobExecutor:
                 break
         except Exception as exc:
             end_ts = time.time()
+            if cancel_ev.is_set():
+                self._finalize_cancelled_attempt(job_id, run_id, end_ts=end_ts)
+                return
             err_msg = f"{type(exc).__name__}: {exc}"
             ok, _, ev = self._db.transition_job_status_with_event(
                 job_id,
