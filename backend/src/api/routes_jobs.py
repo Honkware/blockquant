@@ -269,13 +269,15 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
 
     job_id = uuid.uuid4().hex[:16]
     acquired_leases: list[str] = []
+    created_job = False
+    requester_id = payload.requester_id.strip()
 
     try:
         if quanter_scoped:
-            if not payload.requester_id:
+            if not requester_id:
                 raise HTTPException(status_code=422, detail="requester_id is required for quanter jobs")
-            lease_key = f"quanter:{payload.requester_id}"
-            if db.count_active_jobs_for_requester(payload.requester_id) > 0:
+            lease_key = f"quanter:{requester_id}"
+            if db.count_active_jobs_for_requester(requester_id) > 0:
                 raise HTTPException(status_code=409, detail="Quanter already has an active job")
             if immediate_start:
                 if not db.acquire_lease(lease_key, job_id, "quanter", LEASE_TTL_S):
@@ -337,7 +339,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
                 "status": status,
                 "model_id": payload.model_id,
                 "subfolder": payload.subfolder,
-                "requester_id": payload.requester_id,
+                "requester_id": requester_id,
                 "requester_name": payload.requester_name,
                 "provider_requested": payload.provider,
                 "provider_selected": quote.get("provider_selected"),
@@ -346,14 +348,24 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
                 "metadata": dict(payload.metadata),
             }
         )
-    except Exception:
-        for lk in acquired_leases:
-            db.release_lease(lk, owner_id=job_id)
+        created_job = True
+        executor.emit_and_persist(job_id, "status", {"status": status, "kind": payload.kind}, stage="init")
+        if status == "queued":
+            executor.start_job(job_id)
+    except Exception as exc:
+        try:
+            if created_job and immediate_start:
+                db.transition_job_status(
+                    job_id,
+                    {"queued"},
+                    "failed",
+                    error=str(exc),
+                    failed_at=time.time(),
+                )
+        finally:
+            for lk in acquired_leases:
+                db.release_lease(lk, owner_id=job_id)
         raise
-
-    executor.emit_and_persist(job_id, "status", {"status": status, "kind": payload.kind}, stage="init")
-    if status == "queued":
-        executor.start_job(job_id)
     return job
 
 
@@ -452,7 +464,7 @@ def approve_job(
         )
 
     is_catbench = job.get("kind") == "catbench"
-    requester_id = str(job.get("requester_id") or "")
+    requester_id = str(job.get("requester_id") or "").strip()
     is_quanter_slot = (not is_catbench) and bool((job.get("config") or {}).get("quanter_slot")) and bool(requester_id)
     acquired_catbench_lease = False
     acquired_quanter_lease: str | None = None
@@ -576,10 +588,19 @@ def approve_job(
         )
         executor.start_job(job_id)
     except Exception:
-        if acquired_catbench_lease:
-            db.release_lease("catbench:global", owner_id=job_id)
-        if acquired_quanter_lease:
-            db.release_lease(acquired_quanter_lease, owner_id=job_id)
+        try:
+            db.transition_job_status(
+                job_id,
+                {"queued"},
+                "pending_approval",
+                approved_by=None,
+                approved_at=None,
+            )
+        finally:
+            if acquired_catbench_lease:
+                db.release_lease("catbench:global", owner_id=job_id)
+            if acquired_quanter_lease:
+                db.release_lease(acquired_quanter_lease, owner_id=job_id)
         raise
     return updated
 
@@ -978,6 +999,7 @@ def _create_catbench_job_impl(payload: CreateCatBenchRequest, request: Request) 
     if not db.acquire_lease("catbench:global", job_id, "catbench", LEASE_TTL_S):
         raise HTTPException(status_code=409, detail="Another CatBench job is already active")
 
+    created_job = False
     try:
         job_cfg = {
             "model_id": payload.model_id,
@@ -996,7 +1018,7 @@ def _create_catbench_job_impl(payload: CreateCatBenchRequest, request: Request) 
                 "status": "queued",
                 "model_id": payload.model_id,
                 "subfolder": "",
-                "requester_id": payload.requester_id,
+                "requester_id": payload.requester_id.strip(),
                 "requester_name": payload.requester_name,
                 "provider_requested": payload.provider,
                 "provider_selected": quote.get("provider_selected"),
@@ -1005,10 +1027,21 @@ def _create_catbench_job_impl(payload: CreateCatBenchRequest, request: Request) 
                 "metadata": dict(payload.metadata),
             }
         )
+        created_job = True
         executor.emit_and_persist(job_id, "status", {"status": "queued", "kind": "catbench"}, stage="init")
         executor.start_job(job_id)
-    except Exception:
-        db.release_lease("catbench:global", owner_id=job_id)
+    except Exception as exc:
+        try:
+            if created_job:
+                db.transition_job_status(
+                    job_id,
+                    {"queued"},
+                    "failed",
+                    error=str(exc),
+                    failed_at=time.time(),
+                )
+        finally:
+            db.release_lease("catbench:global", owner_id=job_id)
         raise
     return job
 

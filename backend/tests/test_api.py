@@ -2869,6 +2869,225 @@ def test_quanter_role_pending_cancel_and_atomic_slot_lease_enforcement():
         app.state.executor.wait_for_idle(timeout_s=5.0)
 
 
+def test_approve_job_rolls_back_status_and_releases_lease_on_start_failure():
+    backend = _FakeControlBackend()
+    hold = threading.Event()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(hold_event=hold),
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        j1 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-rb-1",
+                "role": "quanter",
+            },
+        )
+        assert j1.status_code == 201
+        j1_id = j1.json()["id"]
+
+        j2 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["5.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-rb-1",
+                "role": "quanter",
+            },
+        )
+        assert j2.status_code == 201
+        j2_id = j2.json()["id"]
+
+        orig_start = app.state.executor.start_job
+
+        def _boom(_job_id: str) -> None:
+            raise RuntimeError("executor startup error")
+
+        app.state.executor.start_job = _boom
+        try:
+            r_fail = client.post(
+                f"/api/v1/jobs/{j1_id}/approve",
+                headers=_auth("adm-tok"),
+                json={"approved_by": "admin-rb"},
+            )
+            assert r_fail.status_code == 500
+        finally:
+            app.state.executor.start_job = orig_start
+
+        assert app.state.db.get_lease("quanter:quanter-rb-1") is None
+        j1_after = app.state.db.get_job(j1_id)
+        assert j1_after is not None
+        assert j1_after["status"] == "pending_approval"
+        assert j1_after["approved_by"] is None
+        assert j1_after["approved_at"] is None
+        assert app.state.db.count_active_jobs_for_requester("quanter-rb-1") == 0
+
+        r_j2 = client.post(
+            f"/api/v1/jobs/{j2_id}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-rb"},
+        )
+        assert r_j2.status_code == 200
+        assert r_j2.json()["status"] == "queued"
+
+        hold.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+
+def test_create_job_and_catbench_release_lease_and_mark_failed_on_start_error():
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+        catbench_preflight_fn=lambda model_id, revision="", hf_token="", max_gb=64.0: {
+            "ok": True,
+            "model_id": model_id,
+            "revision": revision,
+            "gb": 12.0,
+            "format": "fp16",
+        },
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        orig_start = app.state.executor.start_job
+
+        def _boom(_job_id: str) -> None:
+            raise RuntimeError("start_job exploded")
+
+        app.state.executor.start_job = _boom
+        try:
+            r_fail = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "runpod",
+                    "requester_id": "quanter-create-fail",
+                    "is_quanter": True,
+                },
+            )
+            assert r_fail.status_code == 500
+
+            r_cb_fail = client.post(
+                "/api/v1/catbench",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "provider": "runpod",
+                    "requester_id": "cb-create-fail",
+                    "size_gb": 12.0,
+                },
+            )
+            assert r_cb_fail.status_code == 500
+        finally:
+            app.state.executor.start_job = orig_start
+
+        assert app.state.db.get_lease("quanter:quanter-create-fail") is None
+        assert app.state.db.count_active_jobs_for_requester("quanter-create-fail") == 0
+        q_jobs, _ = app.state.db.list_jobs(requester_id="quanter-create-fail")
+        assert len(q_jobs) == 1
+        assert q_jobs[0]["status"] == "failed"
+        assert "start_job exploded" in (q_jobs[0]["error"] or "")
+        assert q_jobs[0]["failed_at"] is not None
+
+        assert app.state.db.get_lease("catbench:global") is None
+        cb_jobs, _ = app.state.db.list_jobs(kind="catbench")
+        assert len(cb_jobs) == 1
+        assert cb_jobs[0]["status"] == "failed"
+        assert "start_job exploded" in (cb_jobs[0]["error"] or "")
+        assert cb_jobs[0]["failed_at"] is not None
+
+        # Subsequent creation succeeds once startup is healthy again.
+        r_ok = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": "quanter-create-fail",
+                "is_quanter": True,
+            },
+        )
+        assert r_ok.status_code == 201
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+
+def test_quanter_requester_id_is_trimmed_and_rejects_whitespace_only():
+    backend = _FakeControlBackend()
+    hold = threading.Event()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(hold_event=hold),
+    )
+    with TestClient(app) as client:
+        r_ws = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": "   ",
+                "role": "quanter",
+            },
+        )
+        assert r_ws.status_code == 422
+
+        r_j1 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "requester_id": " q-pad ",
+                "role": "quanter",
+            },
+        )
+        assert r_j1.status_code == 201
+        assert r_j1.json()["requester_id"] == "q-pad"
+
+        r_app = client.post(
+            f"/api/v1/jobs/{r_j1.json()['id']}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin-pad"},
+        )
+        assert r_app.status_code == 200
+
+        r_j2 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["5.0"],
+                "provider": "runpod",
+                "requester_id": " q-pad ",
+                "role": "quanter",
+            },
+        )
+        assert r_j2.status_code == 409
+
+        hold.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+
 def test_create_app_boots_without_secret_key_and_colab_routes_fail_closed(monkeypatch):
     monkeypatch.delenv("BLOCKQUANT_SECRET_KEY", raising=False)
     app = create_app(
@@ -2890,6 +3109,3 @@ def test_create_app_boots_without_secret_key_and_colab_routes_fail_closed(monkey
             json={"label": "no-key", "refresh_token": "rt-no-key"},
         )
         assert enroll.status_code == 503
-
-
-
