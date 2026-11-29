@@ -1,47 +1,38 @@
-# Running and rescuing RunPod jobs
+# RunPod Backend
 
-Operator notes. The README covers what a job does; this is what to look at when one goes wrong.
+RunPod is supported both as an explicit compute provider (`provider=runpod`) and as a visible fallback when `provider=auto` cannot place a job on Google Colab (for example multi-GPU requests, models above Colab VRAM/disk/RAM caps, or an empty/exhausted Colab pool).
 
-## Controllers
+## Setup
 
-Each pod has one controller, `backend/scripts/run_runpod_job.py`, started detached by the bot so a bot restart does not kill it. On restart the bot reattaches to any controller still running.
+1. Set `RUNPOD_API_KEY` and `RUNPOD_IMAGE` (for example `ghcr.io/honkware/blockquant:latest`) in `.env`.
+2. Provide an SSH private key matching the public key registered in your RunPod account:
+   - Bare metal: set `RUNPOD_SSH_KEY_PATH` (defaults to `~/.ssh/id_rsa`).
+   - Docker Compose: uncomment `# - ~/.ssh:/home/blockquant/.ssh:ro` under `services.api.volumes` in `docker-compose.yml` and set `RUNPOD_SSH_KEY_PATH=/home/blockquant/.ssh/id_rsa` if your key has a non-default name.
 
-```
-backend/logs/ctrl-<model>-<bpw>-<ts>.log     controller output, what the embed is parsed from
-backend/logs/controllers/<id>.json           pid, log path, job id; read by /diag and on restart
-```
+If you run Colab-only, leave `RUNPOD_API_KEY` empty and skip the SSH mount.
 
-The last line of a controller log is `[cost] <secs>s on <card> (<cloud>) at $<rate>/h = $<total>`, on success and on failure. Billing is timed from pod creation.
+## Execution flow
 
-## On the pod
+`RunPodBackend` (`backend/src/blockquant/providers/runpod/backend.py`) implements `ComputeBackend` using per-instance `httpx` REST v1/GraphQL calls and pooled Paramiko SSH/SFTP connections:
 
-| Path | |
-| --- | --- |
-| `/root/quant.py` | the pod script, uploaded fresh each job over the baked copy |
-| `/root/bq.log` | its log; the controller relays only lines with a known `[tag]` |
-| `/root/bq-result.json` | the result the controller fetches at the end |
-| `/quant/blockquant/model` | the unquantized download |
-| `/quant/output-<bpw>bpw` | a finished quant, deleted once it uploads |
+1. `RemoteJobRunner` (`backend/src/blockquant/orchestrator.py`) provisions a pod matching the planner's GPU ranking and disk/RAM sizing, waiting for SSH readiness.
+2. It stages the `blockquant.runner` bundle under `BQ_WORK_ROOT=/quant`, uploads the `0600` job config JSON (which the runner unlinks immediately on read), and launches `python -X faulthandler -m blockquant.runner.cli` (or `blockquant.runner.catbench` for CatBench) wrapped with cgroup OOM exit tracking.
+3. Structured JSONL events written to `BQ_EVENTS_PATH` are tailed over SSH and broadcast to SQLite and SSE clients.
+4. `RemoteJobRunner` always terminates the pod in `finally` via REST v1 `DELETE /v1/pods/{id}`. Quantization pods also arm a RunPod-only self-terminate backstop (`BQ_PROVIDER=runpod`); CatBench pods never receive `RUNPOD_API_KEY` anywhere in config, env, or argv.
 
-Pods are only reachable over SSH with the key in `~/.ssh/id_rsa`.
+## GPU selection and pricing
 
-## When a job fails
+`backend/gpu_table.json` stores static fallback pricing, relative conversion speed factors, excluded GPU families, and the KL-split saving threshold. Live RunPod stock and per-cloud pricing (`COMMUNITY` and `SECURE`) are queried through `RunPodBackend.list_gpu_types()` and ranked in `backend/src/blockquant/planner.py`:
+- Quantization jobs rank cards by price per unit of conversion speed (`price / speed`) under the per-GPU price cap.
+- CatBench jobs rank single-GPU cards cheapest-first (`plan_catbench_pods`) under the `$2.60/hr` cap.
 
-- The pod is terminated on every exit path unless the controller ran with `--keep-pod`. Start a job with that by hand when you expect trouble.
-- A quant that converted but did not upload is still in `/quant/output-<bpw>bpw` on a kept pod. `backend/scripts/rescue_upload.py --pod <id> --repo <org/name> --remote-dir /quant/output-<bpw>bpw --terminate` pushes it and tears the pod down.
-- If the pod is already gone, the controller checks HF for the job's repo before calling it a failure, and reports the last progress line it saw.
-- Self-calibration artifacts are cached to `<org>/<model>-exl3-selfcal` after each stage, so rerunning the same `/quant` starts at the stage that failed.
+## Orphan pod watchdog and rescue
 
-## Leaked pods
+If the control plane host loses power mid-run, two standalone scripts help recover:
 
-The bot reaps `bq-<pid>-*` pods whose controller is gone, every two minutes while it is up. `backend/scripts/pod_watchdog.py` is the backstop, from cron:
+- `backend/scripts/pod_watchdog.py`: lists pods via RunPod REST v1, checks whether their owning host/process is gone, and terminates stranded pods.
+- `backend/scripts/rescue_upload.py`: uploads already-converted local artifacts from a surviving pod to Hugging Face using `HF_TOKEN` from the environment (without writing tokens to disk).
 
-```
-*/10 * * * * /root/blockquant/backend/venv/bin/python /root/blockquant/backend/scripts/pod_watchdog.py >> /root/watchdog.log 2>&1
-```
+## Pre-baked RunPod image
 
-It only reports unless run with `--enforce`, and keeps any pod it cannot prove abandoned.
-
-## Choosing cards by hand
-
-`--gpu auto` is the default and what the bot uses. `--gpu "<RunPod id>" --gpu-fallback "<id>,<id>"` pins cards instead, `--cloud COMMUNITY|SECURE` pins a pool, and `--max-price` takes a number for the pod's $/hr ceiling. Card prices and conversion speeds are in `backend/gpu_table.json`; add a measured speed there when a new card has run a job.
+`docker/Dockerfile.runpod` builds the GPU runtime image with pinned PyTorch, CUDA, ExLlamaV3 wheel + SHA-256, `flash-linear-attention`, `hf_transfer`, `datasets`, and pinned calibration files (`docker/fetch_cal_data.py`). Runtime pins are kept in lockstep with `backend/src/blockquant/runtime_pins.py` and verified by `backend/tests/test_runtime_pins.py`.

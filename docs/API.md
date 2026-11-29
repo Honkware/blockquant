@@ -1,107 +1,93 @@
-# HTTP API
+# Control Plane API
 
-The FastAPI app runs standalone with `uvicorn` and exposes the `/health` check alongside request validation on `/api/v1/quant`. The Discord bot does not submit jobs through it; it runs them on RunPod via `backend/scripts/run_runpod_job.py`.
+The FastAPI control plane (`backend/src/api/main.py`) owns preflight, quoting, job persistence (SQLite WAL), compute orchestration, and Server-Sent Events (SSE) progress streaming.
 
-The legacy Celery worker has been retired, so `/api/v1/quant` and `/api/v1/jobs/{job_id}` currently return HTTP `503` (`Background job queue not configured`).
+## Authentication
 
-It has no built-in authentication. Bind it to localhost unless another service handles auth.
+All `/api/v1/*` routes (except liveness `GET /health` and public redacted `GET /api/v1/health`) require a bearer token in `Authorization: Bearer <token>`, verified with `hmac.compare_digest`:
 
-## Start
+- `BLOCKQUANT_API_TOKEN`: standard client token used by the thin Discord bot and `bq` CLI.
+- `BLOCKQUANT_ADMIN_TOKEN`: admin token required for approvals, denials, settings updates, Colab account management, OAuth enrollment, and unredacted provider balances.
 
-```bash
-cd backend
-set -a; source ../.env; set +a
-PYTHONPATH=src .venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
-```
+Both fail closed with HTTP `503` when unconfigured on the server.
 
-## Health
+## Health and settings
 
-```http
-GET /health
-```
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | none | Minimal liveness check (`{"status":"ok","version":"0.1.0"}`) |
+| `GET` | `/api/v1/health` | optional (admin for balances) | Status, paused flag, active runs, and provider availability; financial balances and burn rates appear only with `BLOCKQUANT_ADMIN_TOKEN` |
+| `GET` | `/api/v1/settings` | API | Read settings (`paused`, `quanter_role_id`, `default_provider`, `max_variants`, `stale_pending_hours`, `reminder_interval_hours`, `kl_eval`, `kl_split`) |
+| `PATCH` | `/api/v1/settings` | admin | Update settings (`extra="forbid"`) |
 
-Response:
+## Preflight, quoting, and quant jobs
 
-```json
-{
-  "status": "ok",
-  "celery": false
-}
-```
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/preflight` | API | Verify HF repo existence, architecture support, weight size, vision defaults, existing variants, and donor lookup |
+| `POST` | `/api/v1/quote` | API | Compute provider selection (`auto`, `colab`, `runpod`), fallback visibility (`fallback_to_runpod`, `fallback_reason`, `requires_runpod_spend_ack`), GPU choice, runtime band, USD estimate, and existing repo `conflicts` |
+| `POST` | `/api/v1/jobs` | API | Create a quant or CatBench job (`201`); enforces `paused`, variant cap (`<= 12`), quanter lease, and `ack_runpod_spend` on RunPod fallback |
+| `GET` | `/api/v1/jobs` | API | List jobs with filters `status` (comma-separated), `kind`, `model_id`, `requester_id`, `stale`, `limit`, `offset` |
+| `GET` | `/api/v1/jobs/{job_id}` | API | Fetch job details, `runs`, `metadata`, and `result` |
+| `PATCH` | `/api/v1/jobs/{job_id}/metadata` | API | Persist Discord IDs (`channel_id`, `card_message_id`, `thread_id`, `progress_message_id`, `result_message_id`, `reminded_at`) |
+| `POST` | `/api/v1/jobs/{job_id}/approve` | admin | Approve a pending job (`{"approved_by":"...", "ack_runpod_spend":true}` when RunPod fallback applies) |
+| `POST` | `/api/v1/jobs/{job_id}/deny` | admin | Reject a pending job |
+| `POST` | `/api/v1/jobs/{job_id}/cancel` | API | Cancel a job while `pending_approval` |
+| `POST` | `/api/v1/jobs/{job_id}/stop` | API | Stop a `queued`, `running`, or `interrupted` job and terminate its compute instance |
+| `POST` | `/api/v1/jobs/{job_id}/retry` | API | Create a retry job skipping already-uploaded variants and bumping `min_vram` on OOM failures |
+| `GET` | `/api/v1/jobs/{job_id}/events` | API | SSE stream (`text/event-stream`) with `Last-Event-ID` or `?after_id=` replay and `: ping` keepalives |
 
-`/health` reports service liveness (`status: "ok"`). The `celery` flag remains `false` while the legacy worker is retired.
+## CatBench endpoints
 
-## Submit a job
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/catbench/preflight` | API | Check weight presence, format compatibility (`bf16`/`exl3`), and 64 GB single-GPU size cap |
+| `POST` | `/api/v1/catbench` | API | Launch a CatBench run (`201`) on Colab or RunPod with global concurrency lease (`catbench:global`) and `ack_runpod_spend` enforcement |
+| `GET` | `/api/v1/catbench/{job_id}` | API | Fetch CatBench job status, runs, and rendered result payload |
+| `GET` | `/api/v1/catbench/{job_id}/events` | API | SSE progress stream for a CatBench job |
+| `POST` | `/api/v1/catbench/{job_id}/stop` | API | Stop an active CatBench run and release the global lease |
+| `POST` | `/api/v1/catbench/{job_id}/store` | API | Validate and persist a completed CatBench run to local mirror and optional HF dataset |
 
-```http
-POST /api/v1/quant
-Content-Type: application/json
-```
+## Colab OAuth and pool routes
 
-Minimal EXL3 request:
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/auth/colab/start` | admin | Create a single-use CSRF state lease (600s TTL) and return the Google OAuth URL |
+| `GET` | `/auth/colab/callback` | CSRF state | Exchange OAuth code and store encrypted refresh token in SQLite |
+| `GET` | `/api/v1/colab/accounts` | admin | List enrolled Colab accounts (sanitized; never includes tokens or ciphertext) |
+| `POST` | `/api/v1/colab/accounts` | admin | Enroll a Colab account directly with a refresh token (`201`) |
+| `DELETE` | `/api/v1/colab/accounts/{account_id}` | admin | Remove an enrolled Colab account |
 
-```json
-{
-  "model_id": "Qwen/Qwen2.5-7B-Instruct",
-  "format": "exl3",
-  "variants": ["4.5"],
-  "provider": "local",
-  "hf_org": ""
-}
-```
-
-RunPod request:
-
-```json
-{
-  "model_id": "Qwen/Qwen2.5-7B-Instruct",
-  "format": "exl3",
-  "variants": ["4.5"],
-  "provider": "runpod",
-  "hf_org": "",
-  "runpod_gpu_type": "NVIDIA H100 80GB HBM3",
-  "runpod_cloud_type": "COMMUNITY",
-  "runpod_container_disk_gb": 150,
-  "runpod_volume_gb": 100,
-  "runpod_ssh_key_path": "~/.ssh/id_rsa"
-}
-```
-
-Invalid payloads fail validation with HTTP `422`. Valid requests currently return HTTP `503` (`{"detail": "Background job queue not configured"}`) while the legacy Celery worker is retired.
-
-## Request fields
-
-| Field | Default | Notes |
-|---|---|---|
-| `model_id` | required | HuggingFace model ID. URLs should be normalized by callers before submitting. |
-| `format` | `exl3` | Only `exl3`. |
-| `variants` | `["4.0"]` | EXL3 bpw strings such as `4.0`. |
-| `provider` | `local` | `local` or `runpod`. |
-| `hf_org` | `""` | Blank uploads to the token owner's namespace. |
-| `workspace` | `null` | Optional override for `workspace_dir`. |
-| `parallel_mode` | `false` | Passed through to the quant config. |
-| `high_quality_bpws` | `[]` | EXL3 variants that should use the high-quality path. |
-| `head_bits_8_bpws` | `[]` | EXL3 variants that should use 8-bit heads. |
-| `verify_quality` | `true` | Enables the quality stage where supported. |
-| `codebook` | `mul1` | ExLlamaV3 codebook name. |
-| `runpod_gpu_type` | `NVIDIA H100 80GB HBM3` | Preferred RunPod GPU. |
-| `runpod_cloud_type` | `COMMUNITY` | `COMMUNITY` or `SECURE`. |
-| `runpod_container_disk_gb` | `150` | Must be positive. |
-| `runpod_volume_gb` | `100` | Must be positive. |
-| `runpod_ssh_key_path` | `~/.ssh/id_rsa` | Private key path for SSH/SFTP. |
-
-`runpod_api_key` exists in the request model for compatibility, but normal deployments should use `RUNPOD_API_KEY` from the backend environment or the RunPod CLI flags.
-
-## Poll a job
-
-```http
-GET /api/v1/jobs/{job_id}
-```
-
-Currently returns HTTP `503` (`{"detail": "Background job queue not configured"}`) while the legacy Celery worker is retired.
-
-## curl example
+## Examples
 
 ```bash
-curl -sS http://127.0.0.1:8000/health
+# Public health check (no balances)
+curl -s http://127.0.0.1:8000/api/v1/health | jq .
+
+# Quote a model with provider=auto
+curl -s -X POST http://127.0.0.1:8000/api/v1/quote \
+  -H "Authorization: Bearer $BLOCKQUANT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model_id":"Qwen/Qwen3-8B","variants":["4.0"],"provider":"auto"}' | jq .
+
+# Tail SSE events with Last-Event-ID resume
+curl -N -H "Authorization: Bearer $BLOCKQUANT_API_TOKEN" \
+  -H "Last-Event-ID: 0" \
+  http://127.0.0.1:8000/api/v1/jobs/<job_id>/events
+```
+
+## Operator CLI (`bq`)
+
+```bash
+bq health
+bq preflight Qwen/Qwen3-8B
+bq quote Qwen/Qwen3-8B --variants 4.0 --provider auto
+bq jobs list --status queued,running
+bq jobs create Qwen/Qwen3-8B --variants 4.0 --provider auto
+bq jobs approve <job_id> --ack-runpod-spend
+bq jobs events <job_id>
+bq jobs stop <job_id>
+bq settings get
+bq settings set --default-provider auto --paused false
+bq colab list-accounts
 ```

@@ -1,124 +1,110 @@
 # BlockQuant
 
-A Discord bot that quantizes Hugging Face models to EXL3 on rented RunPod GPUs and publishes one repo per bitrate.
+Hosted EXL3 quantization control plane, Google Colab and RunPod compute backends, operator CLI (`bq`), and thin Discord bot.
 
-The conversion itself is [ExLlamaV3](https://github.com/turboderp-org/exllamav3). This repo is everything around it: approval, picking and renting the pod, self-calibration, KL measurement against the unquantized model, and the model cards.
+Models are quantized with [ExLlamaV3](https://github.com/turboderp-org/exllamav3), evaluated with KL divergence, and uploaded to Hugging Face. Requests run through a FastAPI control plane backed by SQLite (WAL mode), choosing Google Colab automatically when the model fits and pool accounts have quota, and falling back to RunPod only with explicit visibility on the approval card or CLI flag.
 
-## Running it
+## Quick start (Docker Compose)
 
-```bash
-cp .env.example .env          # BOT_TOKEN, CLIENT_ID, GUILD_ID, HF_TOKEN, RUNPOD_API_KEY, ADMIN_IDS, RUNPOD_IMAGE
-npm ci
-python3 -m venv backend/venv  # the bot runs backend/venv/bin/python unless PYTHON_BIN says otherwise
-backend/venv/bin/pip install -r backend/requirements.txt
-npm start
-```
-
-Node 20+, Python 3.10+. Pods need `~/.ssh/id_rsa{,.pub}` on the bot's host; the public key is handed to each pod.
-
-## /quant
-
-```
-/quant url:Qwen/Qwen3-8B bpw:4.0
-/quant url:ukisai/Swift-Qwen3.8-27b bpw:low sc:True head_bits:5
-```
-
-| Option | What it does |
-| --- | --- |
-| `url` | HF model URL or `org/name` |
-| `bpw` | Comma-separated, 1-8, or a preset: `low` (2.0-3.5), `mid` (4.0-5.0), `high` (6.0, 8.0), `ladder` (2.0-6.0) |
-| `sc` | Self-calibrated: measure the model and convert from a per-tensor recipe. Needs `head_bits` |
-| `sc_mode` | `full` (default) or `trace`: calibrate on the model's own output with `-hq 2` and skip the measurement. Implies `sc` |
-| `head_bits` | 1-8, or 16 for an unquantized head. exllamav3's default (6) when unset |
-| `vision_bits` | 1-8, or 16 to copy the tower. Unset lets the arch decide: 6 where exllamav3 marks the tower validated, 16 elsewhere |
-| `mtp_bits`, `ngram_bits`, `hq` | Passed to convert as `-mb`, `-ngb`, `-hq` |
-| `codebook` | `auto` (mul1 for dense, mcg for MoE), `mul1`, `mcg`, `3inst` |
-| `gpu_count` | Cards per pod. Two convert about 1.7x faster for 15-20% more per job |
-| `subfolder` | For repos that ship `BF16/`, `FP8/`, `GGUF/` side by side. Picked automatically when only one is usable |
-| `draft_model` | A drafter (e.g. a DFlash2 repo) to quantize at 4bpw on the same pod |
-| `prompt` | Run on each finished quant; the reply shows in the thread |
-
-Requests wait for an admin to approve them, unless the requester has the role set with `/config quanter-role`, which runs one job at a time without approval. The request card shows the quote, the card it expects to land on, and any quants others have already published at those bitrates.
-
-Repos are named `{model}-exl3-{bpw}bpw`. A self-calibrated one is `-exl3-SC-{bpw}bpw-H{n}`, or `-SCT-` for `sc_mode:trace`. `-V{n}`, `-M{n}`, `-NG{n}` and `-HQ{n}` are added only when that setting was pinned and took effect, so a plain name always means exllamav3's defaults.
-
-## Other commands
-
-| Command | |
-| --- | --- |
-| `/quants [model]` | Every EXL3 quant of a model on HF, ours and the community's. With no model, the bot's latest |
-| `/stop [job]` | Stop a job and terminate its pods. Admins stop any; a quanter stops their own |
-| `/queue`, `/history` | What is running or waiting, and what finished and what it cost |
-| `/health`, `/diag` | Uptime, live controllers, RunPod balance; `/diag` is admin-only and more verbose |
-| `/pause`, `/resume` | Admin. Paused, approvals are refused and quanter jobs wait for approval. Running jobs keep going |
-| `/catbench [model]` | Ask a model for a cute kitten twice, as SVG and as Python, and post what comes out |
-| `/config quanter-role` | Admin settings |
-
-## What a job does
-
-```
-/quant ─► approval ─► rent pod ─► download (pinned commit) ─► [SC: trace ─► probe ─► measure ─► optimize]
-                                                                        │
-                       cards + chart + collection ◄─ upload ◄─ KL ◄─ convert (per bpw)
-```
-
-Plain jobs get a pod per bitrate. SC jobs run every bitrate on one pod after a single calibration, and build a 6.0bpw donor first if the model has no quant of its own to trace through.
-
-Each published repo carries `blockquant.json` (the base model's commit, the exllamav3 version and commit, every setting) and, when KL was measured, `bq_quality.json`. The completion message links each repo at the commit it had once its card went up, which is the one to pin.
-
-## Which card, and what it costs
-
-`backend/gpu_table.json` holds each card's fallback price and its conversion speed against an RTX 3090, measured where the file says so and estimated from the architecture otherwise. The launcher sorts candidates by price over speed and tries each on community before secure, under a per-size price cap. A plain job also needs enough VRAM to load the unquantized model for its KL number, so a 27B goes to an 80-96 GB card, not the cheapest 24 GB one. When converting on the cheapest card and renting the big one only for KL saves at least `kl_split_min_saving` (a big MoE, mostly), the launcher does that instead: the quant goes up from the first pod, and a second, short one adds the KL number and the card. `BLOCKQUANT_KL_SPLIT=0` turns it off. MoE conversions take `moe_factor` times what their size says.
-
-The bot's quote runs the same selection against RunPod's live prices and stock. Every pod reports what it actually cost when it exits, and the completion message puts that next to the quote.
-
-From the logs: a Qwen3.8-27B converted in a 1905 s pod on an RTX PRO 6000 Blackwell ($1.16) and in 5748-6135 s on an A100 SXM ($2.54-2.71).
-
-## Measurement
-
-KL against the unquantized model, with [qbench](https://github.com/turboderp-org/exllamav3/tree/master/eval/qbench) vendored under `backend/src/blockquant/selfcal/eval/qbench/` so the numbers read against turboderp's and ezexl3's. Scored on the model's own sampled output when an SC trace exists, wiki2 at 10x2048 otherwise. The card says which, and the KL-vs-bpw chart is only drawn when every quant in the family was scored on the same one.
-
-Cards quote the median, not the mean: per qbench's own note, the mean is dominated by tokens the reference is itself unsure of. The full spread and the confidence buckets are in `bq_quality.json`.
-
-One model is resident at a time. The reference writes its logits to disk, then the quant runs against them.
-
-## Without Discord
+1. Copy `.env.example` to `.env` and set `BLOCKQUANT_API_TOKEN`, `BLOCKQUANT_ADMIN_TOKEN`, `BLOCKQUANT_SECRET_KEY`, `BOT_TOKEN`, `CLIENT_ID`, `GUILD_ID`, `ADMIN_IDS`, `HF_TOKEN`, and `HF_ORG`.
+2. Set `CADDY_DOMAIN` to your hostname (or keep `localhost` for local testing).
+3. Start the stack:
 
 ```bash
-# what the bot runs, one controller per pod
-backend/venv/bin/python backend/scripts/run_runpod_job.py \
-    --model Qwen/Qwen3-8B --variants 4.0 --hf-org yourorg --image docker.io/honkware69/blockquant:sha-<commit>
+docker compose up -d --build
 ```
 
-`run_runpod_job.py --help` has the rest, including `--sc`, `--sc-lite`, `--gpu`, `--max-price` and `--keep-pod` (leave the pod up after a failure, to rescue the output with `rescue_upload.py`).
+The Compose stack runs three services:
+- `api`: FastAPI control plane on an internal bridge network only, persisting SQLite WAL data in `blockquant-data:/data`.
+- `bot`: Thin Node 20 Discord adapter talking to `http://api:8000` over HTTP and SSE.
+- `caddy`: Reverse proxy on ports 80 and 443 forwarding `/api/*` (with SSE flushing) and `/auth/colab/*` to `api:8000`.
 
-## Image
+Enroll Google Colab accounts via the `bq colab add-account` CLI or the admin-protected `/auth/colab/start` OAuth route. See [docs/COLAB.md](docs/COLAB.md) for details.
 
-`docker/Dockerfile.runpod`, built by `.github/workflows/build-runpod-image.yml` on a tag or by hand. One image for every architecture in `backend/arch_support.json`.
+## Discord commands
 
-- exllamav3 is pinned to a commit (`EXLLAMAV3_REF`, 1.6.6 now). The self-calibration scripts in `backend/src/blockquant/selfcal/` are vendored from the same commit, and the vendor test fails if the two drift. Bump both behind a real run.
-- Python 3.12 and torch 2.8/cu128 on the CUDA runtime base image, with exllamav3 from turboderp's prebuilt wheel (sm 7.5-12.0, sha256 checked). fla's Triton kernels do not import on 3.11.
-- No nvcc in the image, so nothing compiles on a pod. B200/B300 have kernels in the wheel but are untested and never rented.
-- RunPod Community hosts do not pull from ghcr.io: a Community 3090 never started the ghcr image in 15 minutes, and the same image from Docker Hub was up in 118 s. Point `RUNPOD_IMAGE` at the Docker Hub copy (`docker.io/honkware69/blockquant:sha-<commit>`). Secure pulls either.
-- wikitext-2 is cached in the image so a pod cannot lose its KL number to an HF outage.
+### `/quant`
+
+Posts a request card in the channel with Approve, Deny, and Cancel buttons (or starts immediately for users holding the configured quanter role, unless `provider=auto` fell back to RunPod, which always requires explicit approval). Public cards never expose account balances or burn rates; private balance summaries go only to admin DMs and `/diag`.
+
+| Option | Required | Meaning |
+| --- | --- | --- |
+| `url` | yes | Hugging Face URL or `org/model` |
+| `bpw` | yes | Comma-separated bitrates (`3.0,4.0,5.0`) or presets `low`, `mid`, `high`, `ladder` (with autocomplete, max 12) |
+| `provider` | no | `auto` (Colab if eligible, else RunPod), `colab`, or `runpod` |
+| `prompt` | no | Smoke-test prompt run on each finished quant; SVG replies render as PNG |
+| `sc` | no | Self-calibrated conversion from a per-tensor recipe (requires `head_bits`) |
+| `sc_mode` | no | `full` (default) or `trace` (own-output trace + `-hq 2`, no measure) |
+| `head_bits` | no | Output head bits (`1-8` or `16`). Required when `sc` is enabled; default `6` otherwise |
+| `vision_bits` | no | Vision tower bits (`1-8` or `16` unquantized). Default depends on architecture |
+| `codebook` | no | `auto` (`mul1` dense, `mcg` MoE), `mul1`, `mcg`, `3inst` |
+| `subfolder` | no | Subdirectory for multi-format repos (e.g. `BF16`) |
+| `gpu_count` | no | GPU count (`1-4`; multi-GPU routes to RunPod) |
+| `mtp_bits` | no | MTP head bits (`1-8`, `1.5/2.5/3.5`, or `16`) |
+| `ngram_bits` | no | N-gram embedding table bits (`1-8`) |
+| `draft_model` | no | Optional drafter repo quantized beside the base model |
+| `hq` | no | Promote select layers N times (`0-4`) |
+
+Active jobs stream live SSE progress into a thread, including Colab bootstrapping, preemption, and checkpoint resume states, with a Stop button on both the request card and progress card.
+
+### Other commands
+
+| Command | Access | What it does |
+| --- | --- | --- |
+| `/catbench [model] [provider] [revision] [refresh] [contribute]` | everyone (`refresh`/`contribute` admin) | Look up or run the two-prompt CatBench benchmark on Colab or RunPod with live progress and a Stop button |
+| `/quants [model]` | everyone | List EXL3 quants of a model on Hugging Face, or recent org publishes |
+| `/queue` | everyone | Active and pending jobs with short IDs, provider labels, and thread/card links |
+| `/history [model] [user] [status]` | everyone | Finished jobs with optional filters, provider labels, costs, and links |
+| `/health` | everyone | Bot uptime, control plane status, queue counts, and provider availability (no balances) |
+| `/stop [job]` | admin, quanter (own quant), requester (own CatBench) | Stop an active job and terminate its instance (with job autocomplete) |
+| `/config show` | admin | Display live control plane settings and provider readiness |
+| `/config quanter-role [role]` | admin | Set or clear the role allowed to auto-start eligible jobs |
+| `/pause`, `/resume` | admin | Pause or resume new job submissions and approvals |
+| `/diag` | admin | Private diagnostics including Colab CU balances, RunPod USD balance/burn rate, and DB counts |
+
+## Operator CLI and local execution
+
+Use the `bq` CLI against the hosted control plane:
+
+```bash
+export BLOCKQUANT_API_URL=https://bq.example.com
+export BLOCKQUANT_API_TOKEN=...
+export BLOCKQUANT_ADMIN_TOKEN=...
+
+bq health
+bq quote Qwen/Qwen3-8B --variants 4.0 --provider auto
+bq jobs create Qwen/Qwen3-8B --variants 4.0 --provider auto --auto-start
+bq jobs events <job_id>
+bq colab list-accounts
+```
+
+To run the portable runner directly on a local CUDA machine without Discord or the control plane:
+
+```bash
+python -m blockquant --model Qwen/Qwen3-8B --variants 4.0 --hf-org Honkware --provider local
+```
 
 ## Layout
 
-```
-src/                          Discord bot: commands, quoting, job state (data/jobs.json)
-scripts/                      Python the bot shells out to: preflight, donor lookup, HF helpers
-backend/scripts/              run_runpod_job.py (one controller per pod), publish_quant.py, pod_watchdog.py (cron)
-backend/src/blockquant/
-  remote/quant.py             what runs on the pod
-  providers/runpod/           renting, SSH, health checks, prices
-  cards.py                    repo names and model cards
-  selfcal/                    vendored exllamav3 scripts, see VENDOR_MANIFEST.json
-backend/src/api/              FastAPI service entry point
-docker/                       the RunPod image
+```text
+src/                       Thin Node 20 Discord bot (HTTP + SSE client over FastAPI)
+backend/src/api/           FastAPI control plane, bearer auth, SSE event bus, JobExecutor
+backend/src/blockquant/    Core package: db, preflight, planner, orchestrator, cli, catbench_store
+backend/src/blockquant/providers/   ComputeBackend contract, ColabBackend + pool, RunPodBackend
+backend/src/blockquant/runner/      Portable runner (convert, selfcal, KL eval, checkpoints, catbench)
+backend/src/blockquant/selfcal/     Vendored self-calibration scripts (SHA-256 locked)
+docker/                    Pre-baked RunPod GPU image (Dockerfile.runpod)
+Dockerfile                 Multi-stage non-root Node 20 image for the thin Discord bot
+backend/Dockerfile         Multi-stage non-root Python 3.12 image for the control plane
+docker-compose.yml         Production topology: api (internal), bot, caddy
+Caddyfile                  TLS reverse proxy for /api/* (SSE) and /auth/colab/*
 ```
 
-## Known limits
+## Documentation
 
-- Self-calibration runs turboderp's scripts as shipped, but ezexl3 notes that MoE sensitivity measurement is still unvalidated, and most of the SC figures in the quote come from one 27B run.
-- A model whose unquantized weights do not fit one 96 GB card gets no KL number unless the job asks for more GPUs.
-- Card speeds not marked measured in `gpu_table.json` are estimates. A wrong one costs money, not quality.
+- [docs/COLAB.md](docs/COLAB.md): Google Colab OAuth pool, hardware gates, `uv` bootstrap, and checkpoint preemption resume
+- [docs/API.md](docs/API.md): Control plane endpoints, auth headers, SSE replay, and `bq` CLI
+- [docs/RUNPOD.md](docs/RUNPOD.md): RunPod backend, pricing table, SSH setup, and orphan pod watchdog
+- [docs/LOCAL.md](docs/LOCAL.md): Local development setup, tests, and local GPU runner
+- [docs/RECEIPTS.md](docs/RECEIPTS.md): Published provenance files and local job receipts
+- [CONTRIBUTING.md](CONTRIBUTING.md): Architecture notes, `ComputeBackend` contract, and test suite
