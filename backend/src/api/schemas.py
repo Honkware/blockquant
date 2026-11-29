@@ -1,14 +1,31 @@
 """Pydantic v2 request schemas for the FastAPI control plane."""
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from blockquant.catbench_store import norm_key
 from blockquant.models import CODEBOOKS, validate_hf_org, validate_model_id
 from blockquant.planner import MAX_VARIANTS, expand_variants
 
 _VALID_PROVIDERS = ("auto", "colab", "runpod")
+
+
+def _validate_donor_bpw(value: str | None) -> str | None:
+    if value is None:
+        return None
+    clean = str(value).strip()
+    if not clean:
+        return None
+    try:
+        parsed = float(clean)
+    except ValueError as exc:
+        raise ValueError(f"donor_bpw must be a number between 1.0 and 8.0, got {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 1.0 or parsed > 8.0:
+        raise ValueError(f"donor_bpw must be between 1.0 and 8.0, got {value!r}")
+    return clean
 
 
 def _validate_bit_setting(value: int | None, field_name: str) -> int | None:
@@ -67,6 +84,11 @@ class QuoteRequest(BaseModel):
     check_existing: bool | None = None
     needs_donor: bool = False
     donor_bpw: str | None = None
+    max_price_per_hour: float | None = Field(default=None, gt=0.0, le=50.0)
+    max_price: float | None = Field(default=None, gt=0.0, le=50.0)
+
+    def resolved_max_price(self) -> float | None:
+        return self.max_price_per_hour if self.max_price_per_hour is not None else self.max_price
 
     @field_validator("model_id")
     @classmethod
@@ -77,6 +99,11 @@ class QuoteRequest(BaseModel):
     @classmethod
     def _v_org(cls, value: str) -> str:
         return validate_hf_org(value)
+
+    @field_validator("donor_bpw")
+    @classmethod
+    def _v_donor_bpw(cls, value: str | None) -> str | None:
+        return _validate_donor_bpw(value)
 
     @field_validator("head_bits")
     @classmethod
@@ -125,6 +152,8 @@ class CreateJobRequest(BaseModel):
     donor_bpw: str | None = None
     gpu_count: int = Field(default=1, ge=1, le=8)
     min_vram: int = Field(default=24, ge=8, le=192)
+    max_price_per_hour: float | None = Field(default=None, gt=0.0, le=50.0)
+    max_price: float | None = Field(default=None, gt=0.0, le=50.0)
     size_gb: float = Field(default=0.0, ge=0.0)
     params_b: float | None = Field(default=None, ge=0.0)
     is_moe: bool = False
@@ -138,6 +167,9 @@ class CreateJobRequest(BaseModel):
     quote: dict[str, Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    def resolved_max_price(self) -> float | None:
+        return self.max_price_per_hour if self.max_price_per_hour is not None else self.max_price
+
     @field_validator("model_id")
     @classmethod
     def _v_model(cls, value: str) -> str:
@@ -147,6 +179,11 @@ class CreateJobRequest(BaseModel):
     @classmethod
     def _v_org(cls, value: str) -> str:
         return validate_hf_org(value)
+
+    @field_validator("donor_bpw")
+    @classmethod
+    def _v_donor_bpw(cls, value: str | None) -> str | None:
+        return _validate_donor_bpw(value)
 
     @field_validator("requester_id")
     @classmethod
@@ -323,5 +360,15 @@ class StoreCatBenchRequest(BaseModel):
     python_png_b64: str | None = None
     display_name: str = ""
     dry_run: bool = False
+
+    @field_validator("display_name")
+    @classmethod
+    def _v_display_name(cls, value: str | None) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        # Validate that display_name yields a path-safe manifest key.
+        norm_key(raw)
+        return raw
 
 

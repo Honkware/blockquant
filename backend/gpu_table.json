@@ -1,5 +1,5 @@
 {
-  "_about": "RunPod cards as the launcher sees them: the secure rate it falls back to when a live lookup fails (high, so the cap fails safe), and conversion speed against an RTX 3090. Read by backend/scripts/run_runpod_job.py to rank candidates and by src/services/gpuQuote.js to quote a job, so the two pick the same card. Speeds are measured where 'measured' says so; the rest are placed by architecture beside the nearest measured card.",
+  "_about": "RunPod cards as the launcher sees them: the secure rate it falls back to when a live lookup fails (high, so the cap fails safe), and conversion speed against an RTX 3090. Read by backend/scripts/run_runpod_job.py to rank candidates and by blockquant.planner to quote a job, so the two pick the same card. Speeds are measured where 'measured' says so; the rest are placed by architecture beside the nearest measured card.",
   "base_min_per_gb": 1.89,
   "base_note": "RTX 3090: Qwen3-8B 4.0, 31.0 min converting 16.4 GB",
   "gpu_scaling": 0.79,

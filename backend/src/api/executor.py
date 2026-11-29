@@ -143,6 +143,9 @@ class JobExecutor:
     def _default_runner_factory(**kwargs) -> RemoteJobRunner:
         return RemoteJobRunner(**kwargs)
 
+    def reconcile_orphaned_jobs(self) -> dict[str, Any]:
+        return self._db.reconcile_orphaned_jobs()
+
     def emit_and_persist(
         self,
         job_id: str,
@@ -456,16 +459,26 @@ class JobExecutor:
                 return
 
             if cancel_ev.is_set():
+                self._finalize_cancelled_attempt(job_id, None, end_ts=time.time())
                 return
 
             now = time.time()
-            ok, _ = self._db.transition_job_status(job_id, {"queued"}, "running", started_at=now)
+            ok, _, ev_run = self._db.transition_job_status_with_event(
+                job_id,
+                ("queued",),
+                "running",
+                event_kind="status",
+                event_payload={"status": "running", "provider": provider_name},
+                stage="init",
+                started_at=now,
+            )
             if not ok:
                 return
+            if ev_run is not None:
+                self._bus.publish_threadsafe(job_id, ev_run)
             if cancel_ev.is_set():
                 self._finalize_cancelled_attempt(job_id, None, end_ts=time.time())
                 return
-            self.emit_and_persist(job_id, "status", {"status": "running", "provider": provider_name}, stage="init")
 
             quote = job.get("quote") or {}
             cfg = job.get("config") or {}
@@ -492,7 +505,10 @@ class JobExecutor:
 
             while True:
                 cur_job = self._db.get_job(job_id)
-                if cancel_ev.is_set() or (cur_job is not None and cur_job["status"] in TERMINAL_JOB_STATUSES):
+                if cancel_ev.is_set():
+                    self._finalize_cancelled_attempt(job_id, None, end_ts=time.time())
+                    return
+                if cur_job is not None and cur_job["status"] in TERMINAL_JOB_STATUSES:
                     return
 
                 self._renew_job_leases(job)
@@ -667,7 +683,10 @@ class JobExecutor:
                     )
 
                     cur_after = self._db.get_job(job_id)
-                    if cancel_ev.is_set() or (cur_after is not None and cur_after["status"] in TERMINAL_JOB_STATUSES):
+                    if cancel_ev.is_set():
+                        self._finalize_cancelled_attempt(job_id, None, end_ts=time.time())
+                        return
+                    if cur_after is not None and cur_after["status"] in TERMINAL_JOB_STATUSES:
                         return
 
                     if acct_id:
@@ -745,6 +764,7 @@ class JobExecutor:
                     )
                     if self._preemption_backoff_s > 0:
                         if cancel_ev.wait(self._preemption_backoff_s):
+                            self._finalize_cancelled_attempt(job_id, None, end_ts=time.time())
                             return
                     continue
                 except QuotaExhaustedError as exc:

@@ -29,7 +29,7 @@ from blockquant.preflight import DEFAULT_CATBENCH_MAX_GB, preflight_catbench
 from blockquant.providers.base import ComputeSpec
 from blockquant.providers.runpod.backend import RunPodBackend
 
-load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env", override=True)
+load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env", override=False)
 
 
 def _print_event(evt: dict) -> None:

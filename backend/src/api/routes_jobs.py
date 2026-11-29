@@ -7,6 +7,7 @@ import json
 import os
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -173,6 +174,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
     kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
     kl_split = settings.get("kl_split", True) if payload.kl_split is None else payload.kl_split
 
+    max_price = payload.resolved_max_price()
     qfn = request.app.state.quote_fn or quote_job
     result = qfn(
         model_id=payload.model_id,
@@ -195,6 +197,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
         variants_to_run=variants_to_run,
         already_uploaded=already_uploaded,
         vocab_size=vocab_size,
+        max_price_per_hour=max_price,
     )
     out = dict(result)
     out["conflicts"] = conflicts
@@ -217,6 +220,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             ack_runpod_spend=payload.ack_runpod_spend,
             max_gb=DEFAULT_CATBENCH_MAX_GB,
             min_vram=payload.min_vram if "min_vram" in payload.model_fields_set else None,
+            max_price=payload.resolved_max_price(),
             size_gb=_safe_positive_float(payload.size_gb) or None,
             metadata=dict(payload.metadata),
         )
@@ -279,6 +283,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     )
     eff_donor_bpw = donor_bpw if eff_needs_donor else None
 
+    max_price = payload.resolved_max_price()
     gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
     qfn = request.app.state.quote_fn or quote_job
     kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
@@ -302,6 +307,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
         colab_eligibility_fn=request.app.state.colab_eligibility_fn,
         already_uploaded=list(payload.already_uploaded),
         vocab_size=vocab_size,
+        max_price_per_hour=max_price,
     )
 
     if payload.provider == "colab":
@@ -374,6 +380,7 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "donor_bpw": eff_donor_bpw,
             "gpu_count": payload.gpu_count,
             "min_vram": payload.min_vram,
+            "max_price": max_price,
             "min_ram_gb": quote.get("min_ram_gb"),
             "size_gb": size_gb,
             "params_b": params_b,
@@ -942,6 +949,26 @@ def retry_job(
     return new_job
 
 
+def _iter_db_events(
+    db: Any,
+    job_id: str,
+    after_id: int,
+    *,
+    page_size: int = 500,
+) -> Iterator[dict[str, Any]]:
+    cursor = max(0, int(after_id))
+    step = max(1, int(page_size))
+    while True:
+        batch = db.list_events(job_id, after_id=cursor, limit=step)
+        if not batch:
+            return
+        for ev in batch:
+            yield ev
+        cursor = int(batch[-1]["id"])
+        if len(batch) < step:
+            return
+
+
 async def _stream_job_events(job_id: str, request: Request, after_id: int) -> StreamingResponse:
     db = request.app.state.db
     bus = request.app.state.event_bus
@@ -955,15 +982,14 @@ async def _stream_job_events(job_id: str, request: Request, after_id: int) -> St
         # Subscribe BEFORE replaying DB history so no live event is missed across the handoff.
         with bus.subscribe(job_id) as queue:
             last_sent = after_id
-            history = db.list_events(job_id, after_id=after_id)
-            for ev in history:
+            for ev in _iter_db_events(db, job_id, after_id):
                 if ev["id"] > last_sent:
                     last_sent = ev["id"]
                     yield _format_sse(ev)
 
             current = db.get_job(job_id)
             if current is None or current["status"] in TERMINAL_JOB_STATUSES:
-                for tail_ev in db.list_events(job_id, after_id=last_sent):
+                for tail_ev in _iter_db_events(db, job_id, last_sent):
                     if tail_ev["id"] > last_sent:
                         last_sent = tail_ev["id"]
                         yield _format_sse(tail_ev)
@@ -978,7 +1004,7 @@ async def _stream_job_events(job_id: str, request: Request, after_id: int) -> St
                     current = db.get_job(job_id)
                     if current is None or current["status"] in TERMINAL_JOB_STATUSES:
                         # Drain any final persisted events before closing.
-                        for tail_ev in db.list_events(job_id, after_id=last_sent):
+                        for tail_ev in _iter_db_events(db, job_id, last_sent):
                             if tail_ev["id"] > last_sent:
                                 last_sent = tail_ev["id"]
                                 yield _format_sse(tail_ev)

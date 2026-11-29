@@ -139,6 +139,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        executor.reconcile_orphaned_jobs()
         try:
             yield
         finally:

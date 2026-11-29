@@ -247,7 +247,7 @@ def main():
                     help="Hand-curated card heading; auto-derived from the name when omitted.")
     args = ap.parse_args()
 
-    load_dotenv(REPO_ROOT / ".env", override=True)
+    load_dotenv(REPO_ROOT / ".env", override=False)
     token = os.environ.get("HF_TOKEN", "")
     if not token:
         print("ERROR: HF_TOKEN missing"); sys.exit(1)
