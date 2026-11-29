@@ -1,10 +1,9 @@
 """Render the polished EXL3 model card used for every published quant.
 
-Single source of truth for the card. The local pipeline (``stages.report``)
-imports it directly; the RunPod path ships this file to the pod next to
-``remote/quant.py``. It depends only on the stdlib plus ``huggingface_hub``
-(present in both environments) and deliberately avoids importing the rest of
-``blockquant`` so it can run standalone on a pod.
+Single source of truth for the card. Both local and remote runners
+(``blockquant.runner``) import it directly. It depends only on the stdlib
+plus ``huggingface_hub`` and deliberately avoids importing the rest of
+``blockquant`` so it can run standalone on a remote worker.
 """
 from __future__ import annotations
 

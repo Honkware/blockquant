@@ -772,3 +772,179 @@ def test_provision_filters_gpus_below_min_vram_gb(tmp_path):
     assert post_payloads == []
 
 
+def test_endpoint_url_overrides_from_kwargs_and_env(monkeypatch, tmp_path):
+    key = _make_ssh_key(tmp_path)
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url)))
+        if str(request.url).endswith("/graphql"):
+            return httpx.Response(200, json={"data": {"myself": {"clientBalance": 42.5, "currentSpendPerHr": 1.2}}})
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "pod-custom", "costPerHr": 0.59, "gpuTypeId": "NVIDIA A40"})
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"deleted": True})
+        return httpx.Response(404)
+
+    monkeypatch.setenv("RUNPOD_API_BASE_URL", "http://127.0.0.1:9911/")
+    monkeypatch.delenv("RUNPOD_REST_URL", raising=False)
+    monkeypatch.delenv("RUNPOD_GRAPHQL_URL", raising=False)
+    b_base = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    assert b_base.rest_url == "http://127.0.0.1:9911/v1"
+    assert b_base.graphql_url == "http://127.0.0.1:9911/graphql"
+    qs = b_base.quota_status()
+    assert qs.balance == 42.5
+    assert ("POST", "http://127.0.0.1:9911/graphql") in seen
+
+    monkeypatch.setenv("RUNPOD_REST_URL", "http://127.0.0.1:9922/custom-v1/")
+    monkeypatch.setenv("RUNPOD_GRAPHQL_URL", "http://127.0.0.1:9922/custom-gql/")
+    b_env = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    assert b_env.rest_url == "http://127.0.0.1:9922/custom-v1"
+    assert b_env.graphql_url == "http://127.0.0.1:9922/custom-gql"
+
+    seen.clear()
+    b_kw = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        rest_url="http://127.0.0.1:9933/v1/",
+        graphql_url="http://127.0.0.1:9933/graphql/",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    h = b_kw.provision(
+        ComputeSpec(job_id="j1", run_id="r1", gpu_type="NVIDIA A40", gpu_count=1, cloud_type="COMMUNITY")
+    )
+    assert b_kw.terminate(h, verify=False) is True
+    assert ("POST", "http://127.0.0.1:9933/v1/pods") in seen
+    assert ("DELETE", "http://127.0.0.1:9933/v1/pods/pod-custom") in seen
+
+
+def test_provision_without_default_ssh_key_omits_public_key_but_explicit_missing_fails(monkeypatch, tmp_path):
+    missing_default = tmp_path / "missing_default_id_rsa"
+    monkeypatch.setattr(RunPodBackend, "DEFAULT_SSH_KEY", missing_default)
+    monkeypatch.delenv("RUNPOD_SSH_KEY_PATH", raising=False)
+    post_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/graphql"):
+            return httpx.Response(200, json={"data": {"gpuTypes": []}})
+        body = json.loads(request.content.decode("utf-8"))
+        post_payloads.append(body)
+        return httpx.Response(201, json={"id": "pod-nokey", "costPerHr": 0.44, "gpuTypeId": "NVIDIA A40"})
+
+    b_default = RunPodBackend(
+        api_key="rpa_test",
+        rest_url="http://127.0.0.1:9944/v1",
+        graphql_url="http://127.0.0.1:9944/graphql",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    h = b_default.provision(
+        ComputeSpec(job_id="j1", run_id="r1", gpu_type="NVIDIA A40", gpu_count=1, cloud_type="COMMUNITY")
+    )
+    assert h.instance_id == "pod-nokey"
+    assert "PUBLIC_KEY" not in post_payloads[0]["env"]
+
+    b_explicit = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=tmp_path / "explicit_missing_key",
+        rest_url="http://127.0.0.1:9944/v1",
+        graphql_url="http://127.0.0.1:9944/graphql",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        _sleep=lambda _: None,
+    )
+    with pytest.raises(BackendError, match="SSH private key not found"):
+        b_explicit.provision(
+            ComputeSpec(job_id="j2", run_id="r2", gpu_type="NVIDIA A40", gpu_count=1, cloud_type="COMMUNITY")
+        )
+
+
+def test_terminate_does_not_block_on_ssh_connect_retry_and_aborts_wait(tmp_path):
+    import threading
+    import time
+
+    key = _make_ssh_key(tmp_path)
+    delete_requests: list[str] = []
+    first_connect_failed = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            delete_requests.append(str(request.url))
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "GET":
+            if delete_requests:
+                return httpx.Response(404)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "pod-race",
+                    "desiredStatus": "RUNNING",
+                    "publicIp": "203.0.113.5",
+                    "portMappings": {"22": 2222},
+                },
+            )
+        return httpx.Response(404)
+
+    class _FailingSSHClient:
+        def set_missing_host_key_policy(self, _policy):
+            pass
+
+        def connect(self, **_kwargs):
+            first_connect_failed.set()
+            raise OSError("Connection refused")
+
+        def close(self):
+            pass
+
+    b = RunPodBackend(
+        api_key="rpa_test",
+        ssh_key_path=key,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    b._paramiko = types.SimpleNamespace(
+        SSHClient=_FailingSSHClient,
+        AutoAddPolicy=lambda: object(),
+        SSHException=RuntimeError,
+    )
+    h = InstanceHandle(
+        backend="runpod",
+        instance_id="pod-race",
+        gpu_type="NVIDIA A40",
+        metadata={"ssh_host": "203.0.113.5", "ssh_port": 2222},
+    )
+
+    worker_error: list[BaseException] = []
+
+    def _worker():
+        try:
+            b._acquire_ssh_client(h, connect_retries=5)
+        except BaseException as exc:
+            worker_error.append(exc)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    assert first_connect_failed.wait(timeout=2.0)
+
+    t0 = time.monotonic()
+    ok = b.terminate(h, verify=True, poll_interval_s=0.05)
+    term_elapsed = time.monotonic() - t0
+    assert ok is True
+    assert term_elapsed < 1.0, f"terminate() blocked for {term_elapsed:.2f}s"
+    assert delete_requests == ["https://rest.runpod.io/v1/pods/pod-race"]
+
+    t.join(timeout=1.0)
+    assert not t.is_alive(), "SSH connect retry thread did not wake and abort on terminate()"
+    assert len(worker_error) == 1
+    assert isinstance(worker_error[0], BackendError)
+    assert "terminated" in str(worker_error[0]).lower()
+

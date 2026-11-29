@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -51,9 +51,15 @@ before=$(oom_count); before=${before:-0}
 rc=$?
 after=$(oom_count); after=${after:-0}
 delta=$((after - before))
-echo "[exit] code=$rc oom_kills=$delta mem_limit=$(mem_limit)"
+printf '\n[exit] code=%s oom_kills=%s mem_limit=%s\n' "$rc" "$delta" "$(mem_limit)"
 exit $rc
 """
+
+
+WORKLOAD_ENTRYPOINTS: dict[str, str] = {
+    "quant": "blockquant.runner.cli",
+    "catbench": "blockquant.runner.catbench",
+}
 
 
 @dataclass
@@ -71,9 +77,15 @@ class JobRunSpec:
     lease_renew_interval_s: float = 30.0
     ready_timeout_s: int = 600
     extra_env: dict[str, str] = field(default_factory=dict)
-    entrypoint_module: str = "blockquant.runner.cli"
+    entrypoint_module: str | None = None
     stage_runner: bool = True
     wrap_with_oom_runner: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.entrypoint_module:
+            self.entrypoint_module = WORKLOAD_ENTRYPOINTS.get(
+                self.workload, "blockquant.runner.cli"
+            )
 
 
 @dataclass
@@ -127,18 +139,39 @@ def build_runner_bundle() -> bytes:
     return buf.getvalue()
 
 
-def _diagnose_failure(log_lines: list[str]) -> str:
+_EXIT_SENTINEL_RE = re.compile(r"^\[exit\]\s+code=(-?\d+)\s+oom_kills=(\d+)(?:\s|$)")
+
+
+def _format_exit_failure(code: int, kills: int) -> str | None:
+    if kills > 0:
+        return f"Remote process OOM-killed (exit {code}, oom_kills={kills})"
+    if code == 139:
+        return "Remote process segfaulted (exit 139)"
+    if code != 0:
+        return f"Remote process exited with code {code}"
+    return None
+
+
+def _diagnose_failure(
+    log_lines: list[str],
+    *,
+    exit_code: int | None = None,
+    oom_kills: int = 0,
+) -> str:
     """Extract a concise failure reason from the tail of the remote log."""
+    if exit_code is not None:
+        msg = _format_exit_failure(exit_code, oom_kills)
+        if msg:
+            return msg
+    else:
+        for line in reversed(log_lines):
+            m = _EXIT_SENTINEL_RE.search(line)
+            if m:
+                msg = _format_exit_failure(int(m.group(1)), int(m.group(2)))
+                if msg:
+                    return msg
+                break
     text = "\n".join(log_lines)
-    oom = re.search(r"\[exit\] code=(\d+) oom_kills=(\d+)", text)
-    if oom:
-        code, kills = int(oom.group(1)), int(oom.group(2))
-        if kills > 0:
-            return f"Remote process OOM-killed (exit {code}, oom_kills={kills})"
-        if code == 139:
-            return "Remote process segfaulted (exit 139)"
-        if code != 0:
-            return f"Remote process exited with code {code}"
     if "cuda out of memory" in text.lower() or "outofmemoryerror" in text.lower():
         return "CUDA out of memory during remote run"
     for line in reversed(log_lines):
@@ -158,6 +191,7 @@ class RemoteJobRunner:
     def __init__(
         self,
         *,
+        backend: ComputeBackend | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_handle: Callable[[InstanceHandle], None] | None = None,
         on_lease_renew: Callable[[], None] | None = None,
@@ -167,6 +201,7 @@ class RemoteJobRunner:
         _wall: Callable[[], float] = time.time,
         _sleep: Callable[[float], None] | None = None,
     ) -> None:
+        self._backend = backend
         self._on_event = on_event
         self._on_handle = on_handle
         self._on_lease_renew = on_lease_renew
@@ -210,7 +245,41 @@ class RemoteJobRunner:
         ev.update(extra)
         return ev
 
-    def run(self, backend: ComputeBackend, spec: JobRunSpec) -> RunOutcome:
+    def run(
+        self,
+        backend: ComputeBackend | None = None,
+        spec: JobRunSpec | ComputeSpec | None = None,
+        *,
+        job_config: dict[str, Any] | None = None,
+        poll_interval_s: float | None = None,
+        heartbeat_interval_s: float | None = None,
+    ) -> RunOutcome:
+        resolved_backend = backend if backend is not None else self._backend
+        if resolved_backend is None:
+            raise TypeError("backend must be provided to RemoteJobRunner.__init__ or run()")
+        if spec is None:
+            raise TypeError("spec is required")
+        if isinstance(spec, ComputeSpec):
+            cfg = dict(job_config or {})
+            workload = str(cfg.get("kind") or cfg.get("workload") or "quant")
+            spec = JobRunSpec(
+                job_id=spec.job_id,
+                run_id=spec.run_id,
+                workload=workload,
+                compute=spec,
+                runner_config=cfg,
+                poll_interval_s=poll_interval_s if poll_interval_s is not None else 10.0,
+                heartbeat_interval_s=heartbeat_interval_s if heartbeat_interval_s is not None else 60.0,
+            )
+        elif poll_interval_s is not None or heartbeat_interval_s is not None:
+            updates: dict[str, Any] = {}
+            if poll_interval_s is not None:
+                updates["poll_interval_s"] = poll_interval_s
+            if heartbeat_interval_s is not None:
+                updates["heartbeat_interval_s"] = heartbeat_interval_s
+            spec = replace(spec, **updates)
+        backend = resolved_backend
+
         if self._cancelled():
             self._emit(self._lifecycle_event("cancelled", "Cancelled before provisioning"))
             return RunOutcome(status="cancelled")
@@ -285,15 +354,17 @@ class RemoteJobRunner:
                 pythonpath = "/opt/blockquant"
 
             # Keep secrets inside the 0600 JSON config only, never in spawn_detached env or argv.
+            # CatBench executes untrusted model-written Python, so never inject RunPod API keys into it.
             payload_cfg = dict(spec.runner_config)
             payload_cfg.setdefault("job_id", spec.job_id)
-            if backend.name == "runpod" and not spec.keep_instance:
+            if backend.name == "runpod" and not spec.keep_instance and spec.workload != "catbench":
                 payload_cfg.setdefault("pod_id", handle.instance_id)
                 if getattr(backend, "api_key", None):
                     payload_cfg.setdefault("runpod_api_key", backend.api_key)
             else:
                 payload_cfg.pop("pod_id", None)
                 payload_cfg.pop("runpod_api_key", None)
+                payload_cfg.pop("backstop_seconds", None)
             if spec.keep_instance:
                 payload_cfg["keep_pod"] = True
 
@@ -305,7 +376,10 @@ class RemoteJobRunner:
             )
 
             remote_py = str(handle.metadata.get("remote_python") or "python")
-            inner_cmd = f"{shlex.quote(remote_py)} -X faulthandler -m {shlex.quote(spec.entrypoint_module)}"
+            entry_mod = spec.entrypoint_module or WORKLOAD_ENTRYPOINTS.get(
+                spec.workload, "blockquant.runner.cli"
+            )
+            inner_cmd = f"{shlex.quote(remote_py)} -X faulthandler -m {shlex.quote(entry_mod)}"
             if spec.wrap_with_oom_runner:
                 backend.upload_bytes(
                     handle,
@@ -328,6 +402,8 @@ class RemoteJobRunner:
             }
             for k, v in spec.extra_env.items():
                 run_env[str(k)] = str(v)
+            if spec.workload == "catbench":
+                run_env.pop("RUNPOD_API_KEY", None)
 
             pid = backend.spawn_detached(
                 handle,
@@ -348,12 +424,16 @@ class RemoteJobRunner:
             events_offset = 0
             events_partial = ""
             log_offset = 0
+            log_partial = ""
             t_start = self._now()
             last_activity = t_start
             last_heartbeat = t_start
             last_lease = t_start
             terminal_success_seen = False
             terminal_error_msg: str | None = None
+            wrapper_exit_seen = False
+            wrapper_exit_code: int | None = None
+            wrapper_oom_kills = 0
             consecutive_stopped = 0
 
             def _record_terminal(evt: dict[str, Any]) -> None:
@@ -370,11 +450,14 @@ class RemoteJobRunner:
                 try:
                     chunk = backend.tail_log(handle, events_path, offset_bytes=events_offset)
                 except Exception:
-                    return
-                if chunk.next_offset > events_offset or chunk.text:
-                    events_offset = chunk.next_offset
-                    last_activity = self._now()
-                buf = events_partial + chunk.text
+                    chunk = None
+                text = ""
+                if chunk is not None:
+                    if chunk.next_offset > events_offset or chunk.text:
+                        events_offset = chunk.next_offset
+                        last_activity = self._now()
+                    text = chunk.text
+                buf = events_partial + text
                 if buf:
                     # Split strictly on LF so RFC-8259 JSON strings containing U+2028/U+2029 stay intact.
                     parts = buf.split("\n")
@@ -405,20 +488,42 @@ class RemoteJobRunner:
                     except json.JSONDecodeError:
                         pass
 
-            def _drain_raw_log() -> None:
-                nonlocal log_offset, last_activity, terminal_success_seen
+            def _process_raw_log_line(raw_line: str) -> None:
+                nonlocal terminal_success_seen
+                nonlocal wrapper_exit_seen, wrapper_exit_code, wrapper_oom_kills
+                line = raw_line.rstrip("\r")
+                recent_logs.append(line)
+                if "[done]" in line:
+                    terminal_success_seen = True
+                m = _EXIT_SENTINEL_RE.search(line)
+                if m:
+                    wrapper_exit_seen = True
+                    wrapper_exit_code = int(m.group(1))
+                    wrapper_oom_kills = int(m.group(2))
+
+            def _drain_raw_log(*, flush_partial: bool = False) -> None:
+                nonlocal log_offset, log_partial, last_activity
                 try:
                     chunk = backend.tail_log(handle, log_path, offset_bytes=log_offset)
                 except Exception:
-                    return
-                if chunk.next_offset > log_offset or chunk.text:
-                    log_offset = chunk.next_offset
-                    last_activity = self._now()
-                if chunk.text:
-                    for line in chunk.text.splitlines():
-                        recent_logs.append(line)
-                        if "[done]" in line:
-                            terminal_success_seen = True
+                    chunk = None
+                text = ""
+                if chunk is not None:
+                    if chunk.next_offset > log_offset or chunk.text:
+                        log_offset = chunk.next_offset
+                        last_activity = self._now()
+                    text = chunk.text
+                buf = log_partial + text
+                if buf:
+                    parts = buf.split("\n")
+                    for raw_line in parts[:-1]:
+                        _process_raw_log_line(raw_line)
+                    log_partial = parts[-1]
+                if flush_partial and log_partial:
+                    tail = log_partial
+                    log_partial = ""
+                    if tail.rstrip("\r"):
+                        _process_raw_log_line(tail)
 
             def _process_alive() -> bool:
                 if pid is not None:
@@ -460,6 +565,11 @@ class RemoteJobRunner:
                     last_heartbeat = now
 
                 if not backend.is_alive(handle):
+                    if self._cancelled():
+                        self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                        return self._finalize_outcome(
+                            "cancelled", handle, t_provisioned, events_seen, recent_logs
+                        )
                     if terminal_success_seen or terminal_error_msg is not None:
                         break
                     self._emit(
@@ -483,7 +593,7 @@ class RemoteJobRunner:
                     consecutive_stopped = 0
                 else:
                     consecutive_stopped += 1
-                    if consecutive_stopped >= 2:
+                    if wrapper_exit_seen or consecutive_stopped >= 2:
                         break
 
                 if (now - t_start) > spec.max_runtime_s:
@@ -512,7 +622,7 @@ class RemoteJobRunner:
             alive_at_end = backend.is_alive(handle)
             if alive_at_end:
                 _drain_events(flush_partial=True)
-                _drain_raw_log()
+                _drain_raw_log(flush_partial=True)
 
             result_obj: dict[str, Any] | None = None
             if alive_at_end:
@@ -548,6 +658,11 @@ class RemoteJobRunner:
                 )
 
             if not alive_at_end:
+                if self._cancelled():
+                    self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                    return self._finalize_outcome(
+                        "cancelled", handle, t_provisioned, events_seen, recent_logs
+                    )
                 if terminal_error_msg is not None:
                     return self._finalize_outcome(
                         "failed",
@@ -565,10 +680,24 @@ class RemoteJobRunner:
                         events_seen,
                         recent_logs,
                     )
+                self._emit(
+                    self._lifecycle_event(
+                        "preempted",
+                        f"Instance {handle.instance_id} terminated without result file",
+                        instance_id=handle.instance_id,
+                        last_offset=events_offset,
+                    )
+                )
                 raise PreemptedRun(
                     f"Instance {handle.instance_id} terminated without result file",
                     handle=handle,
                     last_offset=events_offset,
+                )
+
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                return self._finalize_outcome(
+                    "cancelled", handle, t_provisioned, events_seen, recent_logs
                 )
 
             return self._finalize_outcome(
@@ -577,8 +706,29 @@ class RemoteJobRunner:
                 t_provisioned,
                 events_seen,
                 recent_logs,
-                error=terminal_error_msg or _diagnose_failure(list(recent_logs)),
+                error=terminal_error_msg
+                or _diagnose_failure(
+                    list(recent_logs),
+                    exit_code=wrapper_exit_code,
+                    oom_kills=wrapper_oom_kills,
+                ),
             )
+        except PreemptedRun as exc:
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                return self._finalize_outcome(
+                    "cancelled", handle, t_provisioned, events_seen, recent_logs
+                )
+            if handle is not None and exc.handle is None:
+                exc.handle = handle
+            raise
+        except Exception:
+            if self._cancelled():
+                self._emit(self._lifecycle_event("cancelled", "Run cancelled by caller"))
+                return self._finalize_outcome(
+                    "cancelled", handle, t_provisioned, events_seen, recent_logs
+                )
+            raise
         finally:
             if handle is not None:
                 wall_s = max(0.0, self._now() - t_provisioned)

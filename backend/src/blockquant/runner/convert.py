@@ -7,6 +7,7 @@ import shutil
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from blockquant.runner.config import emit_event
@@ -34,6 +35,7 @@ def build_convert_argv(
     sc_cal: Path | None = None,
     sc_cal_rows: int = 250,
     sc_cal_cols: int = 2048,
+    resume: bool = False,
 ) -> list[str]:
     """Construct the argv list for exllamav3.conversion.convert_model."""
     argv = [
@@ -50,6 +52,8 @@ def build_convert_argv(
         codebook,
         "--parallel_mode",
     ]
+    if resume:
+        argv.append("-r")
     if sc_recipe is not None:
         argv += [
             "-rcp",
@@ -153,30 +157,65 @@ def run_convert_variant(
     prepare,
     exl_main,
     events_path: Path | None = None,
+    work_dir: Path | None = None,
+    resume: bool = False,
+    on_checkpoint: Callable[[int], None] | None = None,
+    checkpoint_layer_interval: int = 4,
+    checkpoint_interval_s: float = 120.0,
+    progress_poll_s: float = 15.0,
 ) -> float:
     """Run exllamav3 conversion for one variant and return elapsed seconds."""
     print(f"[quantize] {variant} bpw ...", flush=True)
     emit_event("stage_start", "quantize", variant=variant, pct=0, msg="starting", events_path=events_path)
     t_quant = time.time()
-    old_argv = sys.argv
-    sys.argv = argv
-    try:
-        args = parser.parse_args()
-    finally:
-        sys.argv = old_argv
 
-    in_args, job_state, ok, err = prepare(args)
+    def _parse_and_prepare(cur_argv: list[str]):
+        old_argv = sys.argv
+        sys.argv = cur_argv
+        try:
+            parsed = parser.parse_args()
+        finally:
+            sys.argv = old_argv
+        return prepare(parsed)
+
+    try:
+        in_args, job_state, ok, err = _parse_and_prepare(argv)
+    except Exception as exc:
+        in_args, job_state, ok, err = None, None, False, f"{type(exc).__name__}: {exc}"
+
+    if not ok and resume:
+        print(
+            f"[checkpoint] resume prepare failed ({err}); clearing {work_dir} and restarting fresh",
+            flush=True,
+        )
+        emit_event(
+            "checkpoint_corrupt",
+            "quantize",
+            variant=variant,
+            msg=f"resume prepare failed: {err}",
+            events_path=events_path,
+        )
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        fresh_argv = [a for a in argv if a not in ("-r", "--resume")]
+        in_args, job_state, ok, err = _parse_and_prepare(fresh_argv)
+
     if not ok:
         raise RuntimeError(f"prepare failed: {err}")
 
     total_layers = _model_total_layers(model_dir)
     lstate = {"layer": 0}
     q_done = threading.Event()
+    layer_step = max(1, int(checkpoint_layer_interval))
+    time_step = max(0.0, float(checkpoint_interval_s))
+    poll_s = max(0.01, float(progress_poll_s))
 
     def _quant_progress():
         last = -1
         t_first = None
-        while not q_done.wait(15):
+        last_ckpt_layer = 0
+        last_ckpt_t = time.monotonic()
+        while not q_done.wait(poll_s):
             n = lstate["layer"]
             if not total_layers or n == 0:
                 print(f"[progress] quantize {variant} 0% (preparing)", flush=True)
@@ -219,6 +258,15 @@ def run_convert_variant(
                 events_path=events_path,
             )
             last = n
+            if on_checkpoint is not None and n > last_ckpt_layer:
+                now_m = time.monotonic()
+                if (n - last_ckpt_layer) >= layer_step or (now_m - last_ckpt_t) >= time_step:
+                    try:
+                        on_checkpoint(n)
+                    except Exception as ckpt_exc:
+                        print(f"[checkpoint] WARN layer sync callback failed: {ckpt_exc}", flush=True)
+                    last_ckpt_layer = n
+                    last_ckpt_t = now_m
 
     qt = threading.Thread(target=_quant_progress, daemon=True)
     qt.start()

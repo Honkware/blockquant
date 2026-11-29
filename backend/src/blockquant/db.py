@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -26,6 +27,18 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "kl_eval": True,
     "kl_split": True,
 }
+
+
+def _parse_env_bool(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return None
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -203,6 +216,26 @@ _RUN_SCALAR_FIELDS = frozenset(
         "ended_at",
     }
 )
+_ACCOUNT_JSON_FIELDS = {
+    "metadata": "metadata_json",
+}
+_ACCOUNT_SCALAR_FIELDS = frozenset(
+    {
+        "label",
+        "email",
+        "tier",
+        "encrypted_credentials",
+        "token_expires_at",
+        "cu_balance",
+        "cu_burn_rate",
+        "max_concurrency",
+        "active_count",
+        "cooldown_until",
+        "disabled",
+        "last_error",
+        "last_checked_at",
+    }
+)
 
 
 def _loads(raw: str | None, default: Any) -> Any:
@@ -319,6 +352,10 @@ class Database:
         d["quote"] = _loads(d.pop("quote_json"), None)
         d["result"] = _loads(d.pop("result_json"), None)
         d["metadata"] = _loads(d.pop("metadata_json"), {})
+        quote = d["quote"] if isinstance(d["quote"], dict) else {}
+        d["fallback_to_runpod"] = bool(quote.get("fallback_to_runpod", False))
+        d["fallback_reason"] = quote.get("fallback_reason")
+        d["requires_runpod_spend_ack"] = bool(quote.get("requires_runpod_spend_ack", False))
         return d
 
     @staticmethod
@@ -756,6 +793,15 @@ class Database:
 
     def get_settings(self) -> dict[str, Any]:
         merged = dict(DEFAULT_SETTINGS)
+        env_provider = (os.environ.get("DEFAULT_PROVIDER") or "").strip().lower()
+        if env_provider in ("auto", "colab", "runpod"):
+            merged["default_provider"] = env_provider
+        env_kl_eval = _parse_env_bool("BLOCKQUANT_KL_EVAL")
+        if env_kl_eval is not None:
+            merged["kl_eval"] = env_kl_eval
+        env_kl_split = _parse_env_bool("BLOCKQUANT_KL_SPLIT")
+        if env_kl_split is not None:
+            merged["kl_split"] = env_kl_split
         for row in self._read("SELECT key, value_json FROM settings"):
             merged[row["key"]] = _loads(row["value_json"], None)
         return merged
@@ -848,6 +894,158 @@ class Database:
             cur = conn.execute("DELETE FROM leases WHERE expires_at <= ?", (ts,))
             return cur.rowcount
 
+    def reconcile_orphaned_jobs(
+        self,
+        *,
+        now: float | None = None,
+        reason: str = "Control plane restarted while job was active",
+    ) -> dict[str, Any]:
+        """Mark queued/running jobs and active runs orphaned by a prior process restart as interrupted."""
+        ts = time.time() if now is None else float(now)
+        reconciled_job_ids: list[str] = []
+        reconciled_run_ids: list[str] = []
+        released_leases = 0
+
+        with self.transaction() as conn:
+            orphan_jobs = conn.execute(
+                "SELECT id, kind, requester_id FROM jobs WHERE status IN ('queued', 'running') ORDER BY created_at ASC"
+            ).fetchall()
+            orphan_job_ids = {str(r["id"]) for r in orphan_jobs}
+
+            active_runs = conn.execute(
+                "SELECT id, job_id FROM job_runs WHERE status IN ('provisioning', 'bootstrapping', 'running')"
+            ).fetchall()
+            orphan_run_ids = {str(r["id"]) for r in active_runs}
+            for r in active_runs:
+                reconciled_run_ids.append(str(r["id"]))
+
+            if orphan_run_ids:
+                conn.execute(
+                    """
+                    UPDATE job_runs
+                    SET status = 'failed',
+                        ended_at = COALESCE(ended_at, ?),
+                        error = COALESCE(error, ?),
+                        updated_at = ?
+                    WHERE status IN ('provisioning', 'bootstrapping', 'running')
+                    """,
+                    (ts, reason, ts),
+                )
+
+            all_job_run_ids: set[str] = set(orphan_run_ids)
+            if orphan_job_ids:
+                placeholders = ",".join("?" for _ in orphan_job_ids)
+                for rr in conn.execute(
+                    f"SELECT id FROM job_runs WHERE job_id IN ({placeholders})",
+                    tuple(orphan_job_ids),
+                ).fetchall():
+                    all_job_run_ids.add(str(rr["id"]))
+
+            ev_body = _dumps({"status": "interrupted", "error": reason})
+            for row in orphan_jobs:
+                jid = str(row["id"])
+                reconciled_job_ids.append(jid)
+                conn.execute(
+                    "UPDATE jobs SET status = 'interrupted', error = ?, updated_at = ? WHERE id = ?",
+                    (reason, ts, jid),
+                )
+                conn.execute(
+                    "INSERT INTO run_events (job_id, run_id, ts, kind, stage, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
+                    (jid, None, ts, "status", "interrupted", ev_body),
+                )
+                if row["kind"] == "catbench":
+                    cur = conn.execute(
+                        "DELETE FROM leases WHERE lease_key = 'catbench:global' AND owner_id = ?",
+                        (jid,),
+                    )
+                    released_leases += cur.rowcount
+                req_id = str(row["requester_id"] or "")
+                if req_id:
+                    cur = conn.execute(
+                        "DELETE FROM leases WHERE lease_key = ? AND owner_id = ?",
+                        (f"quanter:{req_id}", jid),
+                    )
+                    released_leases += cur.rowcount
+
+            # Release any colab:account:* or other leases owned by reconciled jobs/runs.
+            orphan_owners = orphan_job_ids | all_job_run_ids
+            if orphan_owners or orphan_job_ids:
+                lease_rows = conn.execute("SELECT lease_key, owner_id, metadata_json FROM leases").fetchall()
+                keys_to_delete: list[str] = []
+                for lr in lease_rows:
+                    lkey = str(lr["lease_key"])
+                    lowner = str(lr["owner_id"] or "")
+                    if lowner in orphan_owners:
+                        keys_to_delete.append(lkey)
+                        continue
+                    if lkey.startswith("colab:account:"):
+                        meta = _loads(lr["metadata_json"], {})
+                        if isinstance(meta, dict) and str(meta.get("job_id") or "") in orphan_job_ids:
+                            keys_to_delete.append(lkey)
+                for lkey in keys_to_delete:
+                    cur = conn.execute("DELETE FROM leases WHERE lease_key = ?", (lkey,))
+                    released_leases += cur.rowcount
+
+            expired_cur = conn.execute("DELETE FROM leases WHERE expires_at <= ?", (ts,))
+            released_leases += expired_cur.rowcount
+
+            # Sync provider_accounts.active_count to remaining live colab leases.
+            live_colab_rows = conn.execute(
+                "SELECT lease_key, metadata_json FROM leases WHERE kind = 'colab_account' AND expires_at > ?",
+                (ts,),
+            ).fetchall()
+            live_counts: dict[str, int] = {}
+            for lr in live_colab_rows:
+                meta = _loads(lr["metadata_json"], {})
+                acc_id = str(meta.get("account_id") or "") if isinstance(meta, dict) else ""
+                if not acc_id:
+                    parts = str(lr["lease_key"] or "").split(":")
+                    if len(parts) >= 4 and parts[0] == "colab" and parts[1] == "account":
+                        acc_id = parts[2]
+                if acc_id:
+                    live_counts[acc_id] = live_counts.get(acc_id, 0) + 1
+            for acc in conn.execute("SELECT id, active_count FROM provider_accounts WHERE provider = 'colab'").fetchall():
+                acc_id = str(acc["id"])
+                desired = live_counts.get(acc_id, 0)
+                if int(acc["active_count"] or 0) != desired:
+                    conn.execute(
+                        "UPDATE provider_accounts SET active_count = ?, updated_at = ? WHERE id = ?",
+                        (desired, ts, acc_id),
+                    )
+
+        return {
+            "jobs": reconciled_job_ids,
+            "runs": reconciled_run_ids,
+            "released_leases": released_leases,
+        }
+
+    def consume_lease(
+        self,
+        lease_key: str,
+        *,
+        kind: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        with self.transaction() as conn:
+            if kind is not None:
+                conn.execute("DELETE FROM leases WHERE kind = ? AND expires_at <= ?", (kind, ts))
+                row = conn.execute(
+                    "SELECT * FROM leases WHERE lease_key = ? AND kind = ? AND expires_at > ?",
+                    (lease_key, kind, ts),
+                ).fetchone()
+            else:
+                conn.execute("DELETE FROM leases WHERE lease_key = ? AND expires_at <= ?", (lease_key, ts))
+                row = conn.execute(
+                    "SELECT * FROM leases WHERE lease_key = ? AND expires_at > ?",
+                    (lease_key, ts),
+                ).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM leases WHERE lease_key = ?", (lease_key,))
+        return self._row_to_lease(row)
+
+
     def upsert_provider_account(self, account: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
         acc_id = str(account.get("id") or uuid.uuid4().hex[:16])
@@ -927,7 +1125,45 @@ class Database:
         row = self._read_one("SELECT * FROM provider_accounts WHERE id = ?", (account_id,))
         return self._row_to_account(row) if row is not None else None
 
-    def delete_provider_account(self, account_id: str) -> bool:
+    def update_provider_account(self, account_id: str, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_provider_account(account_id)
+        sets: list[str] = []
+        params: list[Any] = []
+        for k, v in fields.items():
+            if k in _ACCOUNT_JSON_FIELDS:
+                sets.append(f"{_ACCOUNT_JSON_FIELDS[k]} = ?")
+                params.append(_dumps(v))
+            elif k in _ACCOUNT_SCALAR_FIELDS:
+                sets.append(f"{k} = ?")
+                if k == "disabled":
+                    params.append(1 if v else 0)
+                elif k in ("max_concurrency", "active_count") and v is not None:
+                    params.append(max(0, int(v)))
+                else:
+                    params.append(v)
+            else:
+                raise ValueError(f"Unknown provider_account update field: {k!r}")
+        sets.append("updated_at = ?")
+        params.append(time.time())
+        params.append(account_id)
         with self.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE provider_accounts SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM provider_accounts WHERE id = ?", (account_id,)).fetchone()
+        return self._row_to_account(row) if row is not None else None
+
+    def delete_provider_account(self, account_id: str) -> bool:
+        lease_prefix = f"colab:account:{account_id}:"
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM leases WHERE kind = 'colab_account' AND substr(lease_key, 1, ?) = ?",
+                (len(lease_prefix), lease_prefix),
+            )
             cur = conn.execute("DELETE FROM provider_accounts WHERE id = ?", (account_id,))
             return cur.rowcount > 0
+

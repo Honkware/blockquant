@@ -1,31 +1,23 @@
-import fs from 'node:fs';
 import { MessageFlags, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
 import { getLogger } from '../logger.js';
-import config from '../config.js';
-import * as db from '../services/db.js';
+import * as controlPlane from '../services/controlPlane.js';
 import * as embeds from '../utils/embeds.js';
 import { stoppedCard, threadRow } from '../utils/cards.js';
-import { list as listControllers } from '../services/detached.js';
-import { terminatePod } from '../services/runpod.js';
 import { isAdmin, isQuanter } from '../services/access.js';
+import { providerTag } from '../services/jobView.js';
+import { toUserMessage } from '../errors/taxonomy.js';
+import { STOPPABLE_STATUS_QUERY } from '../utils/jobStatus.js';
+
+export { STOPPABLE_STATUS_QUERY };
 
 const log = getLogger('cmd:stop');
 
-// The controller prints this once per pod it rents, and a retry rents another,
-// so a log can hold several. Same line runpodCli.js reads for progress.
-const POD_ID = /Pod ID:\s*(\S+)/g;
+const STOPPABLE = [
+  controlPlane.JOB_STATUS.queued,
+  controlPlane.JOB_STATUS.running,
+  controlPlane.JOB_STATUS.interrupted,
+];
 
-// Controllers record their job id (runpodCli.js), so a job's controllers are
-// matched on it exactly. One spawned before that was added has only the model
-// and a start time, and for those the match falls back to "same model, started
-// no earlier than the job did" -- which cross-matches two jobs on the same model
-// started close together, so it is a fallback and not the rule.
-const CLOCK_SLACK_MS = 60_000;
-
-const STOPPABLE = [db.JOB_STATUS.queued, db.JOB_STATUS.running];
-
-// Stops in flight, by job id. Checked synchronously before any await so a
-// double-clicked Stop button doesn't send two DELETEs and two SIGTERMs.
 const stopping = new Set();
 
 export function stopButtons(jobId) {
@@ -34,169 +26,119 @@ export function stopButtons(jobId) {
   );
 }
 
-
-/** Admins stop anything; a quanter stops their own; nobody else stops at all. */
+/**
+ * Admins stop any job; requesters can stop their own CatBench job; quanters can stop their own quant job.
+ */
 export async function canStop({ userId, member, job }) {
   if (isAdmin(userId)) return true;
-  if (!job || job.userId !== userId) return false;
+  const ownerId = job?.requester_id ?? job?.userId;
+  if (!job || ownerId !== userId) return false;
+  if (job.kind === 'catbench') return true;
   return isQuanter(member);
 }
 
-export function controllersForJob(job, list = listControllers) {
-  const since = (job.startedAt ?? job.approvedAt ?? job.createdAt ?? 0) - CLOCK_SLACK_MS;
-  return list().filter((c) => {
-    if (!c.running) return false;
-    if (c.meta?.jobId) return c.meta.jobId === job.id;
-    return c.meta?.modelId === job.modelId && (c.startedAt ?? 0) >= since;
-  });
-}
-
-function podIdsFromLog(logPath) {
-  let text;
-  try {
-    text = fs.readFileSync(logPath, 'utf8');
-  } catch {
-    return [];
-  }
-  return [...text.matchAll(POD_ID)].map((m) => m[1]);
-}
-
-/**
- * Terminate the pods this job is renting, then kill its controllers.
- *
- * The order is the whole point. A controller killed first leaves its pod up
- * with nobody to end it, and the reaper deliberately ignores pods younger than
- * 15 minutes, so the bill runs to RunPod's 8h max_runtime. Killing the pod
- * first costs at most a controller noticing its pod vanished, which it reports
- * as a failed variant.
- */
-export async function stopJob(
-  job,
-  { by, kill = (pid, sig) => process.kill(pid, sig), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}
-) {
-  const controllers = controllersForJob(job);
-  // Two sources because neither covers the other: the live progress stream
-  // records pod ids on the job as they are announced, and the log is all that
-  // is left for a job whose bot process has since restarted.
-  const podIds = new Set(job.podIds ?? []);
-  for (const c of controllers) {
-    for (const id of podIdsFromLog(c.logPath)) podIds.add(id);
-  }
-
-  const terminated = [];
-  const failed = [];
-  for (const id of podIds) {
-    if (await terminatePod(id)) terminated.push(id);
-    else failed.push(id);
-  }
-
-  const signalTarget = (pid, sig) => {
-    try {
-      kill(-pid, sig);
-      return -pid;
-    } catch (err) {
-      if (err?.code === 'ESRCH' || err?.code === 'EPERM') {
-        kill(pid, sig);
-        return pid;
-      }
-      throw err;
-    }
-  };
-
-  const killed = [];
-  const targets = new Map();
-  for (const c of controllers) {
-    try {
-      const target = signalTarget(c.pid, 'SIGTERM');
-      killed.push(c.pid);
-      targets.set(c.pid, target);
-    } catch (err) {
-      log.debug(`controller ${c.pid} was already gone: ${err.message}`);
-    }
-  }
-  // A controller waiting on an SSH read can sit on SIGTERM for a long time.
-  if (killed.length) {
-    await sleep(config.PROCESS_KILL_GRACE_MS);
-    for (const pid of killed) {
-      const target = targets.get(pid) ?? -pid;
-      try {
-        kill(target, 0);
-        kill(target, 'SIGKILL');
-      } catch {
-        /* it took the SIGTERM */
-      }
-    }
-  }
-
-  await db.patchJob(job.id, {
-    status: db.JOB_STATUS.stopped,
-    stoppedAt: Date.now(),
-    stoppedBy: by,
-    stoppedPods: terminated,
-  });
-
+/** Stop an active job through the FastAPI control plane. */
+export async function stopJob(job, { by, reason = '' } = {}) {
+  const res =
+    job.kind === 'catbench'
+      ? await controlPlane.stopCatbenchJob(job.id, { stoppedBy: by, reason })
+      : await controlPlane.stopJob(job.id, { stoppedBy: by, reason });
+  const terminated = res?.terminated_instances ?? [];
+  const failed = res?.failed_instances ?? [];
   log.warn(
-    `Job ${job.id} stopped by ${by}: pods ${terminated.join(', ') || 'none'}` +
-      `${failed.length ? ` (failed to terminate ${failed.join(', ')})` : ''}, controllers ${killed.join(', ') || 'none'}`
+    `Job ${job.id} stopped by ${by}: terminated ${terminated.join(', ') || 'none'}` +
+      `${failed.length ? ` (failed ${failed.join(', ')})` : ''}`
   );
-  return { pods: terminated, failedPods: failed, killed };
+  return {
+    job: res?.job || job,
+    terminated,
+    failed,
+  };
 }
 
-/**
- * Turn the progress card into a stop card, and take the Stop button off the
- * request card. No message: a stop is someone's own decision, so it pings
- * nobody. The run's own completion rewrites the card again with what it cost,
- * when the bot that started it is still alive to.
- */
-async function announceStopped(client, jobId) {
-  const job = (await db.loadJobs().catch(() => ({})))[jobId];
+async function announceStopped(client, job) {
   if (!job) return;
-  const thread = job.threadId ? await client.channels.fetch(job.threadId).catch(() => null) : null;
+  const meta = job.metadata || {};
+  const channelId = meta.channel_id ?? job.channelId;
+  const cardMessageId = meta.card_message_id ?? job.cardMessageId;
+  const threadId = meta.thread_id ?? job.threadId;
+  const progressMessageId = meta.progress_message_id ?? job.progressMessageId;
 
-  const channel = job.channelId ? await client.channels.fetch(job.channelId).catch(() => null) : null;
-  if (channel && job.cardMessageId) {
-    const card = await channel.messages.fetch(job.cardMessageId).catch(() => null);
+  const channel = channelId ? await client.channels.fetch(channelId).catch(() => null) : null;
+  const thread = threadId ? await client.channels.fetch(threadId).catch(() => null) : null;
+
+  if (channel && cardMessageId) {
+    const card = await channel.messages.fetch(cardMessageId).catch(() => null);
     await card?.edit({ components: thread ? [threadRow(thread.url)] : [] }).catch(() => {});
   }
-  if (thread && job.progressMessageId) {
-    const msg = await thread.messages.fetch(job.progressMessageId).catch(() => null);
+  if (thread && progressMessageId) {
+    const msg = await thread.messages.fetch(progressMessageId).catch(() => null);
     await msg?.edit({ embeds: [stoppedCard(job)], components: [] }).catch(() => {});
+  } else if (job.kind === 'catbench' && channel && progressMessageId) {
+    const msg = await channel.messages.fetch(progressMessageId).catch(() => null);
+    await msg?.edit({ components: [] }).catch(() => {});
   }
 }
 
 function summary(result) {
-  const pods = result.pods.length ? `Terminated ${result.pods.join(', ')}.` : 'No pod was up to terminate.';
-  const ctl = result.killed.length ? ` Killed controller ${result.killed.join(', ')}.` : '';
-  const bad = result.failedPods.length
-    ? ` RunPod refused to terminate ${result.failedPods.join(', ')}; check the console.`
+  const terminated = result.terminated || [];
+  const failed = result.failed || [];
+  const inst = terminated.length
+    ? `Terminated ${terminated.join(', ')}.`
+    : 'No active compute instance needed termination.';
+  const bad = failed.length
+    ? ` Failed to terminate ${failed.join(', ')}; check provider console.`
     : '';
-  return `${pods}${ctl}${bad}`;
+  return `${inst}${bad}`;
 }
 
 async function resolveJob(userId, wanted) {
-  const jobs = await db.loadJobs();
-  const live = Object.values(jobs).filter((j) => STOPPABLE.includes(j.status));
+  const resp = await controlPlane.listJobs({ status: STOPPABLE_STATUS_QUERY, limit: 50 });
+  const live = resp?.jobs ?? [];
   if (wanted) {
     const key = wanted.trim().toLowerCase();
-    return live.find((j) => j.id === key || j.id.startsWith(key)) ?? null;
+    return live.find((j) => j.id.toLowerCase() === key || j.id.toLowerCase().startsWith(key)) ?? null;
   }
   return (
     live
-      .filter((j) => j.userId === userId)
-      .sort((a, b) => (b.startedAt ?? b.createdAt ?? 0) - (a.startedAt ?? a.createdAt ?? 0))[0] ?? null
+      .filter((j) => (j.requester_id ?? j.userId) === userId)
+      .sort((a, b) => (b.started_at ?? b.created_at ?? 0) - (a.started_at ?? a.created_at ?? 0))[0] ?? null
   );
 }
 
+/** Autocomplete for `/stop job:<id>`. */
+export async function autocompleteStop(interaction) {
+  const typed = (interaction.options.getFocused() || '').trim().toLowerCase();
+  const admin = isAdmin(interaction.user.id);
+  const resp = await controlPlane
+    .listJobs({ status: STOPPABLE_STATUS_QUERY, limit: 25 })
+    .catch(() => ({ jobs: [] }));
+  const jobs = (resp?.jobs ?? []).filter((j) => admin || (j.requester_id ?? j.userId) === interaction.user.id);
+  const choices = jobs
+    .filter((j) => {
+      if (!typed) return true;
+      const id = String(j.id || '').toLowerCase();
+      const model = String(j.model_id ?? j.modelId ?? '').toLowerCase();
+      return id.startsWith(typed) || model.includes(typed);
+    })
+    .slice(0, 25)
+    .map((j) => ({
+      name: `${String(j.id).slice(0, 8)} - ${j.model_id ?? j.modelId} (${providerTag(j)})`.slice(0, 100),
+      value: String(j.id),
+    }));
+  return interaction.respond(choices);
+}
+
 async function liveJobList() {
-  const jobs = await db.loadJobs().catch(() => ({}));
-  return Object.values(jobs)
-    .filter((j) => STOPPABLE.includes(j.status))
-    .slice(0, 10)
-    .map((j) => `\`${j.id.slice(0, 8)}\` · \`${j.modelId}\` · <@${j.userId}>`)
+  const resp = await controlPlane
+    .listJobs({ status: STOPPABLE_STATUS_QUERY, limit: 10 })
+    .catch(() => ({ jobs: [] }));
+  return (resp?.jobs ?? [])
+    .map((j) => `\`${String(j.id).slice(0, 8)}\` · \`${j.model_id}\` · ${providerTag(j)} · <@${j.requester_id}>`)
     .join('\n');
 }
 
-/** /stop [job]: no job means the caller's own running one. */
+/** /stop [job]: no job means the caller's own active job. */
 export async function handleStop(interaction) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
@@ -224,23 +166,24 @@ export async function handleStop(interaction) {
     if (!(await canStop({ userId: interaction.user.id, member: interaction.member, job }))) {
       return interaction.editReply({
         embeds: [
-          embeds.error('Not allowed', 'An admin can stop any job, and a quanter can stop their own.'),
+          embeds.error('Not allowed', 'An admin can stop any job; quanters and CatBench requesters can stop their own.'),
         ],
       });
     }
     const result = await stopJob(job, { by: interaction.user.id });
-    await announceStopped(interaction.client, job.id);
+    await announceStopped(interaction.client, result.job);
     return interaction.editReply({
-      embeds: [embeds.warning(`Stopped \`${job.modelId}\``, summary(result))],
+      embeds: [embeds.warning(`Stopped \`${job.model_id ?? job.modelId}\``, summary(result))],
     });
   } finally {
     stopping.delete(job.id);
   }
 }
 
-/** The Stop button on the request card and on the progress embed. */
+/** The Stop button on request cards, progress embeds, and CatBench embeds. */
 export async function handleStopButton(interaction) {
   const jobId = interaction.customId.split(':')[2];
+  if (!jobId) return false;
   if (stopping.has(jobId)) {
     await interaction.reply({
       content: 'That job is already being stopped.',
@@ -250,14 +193,20 @@ export async function handleStopButton(interaction) {
   }
   stopping.add(jobId);
   try {
-    const job = (await db.loadJobs())[jobId];
-    if (!job) {
-      await interaction.reply({ content: 'That job is no longer available.', flags: MessageFlags.Ephemeral });
-      return true;
+    let job;
+    try {
+      job = await controlPlane.getJob(jobId);
+    } catch (err) {
+      if (err?.status === 404) {
+        await interaction.reply({ content: 'That job is no longer available.', flags: MessageFlags.Ephemeral });
+        return true;
+      }
+      throw err;
     }
+
     if (!(await canStop({ userId: interaction.user.id, member: interaction.member, job }))) {
       await interaction.reply({
-        content: 'An admin can stop any job, and a quanter can stop their own.',
+        content: 'An admin can stop any job; quanters and CatBench requesters can stop their own.',
         flags: MessageFlags.Ephemeral,
       });
       return true;
@@ -271,8 +220,14 @@ export async function handleStopButton(interaction) {
     }
 
     await interaction.deferUpdate();
-    const result = await stopJob(job, { by: interaction.user.id });
-    await announceStopped(interaction.client, jobId);
+    let result;
+    try {
+      result = await stopJob(job, { by: interaction.user.id });
+    } catch (err) {
+      await interaction.followUp({ content: toUserMessage(err), flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+    await announceStopped(interaction.client, result.job);
     await interaction.followUp({ content: summary(result), flags: MessageFlags.Ephemeral }).catch(() => {});
   } finally {
     stopping.delete(jobId);

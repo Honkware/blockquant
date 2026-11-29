@@ -63,6 +63,7 @@ def _heartbeat(
     every: float = 30.0,
     *,
     events_path: Path | None = None,
+    on_heartbeat: Callable[[str], None] | None = None,
 ) -> list[str]:
     """Stream stage progress heartbeats from a subprocess pipe and return its tail lines."""
     keep: deque[str] = deque(maxlen=12)
@@ -91,6 +92,11 @@ def _heartbeat(
                     msg = f"{int(t - start)}s {f[:150]}"
                     print(f"[sc] {name}: {msg}", flush=True)
                     emit_event("heartbeat", f"sc:{name}", msg=msg, events_path=events_path)
+                    if on_heartbeat is not None:
+                        try:
+                            on_heartbeat(name)
+                        except Exception:
+                            pass
                     last = t
         now = time.monotonic()
         if now - last >= every:
@@ -98,6 +104,11 @@ def _heartbeat(
             msg = f"{int(now - start)}s {cur[:150]}"
             print(f"[sc] {name}: {msg}", flush=True)
             emit_event("heartbeat", f"sc:{name}", msg=msg, events_path=events_path)
+            if on_heartbeat is not None:
+                try:
+                    on_heartbeat(name)
+                except Exception:
+                    pass
             last = now
     if buf.strip():
         keep.append(buf.strip())
@@ -288,6 +299,7 @@ def _run_sc_stages(
     cal_cols: int,
     timings: dict | None = None,
     on_built: Callable[[str], None] | None = None,
+    on_checkpoint: Callable[[str], None] | None = None,
     trace_only: bool = False,
     *,
     events_path: Path | None = None,
@@ -320,7 +332,7 @@ def _run_sc_stages(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-        tail = _heartbeat(proc, name, events_path=events_path)
+        tail = _heartbeat(proc, name, events_path=events_path, on_heartbeat=on_checkpoint)
         rc = proc.wait()
         if not (produces.exists() and ok(produces)):
             raise RuntimeError(

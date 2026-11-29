@@ -1,10 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 process.env.BOT_TOKEN ??= 'test';
 process.env.CLIENT_ID ??= 'test';
 process.env.GUILD_ID ??= 'test';
 process.env.HF_TOKEN ??= 'test';
 
-const { isQuantOf, describeQuant } = await import('../src/services/exl3Index.js');
+const { isQuantOf, describeQuant, recentBotQuants } = await import('../src/services/exl3Index.js');
 
 describe('which repos are quants of a model', () => {
   it('takes the exact model name before exl3, however it is spelled', () => {
@@ -32,5 +32,21 @@ describe('what a quant name says', () => {
     expect(describeQuant('o/M-exl3-SCT-3.0bpw-H6-HQ2').kind).toBe('SCT');
     expect(describeQuant('o/M-exl3-2.65bpw-SC').kind).toBe('SC');
     expect(describeQuant('o/M-exl3-4.0bpw').kind).toBe(null);
+  });
+});
+
+describe('HF fetch timeout', () => {
+  it('passes an AbortSignal timeout to fetch', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => [],
+    });
+    try {
+      await recentBotQuants(['Honkware'], 5);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

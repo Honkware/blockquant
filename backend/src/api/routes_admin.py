@@ -39,7 +39,14 @@ def _provider_health(backend, provider: str, unit: str, *, include_financial: bo
         }
     details = dict(q.details or {})
     if not include_financial:
-        for key in ("current_spend_per_hr", "balance", "cu_balance", "cu_burn_rate"):
+        for key in (
+            "current_spend_per_hr",
+            "balance",
+            "cu_balance",
+            "cu_burn_rate",
+            "total_cu_balance",
+            "burn_rate",
+        ):
             details.pop(key, None)
     return {
         "available": bool(q.available),

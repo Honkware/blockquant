@@ -68,7 +68,7 @@ b=$(oom)
 rc=$?
 a=$(oom)
 case "$a$b" in *[!0-9]*|"") k="?" ;; *) k=$((a - b)) ;; esac
-echo "[exit] code=$rc oom_kills=$k mem_limit=$(mem)"
+printf '\n[exit] code=%s oom_kills=%s mem_limit=%s\n' "$rc" "$k" "$(mem)"
 """
 
 class RunPodProvider(Provider):
@@ -1226,7 +1226,7 @@ class RunPodProvider(Provider):
     _PROGRESS_MARKERS = (
         r"\[download\]|\[progress\]|\[quantize\]|\[upload\]|\[done\]|"
         r"\[sc\]|\[kl\]|\[backfill\]|\[card\]|\[fatal\]|\[drafter\]|"
-        r"\[sample\]|\[exit\]|\[joberror\]|"
+        r"\[sample\]|\[exit\]|\[joberror\]|\[checkpoint\]|"
         r"Bootstrap complete|Pod ID|ERROR|Traceback|self-terminate"
     )
 

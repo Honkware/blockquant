@@ -1,25 +1,15 @@
 import { ActivityType, Client, GatewayIntentBits, REST, Routes } from 'discord.js';
 import config from './config.js';
 import { getLogger } from './logger.js';
-import * as db from './services/db.js';
+import * as controlPlane from './services/controlPlane.js';
 import { commands } from './commands/definitions.js';
 import { routeCommand } from './commands/router.js';
-import { listPods, terminatePod } from './services/runpod.js';
-import { reapOrphans as reap } from './services/reaper.js';
 import { recoverJobs } from './services/recover.js';
-import { resumeJob } from './commands/quant.js';
+import { attachJobStream } from './commands/quant.js';
 import { remindPending } from './services/approvalNotify.js';
 import { registerTypedCommandHint } from './services/typedCommandHint.js';
 
 const log = getLogger('bot');
-
-// Safety net: every controller names its pod `bq-<pid>-<ts%100000>-<ts>`. If
-// that controller is gone, nobody will terminate the pod. Lives in
-// services/reaper.js so it is testable; see backend/scripts/pod_watchdog.py for
-// the same checks applied to pods this one does not match.
-async function reapOrphans() {
-  return reap({ listPods, terminatePod });
-}
 
 function trimPresence(text, max = 128) {
   return text.length <= max ? text : `${text.slice(0, max - 3)}...`;
@@ -62,13 +52,18 @@ client.on('interactionCreate', routeCommand);
 registerTypedCommandHint(client);
 
 client.once('clientReady', async () => {
-  const settings = await db.loadSettings().catch(() => ({}));
+  const settings = await controlPlane.getSettings().catch(() => ({}));
   applyPresence(client, { state: settings.paused ? 'paused' : 'idle' });
   log.info(`Online as ${client.user.tag} - serving ${client.guilds.cache.size} guild(s)`);
 });
 
+let reminderTimer = null;
+
 async function start() {
-  log.info('Starting BlockQuant v2.0 (ExLlamaV3 / EXL3)');
+  log.info(`Starting BlockQuant thin bot (API: ${config.BLOCKQUANT_API_URL})`);
+  if (!config.BLOCKQUANT_API_TOKEN) {
+    log.warn('BLOCKQUANT_API_TOKEN is empty; control plane API calls will fail until configured.');
+  }
 
   const rest = new REST({ version: '10' }).setToken(config.BOT_TOKEN);
   try {
@@ -84,22 +79,20 @@ async function start() {
 
   await client.login(config.BOT_TOKEN);
 
-  // Pick up the jobs a restart cut off. After login: it fetches threads and
-  // cards over REST, and the client has no token for that before.
-  await recoverJobs({ client, resume: resumeJob });
+  // Re-attach SSE progress streams for active jobs on startup.
+  await recoverJobs({ client, resume: attachJobStream });
 
-  // Orphan reaper: sweep on startup (catches pods leaked by a crashed
-  // previous session) and every 2 min thereafter.
-  reapOrphans().catch(() => {});
-  setInterval(() => reapOrphans().catch(() => {}), 120_000);
-
-  // Requests nobody has approved. Hourly tick; each job is reminded about
-  // at most every 12h, starting 6h after it was made.
-  setInterval(() => remindPending(client).catch((e) => log.warn(`reminder failed: ${e.message}`)), 3_600_000);
+  // Hourly reminder sweep for stale pending approval requests.
+  reminderTimer = setInterval(
+    () => remindPending(client).catch((e) => log.warn(`reminder failed: ${e.message}`)),
+    3_600_000
+  );
 }
 
 async function shutdown(signal) {
   log.info(`Received ${signal}, shutting down...`);
+  if (reminderTimer) clearInterval(reminderTimer);
+  controlPlane.closeAllStreams();
   client.destroy();
   process.exit(0);
 }
