@@ -316,6 +316,8 @@ def test_selfcal_heartbeat_invokes_checkpoint_callback():
 
 
 def test_prune_runs_only_after_verified_publish_and_retains_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     hub = _FakeDatasetHub(tmp_path)
     ckpt = CheckpointManager(
         hub,
@@ -447,6 +449,8 @@ def test_prune_runs_only_after_verified_publish_and_retains_on_failure(tmp_path,
 
 
 def test_checkpoint_prefix_normalization_prune_guard_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     # Empty, whitespace/slash-wrapped, and traversal prefixes normalize to empty string.
     for bad in (
         None,

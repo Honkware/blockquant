@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
 from api.auth import require_admin_token, require_api_token
 from api.executor import LEASE_TTL_S, _safe_positive_float, _safe_positive_int
@@ -210,20 +211,23 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
 
 def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
     if payload.kind == "catbench":
-        cb_payload = CreateCatBenchRequest(
-            model_id=payload.model_id,
-            revision=payload.revision,
-            provider=payload.provider,
-            requester_id=payload.requester_id,
-            requester_name=payload.requester_name,
-            is_admin=payload.is_admin,
-            ack_runpod_spend=payload.ack_runpod_spend,
-            max_gb=DEFAULT_CATBENCH_MAX_GB,
-            min_vram=payload.min_vram if "min_vram" in payload.model_fields_set else None,
-            max_price=payload.resolved_max_price(),
-            size_gb=_safe_positive_float(payload.size_gb) or None,
-            metadata=dict(payload.metadata),
-        )
+        try:
+            cb_payload = CreateCatBenchRequest(
+                model_id=payload.model_id,
+                revision=payload.revision,
+                provider=payload.provider,
+                requester_id=payload.requester_id,
+                requester_name=payload.requester_name,
+                is_admin=payload.is_admin,
+                ack_runpod_spend=payload.ack_runpod_spend,
+                max_gb=DEFAULT_CATBENCH_MAX_GB,
+                min_vram=payload.min_vram if "min_vram" in payload.model_fields_set else None,
+                max_price=payload.resolved_max_price(),
+                size_gb=_safe_positive_float(payload.size_gb) or None,
+                metadata=dict(payload.metadata),
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return _create_catbench_job_impl(cb_payload, request)
 
     db = request.app.state.db
@@ -869,6 +873,7 @@ def retry_job(
         new_cfg["donor_bpw"] = donor_bpw
     provider_req = (old.get("provider_requested") or "auto").strip().lower()
 
+    max_price = _safe_positive_float(old_cfg.get("max_price")) or None
     gpus, balance = _runpod_catalog_and_balance(request, gpu_count)
     qfn = request.app.state.quote_fn or quote_job
     new_quote = qfn(
@@ -890,6 +895,7 @@ def retry_job(
         runpod_balance=balance,
         colab_eligibility_fn=request.app.state.colab_eligibility_fn,
         already_uploaded=already_uploaded,
+        max_price_per_hour=max_price,
     )
 
     if provider_req == "colab":

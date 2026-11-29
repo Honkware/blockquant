@@ -917,7 +917,10 @@ def test_settings_max_variants_rejects_above_12_and_quote_preflight_fallback(mon
         assert q.json()["gpu_type"] == "NVIDIA GeForce RTX 4090"
 
 
-def test_oom_retry_recomputes_quote_and_provisions_higher_vram_gpu():
+def test_oom_retry_recomputes_quote_and_provisions_higher_vram_gpu(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
     class _MultiTierBackend(_FakeControlBackend):
         def list_gpu_types(self, gpu_count: int = 1) -> list[dict[str, Any]]:
             return [
@@ -4547,6 +4550,153 @@ def test_executor_cancel_ev_during_preemption_backoff_finalizes_stopped_status()
         assert final_job is not None
         assert final_job["status"] == "stopped"
         assert app.state.db.get_lease("quanter:q-99") is None
+
+
+def test_retry_enforces_persisted_max_price_on_recomputed_quote():
+    class _SingleTierBackend(_FakeControlBackend):
+        def list_gpu_types(self, gpu_count: int = 1) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "NVIDIA RTX A6000",
+                    "displayName": "RTX A6000",
+                    "memoryInGb": 48,
+                    "communityPrice": 0.79,
+                    "securePrice": 0.89,
+                    "lowestPrice": {"stockStatus": "High"},
+                }
+            ]
+
+    backend = _SingleTierBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "runpod",
+                "max_price_per_hour": 0.20,
+            },
+        )
+        assert created.status_code == 201
+        job = created.json()
+        assert job["config"]["max_price"] == 0.20
+        assert job["quote"]["gpu_type"] is None
+
+        app.state.db.update_job(job["id"], status="failed", error="transient error")
+        retried = client.post(f"/api/v1/jobs/{job['id']}/retry", headers=_auth("api-tok"))
+        assert retried.status_code == 201
+        rbody = retried.json()
+        assert rbody["config"]["max_price"] == 0.20
+        assert rbody["quote"]["gpu_type"] is None
+        assert rbody["quote"]["hourly_usd"] is None
+
+        # Higher cap allows the $0.79/hr GPU on retry as well.
+        created_ok = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "size_gb": 14.0,
+                "provider": "runpod",
+                "max_price_per_hour": 0.90,
+            },
+        )
+        assert created_ok.status_code == 201
+        job_ok = created_ok.json()
+        assert job_ok["quote"]["gpu_type"] == "NVIDIA RTX A6000"
+        app.state.db.update_job(job_ok["id"], status="failed", error="transient error")
+        retried_ok = client.post(f"/api/v1/jobs/{job_ok['id']}/retry", headers=_auth("api-tok"))
+        assert retried_ok.status_code == 201
+        assert retried_ok.json()["quote"]["gpu_type"] == "NVIDIA RTX A6000"
+
+
+def test_catbench_via_jobs_endpoint_rejects_max_price_above_20_with_422():
+    backend = _FakeControlBackend()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": backend},
+        runner_factory=_make_fake_runner_factory(),
+        catbench_preflight_fn=lambda model_id, **kw: {
+            "ok": True,
+            "model_id": model_id,
+            "revision": "",
+            "gb": 8.0,
+            "format": "bf16",
+            "error": None,
+        },
+    )
+    with TestClient(app) as client:
+        for field in ("max_price", "max_price_per_hour"):
+            resp = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "kind": "catbench",
+                    "model_id": "org/cat-model",
+                    "provider": "runpod",
+                    "size_gb": 8.0,
+                    field: 25.0,
+                },
+            )
+            assert resp.status_code == 422
+
+        ok_resp = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "kind": "catbench",
+                "model_id": "org/cat-model",
+                "provider": "runpod",
+                "size_gb": 8.0,
+                "max_price": 15.0,
+            },
+        )
+        assert ok_resp.status_code == 201
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+
+def test_preflight_endpoint_expands_variant_presets_and_rejects_invalid_variants():
+    seen_variants: list[Any] = []
+
+    def _pf(model_id, **kw):
+        seen_variants.append(kw.get("variants"))
+        return {"exists": True, "model_id": model_id, "variants": kw.get("variants")}
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+        preflight_fn=_pf,
+    )
+    with TestClient(app) as client:
+        ok_preset = client.post(
+            "/api/v1/preflight",
+            headers=_auth("api-tok"),
+            json={"model_id": "org/m1", "hf_org": "Honkware", "variants": ["ladder"]},
+        )
+        assert ok_preset.status_code == 200
+        assert seen_variants[-1] == ["2.0", "2.5", "3.0", "3.5", "4.0", "5.0", "6.0"]
+
+        bad_variant = client.post(
+            "/api/v1/preflight",
+            headers=_auth("api-tok"),
+            json={"model_id": "org/m1", "hf_org": "Honkware", "variants": ["not-a-number"]},
+        )
+        assert bad_variant.status_code == 422
+
 
 
 

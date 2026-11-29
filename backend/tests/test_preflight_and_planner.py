@@ -612,3 +612,55 @@ def test_standalone_scripts_load_dotenv_without_overriding_caller_env(tmp_path, 
     assert os.environ["HF_TOKEN"] == "caller_explicit_token"
     assert os.environ["HF_ENDPOINT"] == "http://127.0.0.1:19999"
 
+
+def test_preflight_model_and_schema_handle_variant_presets_and_invalid_entries(tmp_path):
+    from api.schemas import PreflightRequest, QuoteRequest
+
+    req = PreflightRequest(model_id="org/m1", hf_org="Honkware", variants=["ladder"])
+    assert req.variants == ["2.0", "2.5", "3.0", "3.5", "4.0", "5.0", "6.0"]
+
+    with pytest.raises(ValueError):
+        PreflightRequest(model_id="org/m1", variants=["not-a-number"])
+
+    for bad_size in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            QuoteRequest(model_id="org/m1", size_gb=bad_size)
+
+    cfg = {"architectures": ["Qwen2ForCausalLM"], "num_hidden_layers": 28, "vocab_size": 152064}
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    class _FakeModel:
+        def __init__(self, repo_id: str) -> None:
+            self.id = repo_id
+
+    class _FakeApi:
+        def model_info(self, repo_id, revision=None, files_metadata=False):
+            return types.SimpleNamespace(
+                id=repo_id,
+                gated=False,
+                sha="rev123",
+                siblings=[types.SimpleNamespace(rfilename="config.json")],
+            )
+
+        def list_models(self, author="", search="", limit=1000):
+            return [
+                _FakeModel("Honkware/m1-exl3-6.0bpw"),
+                _FakeModel("Honkware/m1-exl3-8.0bpw"),
+            ]
+
+    def _weights(repo_id, token, sub, rev):
+        return types.SimpleNamespace(sha="rev123"), ["model.safetensors"], 15_200_000_000
+
+    res = preflight_model(
+        "org/m1",
+        hf_org="Honkware",
+        variants=["ladder", "not-a-number"],
+        api=_FakeApi(),
+        download_fn=lambda repo_id, filename, **kwargs: str(cfg_path),
+        weights_fn=_weights,
+    )
+    assert res["exists"] is True
+    assert res["donor_repo"] == "Honkware/m1-exl3-8.0bpw"
+
+

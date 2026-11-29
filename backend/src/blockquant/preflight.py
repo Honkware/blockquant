@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -588,10 +589,30 @@ def preflight_model(
         except Exception:
             existing_variants = []
         parsed_variants: list[float] = []
-        for v in variants or []:
-            cleaned = _BPW_SUFFIX_RE.sub("", str(v).strip()).strip()
-            if cleaned:
-                parsed_variants.append(float(cleaned))
+        if variants:
+            from blockquant.planner import BPW_PRESETS
+
+            expanded: list[str] = []
+            for item in variants:
+                for part in str(item).split(","):
+                    tok = part.strip()
+                    if not tok:
+                        continue
+                    preset = BPW_PRESETS.get(tok.lower())
+                    if preset:
+                        expanded.extend(preset)
+                    else:
+                        expanded.append(tok)
+            for v in expanded:
+                cleaned = _BPW_SUFFIX_RE.sub("", v).strip()
+                if not cleaned:
+                    continue
+                try:
+                    val = float(cleaned)
+                except ValueError:
+                    continue
+                if math.isfinite(val):
+                    parsed_variants.append(val)
         max_bpw = max(parsed_variants, default=_DONOR_FLOOR_BPW)
         min_donor = max(_DONOR_FLOOR_BPW, max_bpw)
         best_donor: tuple[float, str] | None = None
