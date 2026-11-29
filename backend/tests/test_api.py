@@ -3918,3 +3918,222 @@ def test_concurrent_double_stop_returns_stopped_without_duplicate_events():
         ]
         assert len(stopped_events) == 1
 
+
+def test_create_job_preserves_needs_donor_and_donor_bpw_through_quote_and_retry():
+    hold = threading.Event()
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+        runner_factory=_make_fake_runner_factory(hold_event=hold),
+    )
+    with TestClient(app) as client:
+        quote_resp = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["3.0", "4.0"],
+                "provider": "runpod",
+                "sc": True,
+                "head_bits": 6,
+                "needs_donor": True,
+                "donor_bpw": "6.0",
+                "size_gb": 15.2,
+                "params_b": 7.6,
+            },
+        )
+        assert quote_resp.status_code == 200
+        baseline = quote_resp.json()
+        assert baseline["needs_donor"] is True
+        assert baseline["donor_bpw"] == "6.0"
+
+        # Case 1: explicit needs_donor=True + donor_bpw="6.0".
+        c1 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["3.0", "4.0"],
+                "provider": "runpod",
+                "sc": True,
+                "head_bits": 6,
+                "needs_donor": True,
+                "donor_bpw": "6.0",
+                "size_gb": 15.2,
+                "params_b": 7.6,
+            },
+        )
+        assert c1.status_code == 201
+        j1 = c1.json()
+        assert j1["config"]["needs_donor"] is True
+        assert j1["config"]["donor_bpw"] == "6.0"
+        assert j1["config"]["donor_repo"] is None
+        assert j1["quote"]["needs_donor"] is True
+        assert j1["quote"]["donor_bpw"] == "6.0"
+        assert j1["quote"]["low_hours"] == baseline["low_hours"]
+        assert j1["quote"]["high_hours"] == baseline["high_hours"]
+        assert j1["quote"]["low_usd"] == baseline["low_usd"]
+        assert j1["quote"]["high_usd"] == baseline["high_usd"]
+
+        # Case 2: needs_donor omitted + donor_bpw="6.0" infers needs_donor=True and survives approve -> stop -> retry.
+        c2 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["3.0", "4.0"],
+                "provider": "runpod",
+                "sc": True,
+                "head_bits": 6,
+                "donor_bpw": "6.0",
+                "size_gb": 15.2,
+                "params_b": 7.6,
+            },
+        )
+        assert c2.status_code == 201
+        j2 = c2.json()
+        assert j2["config"]["needs_donor"] is True
+        assert j2["config"]["donor_bpw"] == "6.0"
+        assert j2["quote"]["needs_donor"] is True
+        assert j2["quote"]["donor_bpw"] == "6.0"
+        assert j2["quote"]["low_hours"] == baseline["low_hours"]
+        assert j2["quote"]["low_usd"] == baseline["low_usd"]
+
+        app_resp = client.post(
+            f"/api/v1/jobs/{j2['id']}/approve",
+            headers=_auth("adm-tok"),
+            json={"approved_by": "admin"},
+        )
+        assert app_resp.status_code == 200
+        stop_resp = client.post(
+            f"/api/v1/jobs/{j2['id']}/stop",
+            headers=_auth("api-tok"),
+            json={"stopped_by": "admin", "reason": "stop before donor"},
+        )
+        assert stop_resp.status_code == 200
+        hold.set()
+        app.state.executor.wait_for_idle(timeout_s=5.0)
+
+        retry_resp = client.post(f"/api/v1/jobs/{j2['id']}/retry", headers=_auth("api-tok"))
+        assert retry_resp.status_code == 201
+        retried = retry_resp.json()
+        assert retried["config"]["needs_donor"] is True
+        assert retried["config"]["donor_bpw"] == "6.0"
+        assert retried["quote"]["needs_donor"] is True
+        assert retried["quote"]["donor_bpw"] == "6.0"
+        assert retried["quote"]["low_hours"] == baseline["low_hours"]
+        assert retried["quote"]["low_usd"] == baseline["low_usd"]
+
+        # Case 3: sc=False forces needs_donor=False and donor_bpw=None.
+        c3 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "sc": False,
+                "needs_donor": True,
+                "donor_bpw": "6.0",
+                "size_gb": 15.2,
+            },
+        )
+        assert c3.status_code == 201
+        j3 = c3.json()
+        assert j3["config"]["needs_donor"] is False
+        assert j3["config"]["donor_bpw"] is None
+        assert j3["quote"]["needs_donor"] is False
+        assert j3["quote"]["donor_bpw"] is None
+
+        # Case 4: non-empty donor_repo forces needs_donor=False and donor_bpw=None.
+        c4 = client.post(
+            "/api/v1/jobs",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "runpod",
+                "sc": True,
+                "head_bits": 6,
+                "needs_donor": True,
+                "donor_repo": "  Honkware/existing-donor  ",
+                "donor_bpw": "6.0",
+                "size_gb": 15.2,
+            },
+        )
+        assert c4.status_code == 201
+        j4 = c4.json()
+        assert j4["config"]["donor_repo"] == "Honkware/existing-donor"
+        assert j4["config"]["needs_donor"] is False
+        assert j4["config"]["donor_bpw"] is None
+        assert j4["quote"]["needs_donor"] is False
+        assert j4["quote"]["donor_bpw"] is None
+
+
+def test_retry_strips_and_filters_blank_already_uploaded_entries():
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+    )
+    db = app.state.db
+    with TestClient(app) as client:
+        dirty = db.create_job(
+            {
+                "id": "job-dirty-already-uploaded",
+                "kind": "quant",
+                "status": "failed",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["3.0", "4.0"],
+                    "already_uploaded": ["", "   ", None, " 3.0 "],
+                    "size_gb": 15.2,
+                },
+                "quote": {"size_gb": 15.2},
+                "result": {
+                    "outputs": [
+                        {
+                            "variant": "3.0",
+                            "hf_repo_id": "Honkware/Qwen2.5-7B-Instruct-exl3-3.0bpw",
+                        }
+                    ]
+                },
+            }
+        )
+        r1 = client.post(f"/api/v1/jobs/{dirty['id']}/retry", headers=_auth("api-tok"))
+        assert r1.status_code == 201
+        b1 = r1.json()
+        assert b1["config"]["already_uploaded"] == ["3.0"]
+        assert b1["quote"]["already_uploaded"] == ["3.0"]
+        assert b1["config"]["variants"] == ["4.0"]
+
+        all_blank = db.create_job(
+            {
+                "id": "job-all-blank-already-uploaded",
+                "kind": "quant",
+                "status": "stopped",
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "provider_requested": "runpod",
+                "provider_selected": "runpod",
+                "config": {
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                    "variants": ["4.0"],
+                    "already_uploaded": ["", "   ", None],
+                    "size_gb": 15.2,
+                },
+                "quote": {"size_gb": 15.2},
+            }
+        )
+        r2 = client.post(f"/api/v1/jobs/{all_blank['id']}/retry", headers=_auth("api-tok"))
+        assert r2.status_code == 201
+        b2 = r2.json()
+        assert b2["config"].get("already_uploaded", []) == []
+        assert b2["quote"]["already_uploaded"] == []
+
+
