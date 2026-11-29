@@ -26,9 +26,23 @@ MAX_EDGE_PX = 1280
 MAX_SOURCE_BYTES = 256 * 1024
 
 
+_SAFE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
+
+
 def norm_key(stem: str) -> str:
-    """Normalize a model stem using the same rule as src/services/catbench.js."""
-    return re.sub(r"[_\s]+", "-", str(stem).lower())
+    """Normalize a model stem into a path-safe manifest key."""
+    raw = str(stem or "")
+    if "\x00" in raw or "/" in raw or "\\" in raw or ".." in raw:
+        raise ValueError(f"unsafe catbench key: {raw!r}")
+    trimmed = raw.strip()
+    if not trimmed or trimmed.startswith("."):
+        raise ValueError(f"invalid catbench key: {raw!r}")
+    key = re.sub(r"[_\s]+", "-", trimmed.lower())
+    key = re.sub(r"[^a-z0-9.-]+", "-", key)
+    key = re.sub(r"-{2,}", "-", key).strip("-.")
+    if not key or ".." in key or not _SAFE_KEY_RE.match(key):
+        raise ValueError(f"invalid catbench key: {raw!r}")
+    return key
 
 
 def model_key(model_id: str) -> str:
@@ -63,23 +77,26 @@ def to_jpeg(png_path: Path, out_path: Path) -> int:
     """Flatten a PNG onto white and write a JPEG. Returns bytes written."""
     from PIL import Image
 
-    with Image.open(png_path) as im:
-        if im.mode in ("RGBA", "LA", "P"):
-            im = im.convert("RGBA")
-            flat = Image.new("RGB", im.size, "white")
-            flat.paste(im, mask=im.split()[-1])
-            im = flat
-        else:
-            im = im.convert("RGB")
-        long_edge = max(im.size)
-        if long_edge > MAX_EDGE_PX:
-            scale = MAX_EDGE_PX / long_edge
-            im = im.resize(
-                (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
-                Image.LANCZOS,
-            )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        im.save(out_path, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
+    try:
+        with Image.open(png_path) as im:
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                flat = Image.new("RGB", im.size, "white")
+                flat.paste(im, mask=im.split()[-1])
+                im = flat
+            else:
+                im = im.convert("RGB")
+            long_edge = max(im.size)
+            if long_edge > MAX_EDGE_PX:
+                scale = MAX_EDGE_PX / long_edge
+                im = im.resize(
+                    (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
+                    Image.LANCZOS,
+                )
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            im.save(out_path, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
+    except Image.DecompressionBombError as exc:
+        raise ValueError(f"image exceeds decompression limit: {exc}") from exc
     return out_path.stat().st_size
 
 
@@ -152,6 +169,20 @@ def build_entry(p: dict[str, Any], key: str, prev: dict[str, Any]) -> dict[str, 
     }
 
 
+def _resolve_asset_path(mirror: Path, assets_root: Path, rel_path: str) -> Path:
+    raw = str(rel_path or "")
+    if not raw or "\x00" in raw:
+        raise ValueError(f"invalid asset path: {raw!r}")
+    target = (mirror / raw).resolve()
+    try:
+        target.relative_to(assets_root)
+    except ValueError as exc:
+        raise ValueError(f"asset path escapes assets directory: {raw!r}") from exc
+    if target == assets_root:
+        raise ValueError(f"asset path points to assets directory: {raw!r}")
+    return target
+
+
 def write_mirror(
     mirror: Path,
     key: str,
@@ -160,15 +191,27 @@ def write_mirror(
     manifest: dict[str, Any],
 ) -> dict[str, int]:
     """Write JPEG renders, raw sources, and manifest.json atomically to mirror."""
+    if not key or "\x00" in key or "/" in key or "\\" in key or ".." in key or key.startswith("."):
+        raise ValueError(f"unsafe manifest key: {key!r}")
+
     assets = mirror / "assets"
     assets.mkdir(parents=True, exist_ok=True)
-    sizes: dict[str, int] = {}
+    assets_root = assets.resolve()
 
-    sizes[entry["svg"]] = to_jpeg(Path(p["svg_png"]), mirror / entry["svg"])
-    sizes[entry["python_render"]] = to_jpeg(Path(p["python_png"]), mirror / entry["python_render"])
-    for field, text in (("svg_source", p["svg_source"]), ("python_source", p["python_source"])):
+    svg_jpg = _resolve_asset_path(mirror, assets_root, entry["svg"])
+    py_jpg = _resolve_asset_path(mirror, assets_root, entry["python_render"])
+    svg_src = _resolve_asset_path(mirror, assets_root, entry["svg_source"])
+    py_src = _resolve_asset_path(mirror, assets_root, entry["python_source"])
+
+    sizes: dict[str, int] = {}
+    sizes[entry["svg"]] = to_jpeg(Path(p["svg_png"]), svg_jpg)
+    sizes[entry["python_render"]] = to_jpeg(Path(p["python_png"]), py_jpg)
+    for field, target, text in (
+        ("svg_source", svg_src, p["svg_source"]),
+        ("python_source", py_src, p["python_source"]),
+    ):
         blob = str(text).encode("utf-8")[:MAX_SOURCE_BYTES]
-        (mirror / entry[field]).write_bytes(blob)
+        target.write_bytes(blob)
         sizes[entry[field]] = len(blob)
 
     manifest["models"][key] = entry
@@ -237,9 +280,12 @@ def persist_run(
                 catchup += rels
             manifest = remote
 
-    key = pick_key(payload["model_id"], manifest["models"], payload.get("display_name", ""))
-    entry = build_entry(payload, key, manifest["models"].get(key, {}))
-    sizes = write_mirror(mirror, key, entry, payload, manifest)
+    try:
+        key = pick_key(payload["model_id"], manifest["models"], payload.get("display_name", ""))
+        entry = build_entry(payload, key, manifest["models"].get(key, {}))
+        sizes = write_mirror(mirror, key, entry, payload, manifest)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"invalid catbench payload: {exc}"}
     files = [
         entry["svg"],
         entry["python_render"],

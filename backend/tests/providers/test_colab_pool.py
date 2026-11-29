@@ -360,3 +360,88 @@ def test_pool_status_fails_closed_when_secret_key_missing_on_seeded_db(monkeypat
             nokey_pool.close()
     finally:
         db.close()
+
+
+def test_refresh_access_token_serializes_concurrent_threads_under_token_rotation():
+    import threading
+    import time
+
+    db = Database(":memory:")
+    calls: list[str] = []
+    call_lock = threading.Lock()
+    current_refresh = {"value": "rt-v1"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        form = dict(
+            pair.split("=", 1)
+            for pair in request.content.decode("utf-8").split("&")
+            if "=" in pair
+        )
+        submitted = form.get("refresh_token", "")
+        with call_lock:
+            calls.append(submitted)
+            if submitted != current_refresh["value"]:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            current_refresh["value"] = "rt-v2"
+        time.sleep(0.05)
+        return httpx.Response(
+            200,
+            json={"access_token": "at-v2", "refresh_token": "rt-v2", "expires_in": 3600},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        pool = ColabAccountPool(
+            db,
+            secret_key=Fernet.generate_key().decode("ascii"),
+            oauth_token_url="https://oauth.local/token",
+            http_client=client,
+        )
+        acc = pool.enroll_account(
+            label="rot-acct",
+            refresh_token="rt-v1",
+            access_token="at-expired",
+            token_expiry=time.time() - 60.0,
+            tier="pro_plus",
+            max_concurrency=2,
+        )
+
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+        errors: list[Exception] = []
+
+        def _worker():
+            try:
+                barrier.wait(timeout=5.0)
+                tok = pool.refresh_access_token(acc.id)
+                results.append(tok)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker), threading.Thread(target=_worker)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert errors == []
+        assert results == ["at-v2", "at-v2"]
+        assert calls == ["rt-v1"]
+        updated = pool.get_account(acc.id)
+        assert updated is not None
+        assert updated.disabled is False
+        assert pool.get_refresh_token(acc.id) == "rt-v2"
+    finally:
+        client.close()
+        db.close()
+
+
+def test_exceeds_l4_model_cap_falls_back_to_size_gb_when_params_b_is_zero():
+    from blockquant.providers.colab.backend import _exceeds_l4_model_cap
+
+    assert _exceeds_l4_model_cap(0, 40.0) is True
+    assert _exceeds_l4_model_cap(0.0, 14.0) is False
+    assert _exceeds_l4_model_cap(-1.0, 40.0) is True
+    assert _exceeds_l4_model_cap(14.0, 40.0) is False
+    assert _exceeds_l4_model_cap(32.0, 10.0) is True
+

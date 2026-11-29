@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Collection
@@ -147,6 +148,16 @@ class ColabAccountPool:
         self._http = http_client or httpx.Client(timeout=request_timeout_s)
         self._default_cooldown_s = float(default_cooldown_s)
         self._now = _now
+        self._refresh_locks_guard = threading.Lock()
+        self._refresh_locks: dict[str, threading.Lock] = {}
+
+    def _account_refresh_lock(self, account_id: str) -> threading.Lock:
+        with self._refresh_locks_guard:
+            lock = self._refresh_locks.get(account_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._refresh_locks[account_id] = lock
+            return lock
 
     def close(self) -> None:
         if self._owns_client:
@@ -710,122 +721,123 @@ class ColabAccountPool:
         skew_s: float = 120.0,
         now: float | None = None,
     ) -> str:
-        ts = self._now() if now is None else float(now)
-        row = self._db.get_provider_account(account_id)
-        if row is None or row.get("provider") != "colab":
-            raise BackendError(f"Colab account not found: {account_id}")
+        with self._account_refresh_lock(account_id):
+            ts = self._now() if now is None else float(now)
+            row = self._db.get_provider_account(account_id)
+            if row is None or row.get("provider") != "colab":
+                raise BackendError(f"Colab account not found: {account_id}")
 
-        creds = self.decrypt_credentials(row["encrypted_credentials"])
-        cached = (creds.get("access_token") or "").strip()
-        expiry = creds.get("token_expiry")
-        if not force and cached and expiry is not None and float(expiry) > ts + float(skew_s):
-            return cached
+            creds = self.decrypt_credentials(row["encrypted_credentials"])
+            cached = (creds.get("access_token") or "").strip()
+            expiry = creds.get("token_expiry")
+            if not force and cached and expiry is not None and float(expiry) > ts + float(skew_s):
+                return cached
 
-        refresh_token = (creds.get("refresh_token") or "").strip()
-        if not refresh_token:
-            self._db.update_provider_account(
-                account_id,
-                disabled=True,
-                last_error="OAuth refresh token missing",
-            )
-            raise AccountAuthError(f"Colab account {account_id} has no refresh token")
-
-        client_id = (
-            creds.get("client_id")
-            or self._oauth_client_id
-            or os.environ.get("COLAB_OAUTH_CLIENT_ID")
-            or ""
-        ).strip()
-        client_secret = (
-            creds.get("client_secret")
-            or self._oauth_client_secret
-            or os.environ.get("COLAB_OAUTH_CLIENT_SECRET")
-            or ""
-        ).strip()
-
-        form: dict[str, str] = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        }
-        if client_id:
-            form["client_id"] = client_id
-        if client_secret:
-            form["client_secret"] = client_secret
-
-        try:
-            resp = self._http.post(self._token_url(), data=form)
-        except httpx.RequestError as exc:
-            self.set_cooldown(account_id, self._default_cooldown_s, error="OAuth token endpoint unreachable", now=ts)
-            raise AccountRefreshError(f"Transient OAuth network error for account {account_id}") from exc
-
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        if not isinstance(body, dict):
-            body = {}
-
-        if resp.status_code in (400, 401):
-            err_code = str(body.get("error") or "").strip().lower()
-            err_desc = str(body.get("error_description") or "").strip().lower()
-            if (
-                err_code in _PERMANENT_OAUTH_ERRORS
-                or "revoked" in err_desc
-                or "expired" in err_desc
-                or "invalid_grant" in err_desc
-            ):
+            refresh_token = (creds.get("refresh_token") or "").strip()
+            if not refresh_token:
                 self._db.update_provider_account(
                     account_id,
                     disabled=True,
-                    last_error="OAuth refresh token invalid or revoked",
+                    last_error="OAuth refresh token missing",
                 )
-                raise AccountAuthError(
-                    f"Colab account {account_id} refresh token invalid or revoked ({err_code or resp.status_code})"
+                raise AccountAuthError(f"Colab account {account_id} has no refresh token")
+
+            client_id = (
+                creds.get("client_id")
+                or self._oauth_client_id
+                or os.environ.get("COLAB_OAUTH_CLIENT_ID")
+                or ""
+            ).strip()
+            client_secret = (
+                creds.get("client_secret")
+                or self._oauth_client_secret
+                or os.environ.get("COLAB_OAUTH_CLIENT_SECRET")
+                or ""
+            ).strip()
+
+            form: dict[str, str] = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            }
+            if client_id:
+                form["client_id"] = client_id
+            if client_secret:
+                form["client_secret"] = client_secret
+
+            try:
+                resp = self._http.post(self._token_url(), data=form)
+            except httpx.RequestError as exc:
+                self.set_cooldown(account_id, self._default_cooldown_s, error="OAuth token endpoint unreachable", now=ts)
+                raise AccountRefreshError(f"Transient OAuth network error for account {account_id}") from exc
+
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+
+            if resp.status_code in (400, 401):
+                err_code = str(body.get("error") or "").strip().lower()
+                err_desc = str(body.get("error_description") or "").strip().lower()
+                if (
+                    err_code in _PERMANENT_OAUTH_ERRORS
+                    or "revoked" in err_desc
+                    or "expired" in err_desc
+                    or "invalid_grant" in err_desc
+                ):
+                    self._db.update_provider_account(
+                        account_id,
+                        disabled=True,
+                        last_error="OAuth refresh token invalid or revoked",
+                    )
+                    raise AccountAuthError(
+                        f"Colab account {account_id} refresh token invalid or revoked ({err_code or resp.status_code})"
+                    )
+                self.set_cooldown(
+                    account_id,
+                    self._default_cooldown_s,
+                    error=f"OAuth refresh rejected (HTTP {resp.status_code})",
+                    now=ts,
                 )
-            self.set_cooldown(
+                raise AccountRefreshError(f"OAuth refresh rejected for account {account_id} (HTTP {resp.status_code})")
+
+            if resp.status_code == 429 or resp.status_code >= 500 or resp.status_code != 200:
+                self.set_cooldown(
+                    account_id,
+                    self._default_cooldown_s,
+                    error=f"OAuth refresh temporary error (HTTP {resp.status_code})",
+                    now=ts,
+                )
+                raise AccountRefreshError(f"OAuth refresh temporary error for account {account_id} (HTTP {resp.status_code})")
+
+            new_access = str(body.get("access_token") or "").strip()
+            if not new_access:
+                self.set_cooldown(account_id, self._default_cooldown_s, error="OAuth response missing access_token", now=ts)
+                raise AccountRefreshError(f"OAuth token response missing access_token for account {account_id}")
+
+            expires_in = body.get("expires_in", 3600)
+            try:
+                new_expiry = ts + max(60.0, float(expires_in))
+            except (TypeError, ValueError):
+                new_expiry = ts + 3600.0
+
+            updated_creds = dict(creds)
+            updated_creds["access_token"] = new_access
+            updated_creds["token_expiry"] = new_expiry
+            rotated_refresh = str(body.get("refresh_token") or "").strip()
+            if rotated_refresh:
+                updated_creds["refresh_token"] = rotated_refresh
+
+            encrypted = self.encrypt_credentials(updated_creds)
+            self._db.update_provider_account(
                 account_id,
-                self._default_cooldown_s,
-                error=f"OAuth refresh rejected (HTTP {resp.status_code})",
-                now=ts,
+                encrypted_credentials=encrypted,
+                token_expires_at=new_expiry,
+                last_error=None,
+                last_checked_at=ts,
             )
-            raise AccountRefreshError(f"OAuth refresh rejected for account {account_id} (HTTP {resp.status_code})")
-
-        if resp.status_code == 429 or resp.status_code >= 500 or resp.status_code != 200:
-            self.set_cooldown(
-                account_id,
-                self._default_cooldown_s,
-                error=f"OAuth refresh temporary error (HTTP {resp.status_code})",
-                now=ts,
-            )
-            raise AccountRefreshError(f"OAuth refresh temporary error for account {account_id} (HTTP {resp.status_code})")
-
-        new_access = str(body.get("access_token") or "").strip()
-        if not new_access:
-            self.set_cooldown(account_id, self._default_cooldown_s, error="OAuth response missing access_token", now=ts)
-            raise AccountRefreshError(f"OAuth token response missing access_token for account {account_id}")
-
-        expires_in = body.get("expires_in", 3600)
-        try:
-            new_expiry = ts + max(60.0, float(expires_in))
-        except (TypeError, ValueError):
-            new_expiry = ts + 3600.0
-
-        updated_creds = dict(creds)
-        updated_creds["access_token"] = new_access
-        updated_creds["token_expiry"] = new_expiry
-        rotated_refresh = str(body.get("refresh_token") or "").strip()
-        if rotated_refresh:
-            updated_creds["refresh_token"] = rotated_refresh
-
-        encrypted = self.encrypt_credentials(updated_creds)
-        self._db.update_provider_account(
-            account_id,
-            encrypted_credentials=encrypted,
-            token_expires_at=new_expiry,
-            last_error=None,
-            last_checked_at=ts,
-        )
-        return new_access
+            return new_access
 
     def pool_status(self, *, min_cu: float = 0.0, now: float | None = None) -> dict[str, Any]:
         ts = self._now() if now is None else float(now)

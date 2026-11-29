@@ -74,11 +74,12 @@ def _trim_incomplete_utf8(raw: bytes) -> bytes:
 def _exceeds_l4_model_cap(params_b: Any, size_gb: Any) -> bool:
     if params_b is not None:
         try:
-            if float(params_b) > L4_MAX_PARAMS_B:
-                return True
+            pb = float(params_b)
+            if pb > 0:
+                return pb > L4_MAX_PARAMS_B
         except (TypeError, ValueError):
             pass
-    elif size_gb is not None:
+    if size_gb is not None:
         try:
             if float(size_gb) > L4_MAX_PARAMS_B * 2.0:
                 return True

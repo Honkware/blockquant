@@ -248,3 +248,98 @@ def test_delete_provider_account_uses_exact_lease_prefix():
     finally:
         db.close()
 
+
+def test_get_settings_honors_kl_env_vars_and_db_overrides(monkeypatch):
+    monkeypatch.setenv("BLOCKQUANT_KL_EVAL", "0")
+    monkeypatch.setenv("BLOCKQUANT_KL_SPLIT", "false")
+    db = Database(":memory:")
+    try:
+        s = db.get_settings()
+        assert s["kl_eval"] is False
+        assert s["kl_split"] is False
+
+        patched = db.patch_settings({"kl_eval": True, "kl_split": True})
+        assert patched["kl_eval"] is True
+        assert patched["kl_split"] is True
+    finally:
+        db.close()
+
+
+def test_reconcile_orphaned_jobs_transitions_active_jobs_and_releases_leases():
+    db = Database(":memory:")
+    try:
+        db.upsert_provider_account(
+            {
+                "id": "acc-1",
+                "provider": "colab",
+                "label": "acct",
+                "tier": "pro",
+                "encrypted_credentials": "enc",
+                "active_count": 1,
+            }
+        )
+        db.create_job(
+            {
+                "id": "job-q-run",
+                "kind": "quant",
+                "status": "running",
+                "model_id": "Qwen/Qwen3-8B",
+                "requester_id": "quanter-1",
+            }
+        )
+        db.create_job(
+            {
+                "id": "job-cb-run",
+                "kind": "catbench",
+                "status": "queued",
+                "model_id": "Qwen/Qwen3-8B",
+                "requester_id": "user-2",
+            }
+        )
+        db.create_job(
+            {
+                "id": "job-pending",
+                "kind": "quant",
+                "status": "pending_approval",
+                "model_id": "Qwen/Qwen3-8B",
+                "requester_id": "user-3",
+            }
+        )
+        run = db.create_run({"id": "run-1", "job_id": "job-q-run", "provider": "colab", "status": "running"})
+        assert db.acquire_lease("quanter:quanter-1", "job-q-run", "quanter", ttl_s=300.0, now=100.0)
+        assert db.acquire_lease("catbench:global", "job-cb-run", "catbench", ttl_s=300.0, now=100.0)
+        assert db.acquire_lease(
+            "colab:account:acc-1:run-1",
+            run["id"],
+            "colab_account",
+            ttl_s=300.0,
+            metadata={"account_id": "acc-1", "job_id": "job-q-run"},
+            now=100.0,
+        )
+        assert db.acquire_lease("expired:key", "old", "other", ttl_s=1.0, now=50.0)
+
+        summary = db.reconcile_orphaned_jobs(now=200.0)
+        assert set(summary["jobs"]) == {"job-q-run", "job-cb-run"}
+        assert summary["runs"] == ["run-1"]
+        assert db.count_active_runs() == 0
+        assert db.count_active_jobs_for_requester("quanter-1") == 0
+
+        j_q = db.get_job("job-q-run", include_runs=True)
+        assert j_q["status"] == "interrupted"
+        assert j_q["runs"][0]["status"] == "failed"
+        assert j_q["runs"][0]["ended_at"] == 200.0
+        evs_q = db.list_events("job-q-run")
+        assert evs_q[-1]["kind"] == "status"
+        assert evs_q[-1]["stage"] == "interrupted"
+        assert evs_q[-1]["payload"]["status"] == "interrupted"
+
+        assert db.get_job("job-cb-run")["status"] == "interrupted"
+        assert db.get_job("job-pending")["status"] == "pending_approval"
+        assert db.get_lease("quanter:quanter-1", now=200.0) is None
+        assert db.get_lease("catbench:global", now=200.0) is None
+        assert db.get_lease("colab:account:acc-1:run-1", now=200.0) is None
+        assert db.get_provider_account("acc-1")["active_count"] == 0
+    finally:
+        db.close()
+
+

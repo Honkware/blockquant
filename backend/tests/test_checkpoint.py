@@ -201,6 +201,31 @@ def test_corrupt_checkpoints_wipe_local_dir_and_return_false(tmp_path):
     assert guarded.prune() is False
     assert hub.deleted_folders == []
 
+    # Case 6: Corrupt checkpoint_manifest.json itself (truncated, invalid UTF-8, non-object)
+    # wipes target_dir, emits checkpoint_corrupt, and returns False.
+    for idx, raw_manifest in enumerate(
+        (b"{broken json truncated", b"\xff\xfe\x00\x01", b"[1, 2, 3]"),
+        start=1,
+    ):
+        ev_file = tmp_path / f"events-manifest-{idx}.jsonl"
+        ckpt_corrupt = CheckpointManager(
+            hub,
+            "honkware/bq-checkpoints",
+            f"jobs/corrupt-manifest-{idx}",
+            events_path=ev_file,
+            min_interval_s=0.0,
+            download_fn=hub.download,
+        )
+        hub.files[f"jobs/corrupt-manifest-{idx}/selfcal/checkpoint_manifest.json"] = raw_manifest
+        out_dir = tmp_path / f"restore-manifest-{idx}"
+        out_dir.mkdir()
+        (out_dir / "stale.bin").write_bytes(b"stale")
+        assert ckpt_corrupt.restore_selfcal(out_dir, model_id="Qwen/Qwen2.5-7B") is False
+        assert not out_dir.exists()
+        events = [json.loads(line) for line in ev_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert any(ev.get("kind") == "checkpoint_corrupt" for ev in events)
+
+
 
 def test_convert_resume_flag_periodic_checkpoint_and_corrupt_prepare_fallback(tmp_path):
     model_dir = tmp_path / "model"
