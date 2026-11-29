@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -296,7 +297,7 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
                     )
             elif args.colab_cmd == "remove-account":
                 resp = http.delete(
-                    f"/api/v1/colab/accounts/{args.account_id}",
+                    f"/api/v1/colab/accounts/{urllib.parse.quote(args.account_id, safe='')}",
                     headers=_auth_header(admin_tok),
                 )
             else:

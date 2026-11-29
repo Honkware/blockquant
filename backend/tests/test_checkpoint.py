@@ -9,6 +9,8 @@ import types
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from blockquant.runner.checkpoint import CheckpointManager
 from blockquant.runner.cli import _all_variants_verified_published, run_job
 from blockquant.runner.config import RunnerConfig, RunnerPaths
@@ -171,6 +173,33 @@ def test_corrupt_checkpoints_wipe_local_dir_and_return_false(tmp_path):
     target3 = tmp_path / "restore-3"
     assert ckpt.restore_work_dir("4.0", target3, model_id="Qwen/Qwen2.5-7B") is False
     assert not target3.exists()
+
+    # Case 4: Valid header JSON but tensor data_offsets extend past EOF (matching SHA-256).
+    work_trunc_body = tmp_path / "work-trunc-body"
+    work_trunc_body.mkdir()
+    trunc_hdr = json.dumps(
+        {
+            "__metadata__": {"format": "pt"},
+            "t": {"dtype": "F16", "shape": [100, 100], "data_offsets": [0, 20000]},
+        }
+    ).encode("utf-8")
+    trunc_st = len(trunc_hdr).to_bytes(8, "little") + trunc_hdr + b"\x00\x00\x00\x00"
+    (work_trunc_body / "layer_0001.safetensors").write_bytes(trunc_st)
+    assert ckpt.sync_work_dir("5.0", work_trunc_body, model_id="Qwen/Qwen2.5-7B", force=True) is True
+    target4 = tmp_path / "restore-4"
+    target4.mkdir()
+    (target4 / "stale.bin").write_bytes(b"old")
+    assert ckpt.restore_work_dir("5.0", target4, model_id="Qwen/Qwen2.5-7B") is False
+    assert not target4.exists()
+
+    # Case 5: Empty or root-slash prefix is rejected and prune refuses empty prefix defensively.
+    for bad_prefix in ("", "   ", "/", "///"):
+        with pytest.raises(ValueError, match="non-empty"):
+            CheckpointManager(hub, "honkware/bq-checkpoints", bad_prefix, download_fn=hub.download)
+    guarded = CheckpointManager(hub, "honkware/bq-checkpoints", "jobs/valid", download_fn=hub.download)
+    guarded.prefix = ""
+    assert guarded.prune() is False
+    assert hub.deleted_folders == []
 
 
 def test_convert_resume_flag_periodic_checkpoint_and_corrupt_prepare_fallback(tmp_path):

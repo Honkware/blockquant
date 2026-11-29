@@ -49,9 +49,37 @@ def test_xssi_stripping_and_contents_path_validation():
     assert normalize_contents_path("/content/bq/bq-config.json") == "content/bq/bq-config.json"
     assert normalize_contents_path("content//bq/./sub/file.bin") == "content/bq/sub/file.bin"
 
-    for bad in ("", "/", "../etc/passwd", "/content/../etc/shadow", "a\\b", "bad\x00path"):
-        with pytest.raises(ValueError):
-            normalize_contents_path(bad)
+    http_calls: list[str] = []
+    guard_http = httpx.Client(
+        transport=httpx.MockTransport(lambda req: (http_calls.append(str(req.url)), httpx.Response(200))[1])
+    )
+    guard_client = ColabClient(http_client=guard_http)
+    try:
+        for bad in (
+            "",
+            "/",
+            "../etc/passwd",
+            "/content/../etc/shadow",
+            "a\\b",
+            "bad\x00path",
+            "%2e%2e/etc/passwd",
+            "/content/%2e%2e/secret",
+            "/content/%2e%2e%2fsecret",
+            "/content/..%2fsecret",
+            "/content/%5csecret",
+            "/content/%00secret",
+            "/content/%252e%252e/secret",
+        ):
+            with pytest.raises(ValueError):
+                normalize_contents_path(bad)
+            with pytest.raises(ValueError):
+                guard_client.contents_put("https://proxy.local", "ptok", bad, b"x")
+            with pytest.raises(ValueError):
+                guard_client.contents_get("https://proxy.local", "ptok", bad)
+        assert http_calls == []
+    finally:
+        guard_client.close()
+        guard_http.close()
 
 
 def test_colab_client_xsrf_assign_unassign_keepalive_ccu_and_contents():
@@ -569,3 +597,292 @@ def test_tail_log_utf8_boundaries_spawn_detached_heartbeat_and_is_alive():
         assert backend.is_alive(h) is False
     finally:
         db.close()
+
+
+def test_colab_provision_fails_over_on_401_triggered_invalid_grant():
+    db = Database(":memory:")
+    try:
+        def _oauth_handler(req: httpx.Request) -> httpx.Response:
+            form = dict(x.split("=", 1) for x in req.content.decode("utf-8").split("&") if "=" in x)
+            rt = form.get("refresh_token", "")
+            if "REVOKED_A" in rt:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            return httpx.Response(200, json={"access_token": "at-fresh-b", "expires_in": 3600})
+
+        oauth_http = httpx.Client(transport=httpx.MockTransport(_oauth_handler))
+        pool = ColabAccountPool(
+            db,
+            secret_key="failover-401-key",
+            oauth_token_url="https://oauth.test/token",
+            http_client=oauth_http,
+        )
+        acc_a = pool.enroll_account(
+            label="acct-a",
+            refresh_token="REVOKED_A",
+            access_token="at-stale-a",
+            token_expiry=time.time() + 3600.0,
+            tier="enterprise",
+            cu_balance=100.0,
+        )
+        acc_b = pool.enroll_account(
+            label="acct-b",
+            refresh_token="HEALTHY_B",
+            access_token="",
+            token_expiry=0.0,
+            tier="pro",
+            cu_balance=50.0,
+        )
+
+        def _colab_handler(req: httpx.Request) -> httpx.Response:
+            auth = req.headers.get("Authorization", "")
+            if auth == "Bearer at-stale-a":
+                return httpx.Response(401, text=")]}'\n{\"error\":\"unauthorized\"}")
+            if req.url.path == "/tun/m/assign":
+                if req.method == "GET":
+                    return httpx.Response(200, text=")]}'\n{\"token\":\"xsrf-b\"}")
+                return httpx.Response(
+                    200,
+                    text=")]}'\n"
+                    + json.dumps(
+                        {
+                            "endpoint": "ep-b-ok",
+                            "accelerator": "A100",
+                            "runtimeProxyInfo": {
+                                "url": "https://proxy.b.test",
+                                "token": "ptok-b",
+                                "tokenExpiresInSeconds": 3600,
+                            },
+                        }
+                    ),
+                )
+            return httpx.Response(404)
+
+        colab_http = httpx.Client(transport=httpx.MockTransport(_colab_handler))
+        client = ColabClient(api_base_url="https://colab.test", http_client=colab_http)
+        backend = ColabBackend(pool, client=client, _sleep=lambda _: None)
+        try:
+            handle = backend.provision(ComputeSpec(job_id="j-failover", run_id="r-failover", gpu_type="A100"))
+            assert handle.account_id == acc_b["id"]
+            assert handle.instance_id == "ep-b-ok"
+
+            state_a = pool.get_account(acc_a["id"])
+            state_b = pool.get_account(acc_b["id"])
+            assert state_a["enabled"] is False
+            assert state_a["active_count"] == 0
+            assert state_b["active_count"] == 1
+        finally:
+            client.close()
+            colab_http.close()
+            oauth_http.close()
+    finally:
+        db.close()
+
+
+def test_silent_downgrade_rejects_underscore_names_and_vram_mismatches():
+    db = Database(":memory:")
+    try:
+        pool, acc = _make_pool(db)
+        unassigned: list[str] = []
+
+        class _DowngradeClient:
+            def __init__(self, assigned_accel: str, gpu_line: str = "") -> None:
+                self.assigned_accel = assigned_accel
+                self.gpu_line = gpu_line
+                self.seq = 0
+
+            def assign(self, token, *, accelerator, notebook_hash, high_ram=True, refresh_token_cb=None):
+                from blockquant.providers.colab.client import ColabAssignment
+
+                self.seq += 1
+                return ColabAssignment(
+                    endpoint=f"ep-dg-{self.assigned_accel}-{self.seq}",
+                    proxy_url="https://proxy.local",
+                    proxy_token="ptok",
+                    proxy_token_expires_at=time.time() + 3600,
+                    accelerator=self.assigned_accel,
+                )
+
+            def unassign(self, endpoint, access_token, refresh_token_cb=None):
+                unassigned.append(endpoint)
+                return True
+
+            def proxy_status(self, proxy_url, proxy_token):
+                return {"ok": True}
+
+            def create_kernel(self, proxy_url, proxy_token, name="python3"):
+                return "k-dg"
+
+            def delete_kernel(self, proxy_url, proxy_token, kernel_id):
+                return None
+
+            def execute_shell_bytes(self, proxy_url, proxy_token, kernel_id, cmd, timeout_s=300.0, env=None):
+                if "nvidia-smi" in cmd:
+                    return (self.gpu_line + "\n").encode("utf-8"), b"", 0
+                if "df -BG" in cmd:
+                    return b" 200G\n", b"", 0
+                if "/proc/meminfo" in cmd:
+                    return f"{83 * 1024 * 1024}\n".encode("utf-8"), b"", 0
+                return b"", b"", 0
+
+        # 1. Underscore-delimited NVIDIA_TESLA_T4 and NVIDIA_L4 (for 32B) rejected at provision().
+        for bad_accel in ("NVIDIA_TESLA_T4", "NVIDIA_L4"):
+            be = ColabBackend(pool, client=_DowngradeClient(bad_accel), _sleep=lambda _: None)
+            with pytest.raises(CapacityError):
+                be.provision(
+                    ComputeSpec(
+                        job_id="j-us",
+                        run_id=f"r-{bad_accel}",
+                        gpu_type="A100",
+                        min_vram_gb=40,
+                        metadata={"params_b": 32.0},
+                    )
+                )
+            assert pool.get_account(acc["id"])["active_count"] == 0
+            assert any(bad_accel in ep for ep in unassigned)
+
+        # 2. 14B+KL (min_vram_gb=34, A100 requested) silently downgraded to L4 rejected at provision().
+        be_14b = ColabBackend(pool, client=_DowngradeClient("NVIDIA_L4"), _sleep=lambda _: None)
+        with pytest.raises(CapacityError, match="L4"):
+            be_14b.provision(
+                ComputeSpec(
+                    job_id="j-14b-kl",
+                    run_id="r-14b-kl",
+                    gpu_type="A100",
+                    min_vram_gb=34,
+                    metadata={"params_b": 14.0, "size_gb": 28.0},
+                )
+            )
+        assert pool.get_account(acc["id"])["active_count"] == 0
+
+        # 3. 32B+KL (min_vram_gb=74, H100 requested) downgraded to A100 (40GB) rejected at provision().
+        for a100_name in ("A100", "NVIDIA A100-SXM4-40GB"):
+            be_32b = ColabBackend(pool, client=_DowngradeClient(a100_name), _sleep=lambda _: None)
+            with pytest.raises(CapacityError, match="A100"):
+                be_32b.provision(
+                    ComputeSpec(
+                        job_id="j-32b-kl",
+                        run_id=f"r-32b-{a100_name}",
+                        gpu_type="H100",
+                        min_vram_gb=74,
+                        metadata={"params_b": 32.0, "size_gb": 64.0},
+                    )
+                )
+            assert pool.get_account(acc["id"])["active_count"] == 0
+
+        # 4. If assign() claims H100 but nvidia-smi reports A100-40GB (40960 MiB), wait_ready() rejects + unassigns.
+        be_lie = ColabBackend(
+            pool,
+            client=_DowngradeClient("H100", gpu_line="NVIDIA A100-SXM4-40GB, 40960"),
+            _sleep=lambda _: None,
+        )
+        h_lie = be_lie.provision(
+            ComputeSpec(
+                job_id="j-lie",
+                run_id="r-lie",
+                gpu_type="H100",
+                min_vram_gb=74,
+                metadata={"params_b": 32.0, "size_gb": 64.0},
+            )
+        )
+        with pytest.raises(CapacityError, match="74GB"):
+            be_lie.wait_ready(h_lie, timeout_s=10)
+        assert pool.get_account(acc["id"])["active_count"] == 0
+        assert h_lie.instance_id in unassigned
+    finally:
+        db.close()
+
+
+def test_colab_client_delayed_stream_after_execute_reply_and_shell_error_fallback():
+    def _ws_handler(websocket) -> None:
+        raw = websocket.recv()
+        msg = json.loads(raw)
+        msg_id = msg["header"]["msg_id"]
+        code = msg["content"]["code"]
+
+        if "KERNEL_ERR" in code:
+            websocket.send(
+                json.dumps(
+                    {
+                        "header": {"msg_type": "execute_reply"},
+                        "parent_header": {"msg_id": msg_id},
+                        "msg_type": "execute_reply",
+                        "content": {"status": "abort"},
+                    }
+                )
+            )
+            websocket.send(
+                json.dumps(
+                    {
+                        "header": {"msg_type": "status"},
+                        "parent_header": {"msg_id": msg_id},
+                        "msg_type": "status",
+                        "content": {"execution_state": "idle"},
+                    }
+                )
+            )
+            return
+
+        # Send execute_reply 120ms BEFORE stream + status: idle.
+        websocket.send(
+            json.dumps(
+                {
+                    "header": {"msg_type": "execute_reply"},
+                    "parent_header": {"msg_id": msg_id},
+                    "msg_type": "execute_reply",
+                    "content": {"status": "ok"},
+                }
+            )
+        )
+        time.sleep(0.12)
+        websocket.send(
+            json.dumps(
+                {
+                    "header": {"msg_type": "stream"},
+                    "parent_header": {"msg_id": msg_id},
+                    "msg_type": "stream",
+                    "content": {"name": "stdout", "text": "LATE_STREAM_PAYLOAD\n"},
+                }
+            )
+        )
+        websocket.send(
+            json.dumps(
+                {
+                    "header": {"msg_type": "status"},
+                    "parent_header": {"msg_id": msg_id},
+                    "msg_type": "status",
+                    "content": {"execution_state": "idle"},
+                }
+            )
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+    with ws_serve(_ws_handler, "127.0.0.1", 0) as server:
+        port = server.socket.getsockname()[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        client = ColabClient(http_client=http_client)
+        try:
+            out, err, reply = client.execute_python(
+                f"http://127.0.0.1:{port}",
+                "ws-tok",
+                "k-late",
+                "print('LATE_STREAM_PAYLOAD')",
+                timeout_s=5.0,
+            )
+            assert out == "LATE_STREAM_PAYLOAD\n"
+            assert err == ""
+            assert reply.get("status") == "ok"
+
+            # Missing shell sentinel with non-ok reply must never return exit code 0.
+            _, _, code = client.execute_shell_bytes(
+                f"http://127.0.0.1:{port}",
+                "ws-tok",
+                "k-late",
+                "# KERNEL_ERR",
+                timeout_s=5.0,
+            )
+            assert code == 1
+        finally:
+            server.shutdown()
+            client.close()
+            http_client.close()

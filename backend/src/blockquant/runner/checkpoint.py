@@ -76,6 +76,28 @@ def _validate_safetensors_file(path: Path) -> None:
         hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
     if not isinstance(hdr, dict):
         raise ValueError(f"{path.name} safetensors header is not a JSON object")
+    data_len = size - 8 - hdr_len
+    for key, entry in hdr.items():
+        if key == "__metadata__":
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path.name} safetensors entry {key!r} is not an object")
+        offsets = entry.get("data_offsets")
+        if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+            raise ValueError(f"{path.name} safetensors entry {key!r} has invalid data_offsets")
+        start, end = offsets
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or start < 0
+            or start > end
+            or end > data_len
+        ):
+            raise ValueError(
+                f"{path.name} safetensors entry {key!r} data_offsets {offsets!r} out of bounds (data_len={data_len})"
+            )
 
 
 def _is_not_found_error(exc: Exception) -> bool:
@@ -116,6 +138,8 @@ class CheckpointManager:
         self.api = api
         self.repo_id = repo_id.strip()
         self.prefix = prefix.strip().strip("/")
+        if not self.prefix:
+            raise ValueError("checkpoint prefix must be non-empty")
         self._token = token if token is not None else getattr(api, "token", None)
         self._min_interval_s = max(0.0, float(min_interval_s))
         self._events_path = events_path
@@ -505,6 +529,8 @@ class CheckpointManager:
 
     def prune(self) -> bool:
         """Delete all checkpoint files under this job's prefix after verified publish."""
+        if not self.prefix:
+            return False
         with self._lock:
             try:
                 delete_folder = getattr(self.api, "delete_folder", None)
