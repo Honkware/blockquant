@@ -320,3 +320,43 @@ def test_pool_helpers_select_lease_label_remove_and_google_token_env(monkeypatch
         client.close()
         db.close()
 
+
+def test_pool_status_fails_closed_when_secret_key_missing_on_seeded_db(monkeypatch):
+    monkeypatch.delenv("BLOCKQUANT_SECRET_KEY", raising=False)
+    db = Database(":memory:")
+    try:
+        empty_pool = ColabAccountPool(db, secret_key="", allow_missing_key=True)
+        try:
+            empty_status = empty_pool.pool_status()
+            assert empty_status["available"] is False
+            assert empty_status["total_accounts"] == 0
+            assert empty_status["eligible_accounts"] == 0
+            assert empty_status["reason"] == "No Colab accounts configured"
+        finally:
+            empty_pool.close()
+
+        seeded_pool = ColabAccountPool(db, secret_key=Fernet.generate_key().decode("ascii"))
+        try:
+            seeded_pool.enroll_account(
+                label="seeded-active",
+                refresh_token="rt-seeded",
+                tier="pro_plus",
+                cu_balance=85.0,
+            )
+        finally:
+            seeded_pool.close()
+
+        nokey_pool = ColabAccountPool(db, secret_key="", allow_missing_key=True)
+        try:
+            st = nokey_pool.pool_status()
+            assert st["available"] is False
+            assert st["total_accounts"] == 1
+            assert st["enabled_accounts"] == 1
+            assert st["eligible_accounts"] == 0
+            assert st["total_cu_balance"] is None
+            assert st["best_tier"] is None
+            assert st["reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
+        finally:
+            nokey_pool.close()
+    finally:
+        db.close()

@@ -3090,22 +3090,112 @@ def test_quanter_requester_id_is_trimmed_and_rejects_whitespace_only():
 
 def test_create_app_boots_without_secret_key_and_colab_routes_fail_closed(monkeypatch):
     monkeypatch.delenv("BLOCKQUANT_SECRET_KEY", raising=False)
+    oauth_calls: list[str] = []
+
+    def _oauth_handler(request: httpx.Request) -> httpx.Response:
+        oauth_calls.append(f"{request.method} {request.url}")
+        return httpx.Response(200, json={"refresh_token": "rt-unexpected", "access_token": "at-unexpected"})
+
+    oauth_client = httpx.Client(transport=httpx.MockTransport(_oauth_handler))
     app = create_app(
         db_path=":memory:",
         api_token="api-tok",
         admin_token="adm-tok",
         backends={"runpod": _FakeControlBackend()},
+        oauth_client=oauth_client,
+        colab_oauth_token_url="https://oauth.test/token",
+    )
+    try:
+        with TestClient(app) as client:
+            health = client.get("/api/v1/health", headers=_auth("api-tok"))
+            assert health.status_code == 200
+
+            oauth_start = client.get("/auth/colab/start", headers=_auth("adm-tok"))
+            assert oauth_start.status_code == 503
+
+            cb_no_state = client.get("/auth/colab/callback")
+            assert cb_no_state.status_code == 503
+
+            assert app.state.db.acquire_lease(
+                "colab:oauth_state:valid-state-nokey",
+                owner_id="oauth",
+                kind="colab_oauth_state",
+                ttl_s=600.0,
+                metadata={"label": "acct-1", "tier": "pro", "max_concurrency": 1},
+            )
+            cb_valid_state = client.get(
+                "/auth/colab/callback",
+                params={"state": "valid-state-nokey", "code": "auth-code-1"},
+            )
+            assert cb_valid_state.status_code == 503
+            assert oauth_calls == []
+            assert app.state.db.get_lease("colab:oauth_state:valid-state-nokey") is not None
+
+            enroll = client.post(
+                "/api/v1/colab/accounts",
+                headers=_auth("adm-tok"),
+                json={"label": "no-key", "refresh_token": "rt-no-key"},
+            )
+            assert enroll.status_code == 503
+    finally:
+        oauth_client.close()
+
+
+def test_seeded_colab_db_without_secret_key_reports_colab_unavailable(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from blockquant.db import Database
+    from blockquant.providers.colab.pool import ColabAccountPool
+
+    db_file = tmp_path / "seeded_colab.sqlite3"
+    seed_db = Database(db_file)
+    seed_pool = ColabAccountPool(seed_db, secret_key=Fernet.generate_key().decode("ascii"))
+    try:
+        seed_pool.enroll_account(
+            label="seeded-pro-plus",
+            refresh_token="rt-seeded-1",
+            tier="pro_plus",
+            cu_balance=100.0,
+        )
+    finally:
+        seed_pool.close()
+        seed_db.close()
+
+    monkeypatch.setenv("BLOCKQUANT_SECRET_KEY", "")
+    app = create_app(
+        db_path=db_file,
+        api_token="api-tok",
+        admin_token="adm-tok",
     )
     with TestClient(app) as client:
-        health = client.get("/api/v1/health", headers=_auth("api-tok"))
+        status = app.state.colab_pool.pool_status()
+        assert status["available"] is False
+        assert status["total_accounts"] == 1
+        assert status["enabled_accounts"] == 1
+        assert status["eligible_accounts"] == 0
+        assert status["reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
+
+        health = client.get("/api/v1/health", headers=_auth("adm-tok"))
         assert health.status_code == 200
+        colab_health = health.json()["providers"]["colab"]
+        assert colab_health["available"] is False
+        assert colab_health["details"]["reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
 
-        oauth_start = client.get("/auth/colab/start", headers=_auth("adm-tok"))
-        assert oauth_start.status_code == 503
-
-        enroll = client.post(
-            "/api/v1/colab/accounts",
-            headers=_auth("adm-tok"),
-            json={"label": "no-key", "refresh_token": "rt-no-key"},
+        quote = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0"],
+                "provider": "colab",
+                "size_gb": 15.2,
+                "params_b": 7.0,
+            },
         )
-        assert enroll.status_code == 503
+        assert quote.status_code == 503
+        qbody = quote.json()
+        assert qbody["eligible"] is False
+        assert qbody["provider_selected"] is None
+        assert qbody["fallback_reason"] == "BLOCKQUANT_SECRET_KEY is not configured"
+        assert qbody["detail"] == "BLOCKQUANT_SECRET_KEY is not configured"
+

@@ -149,11 +149,16 @@ def colab_oauth_callback(
     code: str | None = Query(default=None),
     error: str | None = Query(default=None),
 ) -> dict[str, Any]:
+    pool = request.app.state.colab_pool
+    try:
+        pool.require_secret_key()
+    except SecretKeyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     if not state or not state.strip():
         raise HTTPException(status_code=400, detail="Missing OAuth state")
 
     db = request.app.state.db
-    pool = request.app.state.colab_pool
     consumed = db.consume_lease(f"colab:oauth_state:{state.strip()}", kind=OAUTH_STATE_KIND)
     if consumed is None:
         raise HTTPException(status_code=400, detail="Invalid, expired, or reused OAuth state")
