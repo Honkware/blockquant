@@ -3376,3 +3376,90 @@ def test_job_record_exposes_fallback_fields_and_preflights_omitted_size_gb():
     finally:
         pool.close()
         db.close()
+
+
+def test_quote_auto_checks_existing_variants_and_binds_hf_token(monkeypatch):
+    import api.routes_jobs as routes_jobs
+
+    monkeypatch.setenv("HF_ORG", "Honkware")
+    monkeypatch.setenv("HF_TOKEN", "hf_quote_test_token")
+
+    monkeypatch.setattr(
+        routes_jobs,
+        "preflight_model",
+        lambda *_a, **_kw: {
+            "size_gb": 15.2,
+            "params_b": 7.0,
+            "is_moe": False,
+            "has_vision": False,
+            "default_vision_bits": None,
+            "vocab_size": 152064,
+        },
+    )
+
+    inspected: list[tuple[str, str, str]] = []
+
+    def fake_inspect(owner, repo_name, *, hf_token="", **_kw):
+        inspected.append((owner, repo_name, hf_token))
+        if "6.0bpw" in repo_name:
+            return {
+                "exists": True,
+                "settings_match": True,
+                "reason": None,
+                "quant_config": {"bits": 6.0},
+                "repo_id": f"{owner}/{repo_name}",
+                "url": f"https://huggingface.co/{owner}/{repo_name}",
+            }
+        return {
+            "exists": False,
+            "settings_match": False,
+            "reason": None,
+            "quant_config": None,
+            "repo_id": f"{owner}/{repo_name}",
+            "url": f"https://huggingface.co/{owner}/{repo_name}",
+        }
+
+    monkeypatch.setattr(routes_jobs, "inspect_existing_repo", fake_inspect)
+
+    app = create_app(
+        db_path=":memory:",
+        api_token="api-tok",
+        admin_token="adm-tok",
+        backends={"runpod": _FakeControlBackend()},
+    )
+    with TestClient(app) as client:
+        # check_existing omitted + size_gb omitted + HF_ORG set -> auto-filters existing 6.0 variant.
+        resp = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0bpw", "6.0bpw"],
+                "provider": "runpod",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["already_uploaded"] == ["6.0"]
+        assert body["variants_to_run"] == ["4.0"]
+        assert len(inspected) == 2
+        assert all(tok == "hf_quote_test_token" for _, _, tok in inspected)
+
+        # Explicit check_existing=False skips existing repo inspection.
+        inspected.clear()
+        resp_skip = client.post(
+            "/api/v1/quote",
+            headers=_auth("api-tok"),
+            json={
+                "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "variants": ["4.0bpw", "6.0bpw"],
+                "provider": "runpod",
+                "check_existing": False,
+            },
+        )
+        assert resp_skip.status_code == 200
+        body_skip = resp_skip.json()
+        assert body_skip["already_uploaded"] == []
+        assert body_skip["variants_to_run"] == ["4.0", "6.0"]
+        assert inspected == []
+

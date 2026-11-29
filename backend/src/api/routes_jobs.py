@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import time
@@ -137,8 +138,18 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
     variants_to_run = list(payload.variants)
     already_uploaded: list[str] = []
     conflicts: list[dict[str, Any]] = []
-    if payload.check_existing:
-        owner = payload.hf_org or os.environ.get("HF_ORG", "")
+    owner = payload.hf_org or os.environ.get("HF_ORG", "")
+    should_check_existing = (
+        payload.check_existing
+        if payload.check_existing is not None
+        else (payload.size_gb is None and request.app.state.preflight_fn is None and bool(owner))
+    )
+    if should_check_existing:
+        inspect_fn = (
+            functools.partial(inspect_existing_repo, hf_token=os.environ.get("HF_TOKEN", ""))
+            if owner
+            else None
+        )
         plan = plan_exl3_targets(
             payload.model_id,
             payload.variants,
@@ -152,7 +163,7 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
             mtp_bits=payload.mtp_bits,
             ngram_bits=payload.ngram_bits,
             hq=payload.hq,
-            inspect_fn=inspect_existing_repo if owner else None,
+            inspect_fn=inspect_fn,
         )
         variants_to_run = plan["variants_to_run"]
         already_uploaded = plan["already_uploaded"]
