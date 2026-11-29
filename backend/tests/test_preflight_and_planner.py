@@ -386,6 +386,45 @@ def test_evaluate_colab_eligibility_and_auto_router_caps():
         assert q_big_colab["provider_selected"] is None
         assert q_big_colab["fallback_to_runpod"] is False
 
+        # 14B+KL requires 34GB VRAM (A100) and 32B+KL requires 74GB VRAM (H100).
+        elig_14b_kl = evaluate_colab_eligibility(
+            size_gb=28.0, params_b=14.0, kl=True, min_vram=24, colab_pool=pool
+        )
+        assert elig_14b_kl["eligible"] is True
+        assert elig_14b_kl["colab_tier"] == "A100"
+        assert elig_14b_kl["min_vram_gb"] == 34
+
+        q_14b_kl = quote_job(
+            model_id="Qwen/Qwen2.5-14B-Instruct",
+            variants=["4.0"],
+            size_gb=28.0,
+            params_b=14.0,
+            kl=True,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_14b_kl["provider_selected"] == "colab"
+        assert q_14b_kl["colab_tier"] == "A100"
+        assert q_14b_kl["min_vram_gb"] == 34
+
+        q_32b_kl = quote_job(
+            model_id="Qwen/Qwen2.5-32B-Instruct",
+            variants=["4.0"],
+            size_gb=64.0,
+            params_b=32.0,
+            kl=True,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_32b_kl["provider_selected"] == "colab"
+        assert q_32b_kl["colab_tier"] == "H100"
+        assert q_32b_kl["min_vram_gb"] == 74
+
+        # RunPod quote also carries min_vram_gb.
+        assert q_big_auto["min_vram_gb"] >= 24
+
         # Pool cooling down -> falls back on auto with concrete pool reason.
         pool.set_cooldown(acc["id"], 600.0, error="preempted")
         res_cd = evaluate_colab_eligibility(size_gb=14.0, params_b=7.0, colab_pool=pool)

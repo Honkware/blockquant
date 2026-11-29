@@ -105,8 +105,9 @@ def create_app(
     resolved_colab_elig = colab_eligibility_fn
     if resolved_colab_elig is None and "colab" in backend_map:
         colab_be = backend_map["colab"]
+        elig_pool = None if (owns_pool and not owns_backends) else pool
         resolved_colab_elig = lambda **kw: evaluate_colab_eligibility(
-            colab_pool=pool,
+            colab_pool=elig_pool,
             colab_backend=colab_be,
             **kw,
         )

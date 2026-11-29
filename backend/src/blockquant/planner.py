@@ -513,6 +513,7 @@ def evaluate_colab_eligibility(
         "gpu_type": prof["gpu_type"],
         "gpu_name": prof["gpu_name"],
         "vram_gb": prof["vram_gb"],
+        "min_vram_gb": req_vram,
         "speed": prof["speed"],
         "min_disk_gb": req_disk,
         "min_ram_gb": req_ram,
@@ -711,6 +712,13 @@ def quote_job(
                 "cloud_type": None,
                 "gpu_count": int(gpu_count),
                 "vram_gb": None,
+                "min_vram_gb": vram_floor(
+                    size_gb=size_gb,
+                    sc=sc,
+                    kl=kl,
+                    gpu_count=gpu_count,
+                    min_vram=min_vram,
+                ),
                 "hourly_usd": None,
                 "fallback_gpu_type": None,
                 "fallback_cloud_type": None,
@@ -770,6 +778,10 @@ def quote_job(
             "cloud_type": "COLAB",
             "gpu_count": 1,
             "vram_gb": colab_info.get("vram_gb"),
+            "min_vram_gb": int(
+                colab_info.get("min_vram_gb")
+                or vram_floor(size_gb=size_gb, sc=sc, kl=kl, gpu_count=1, min_vram=min_vram)
+            ),
             "hourly_usd": 0.0,
             "fallback_gpu_type": None,
             "fallback_cloud_type": None,
@@ -901,6 +913,13 @@ def quote_job(
         "cloud_type": cloud_type,
         "gpu_count": int(gpu_count),
         "vram_gb": vram_gb,
+        "min_vram_gb": vram_floor(
+            size_gb=size_gb,
+            sc=sc,
+            kl=(kl and split is None),
+            gpu_count=gpu_count,
+            min_vram=min_vram,
+        ),
         "hourly_usd": hourly_usd,
         "fallback_gpu_type": fallback_gpu_type,
         "fallback_cloud_type": fallback_cloud_type,
