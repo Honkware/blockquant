@@ -789,6 +789,12 @@ def retry_job(
     if already_uploaded:
         new_cfg["already_uploaded"] = already_uploaded
 
+    if not new_cfg.get("donor_repo"):
+        for out_item in completed_outputs:
+            if isinstance(out_item, dict) and out_item.get("donor") and out_item.get("hf_repo_id"):
+                new_cfg["donor_repo"] = str(out_item["hf_repo_id"])
+                break
+
     # Recompute quote outside the SQLite write transaction so catalog/balance I/O never holds BEGIN IMMEDIATE.
     settings = db.get_settings()
     size_gb = _safe_positive_float(old_cfg.get("size_gb")) or _safe_positive_float(old_quote.get("size_gb"))
@@ -799,8 +805,14 @@ def retry_job(
     new_cfg["size_gb"] = size_gb
     kl_eval = settings.get("kl_eval", True) if old_cfg.get("kl_eval") is None else old_cfg.get("kl_eval")
     kl_split = bool(settings.get("kl_split", True))
-    needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
-    donor_bpw = old_cfg.get("donor_bpw") or old_quote.get("donor_bpw")
+    if not new_cfg.get("sc") or new_cfg.get("donor_repo"):
+        needs_donor = False
+        donor_bpw = None
+        new_cfg["donor_bpw"] = None
+        new_cfg.pop("needs_donor", None)
+    else:
+        needs_donor = bool(old_cfg.get("needs_donor", old_quote.get("needs_donor", False)))
+        donor_bpw = old_cfg.get("donor_bpw") or old_quote.get("donor_bpw")
     provider_req = (old.get("provider_requested") or "auto").strip().lower()
 
     gpus, balance = _runpod_catalog_and_balance(request, gpu_count)
