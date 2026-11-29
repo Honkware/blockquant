@@ -1,111 +1,54 @@
-# Contributing to BlockQuant
+# Contributing
 
-Thanks for your interest. BlockQuant is small and opinionated; the
-fastest path to a merged PR is to match the existing shapes.
+## Development setup
 
-## Setup
-
-```bash
-git clone https://github.com/Honkware/blockquant.git
-cd blockquant
-
-# Only for regenerating backend/arch_support.json and the local pipeline
-git clone https://github.com/turboderp-org/exllamav3.git
-
-# Python backend
-cd backend
-python -m venv venv
-./venv/bin/pip install -r requirements.txt
-
-# Node bot
-cd .. && npm install
-
-# Config
-cp .env.example .env
-# Fill in HF_TOKEN at minimum; RUNPOD_API_KEY if working on the runpod provider
-```
-
-## Running tests
+Requirements: Python 3.12+ (with `uv` recommended) and Node.js 20+.
 
 ```bash
-# Node side
+# Node thin bot dependencies and checks
+npm ci
 npm run check
 
-# Backend mocked tests
+# Python control plane dependencies and tests
 cd backend
-./venv/bin/pip install -r requirements-test.txt
-PYTHONPATH=src ./venv/bin/pytest tests -q
+uv venv .venv
+uv pip install --python .venv/bin/python -r requirements-test.txt
+.venv/bin/pytest tests -v --tb=short
 ```
 
-The provider tests are fully mocked: no GPU, no real RunPod or HF API
-calls, so they run anywhere CI can install the lightweight test deps.
+All tests in `tests/` and `backend/tests/` run offline with no GPU, no live Discord connection, and no external API keys.
 
-The local cached-model pipeline test is opt-in. Set `BLOCKQUANT_TEST_WORKSPACE`
-to a workspace that already contains `{model_id}/model/config.json` under the
-normal BlockQuant cache layout. Override the default model with
-`BLOCKQUANT_TEST_MODEL_ID` if needed.
+## Architecture boundaries
 
-CI (`.github/workflows/test.yml`) runs the backend tests on Python 3.10,
-3.11 and 3.12, and `npm run check` for the bot.
+- `src/` is a thin Discord adapter over the FastAPI control plane (`src/services/controlPlane.js`). Do not spawn Python subprocesses or persist job JSON files from Node.
+- `backend/src/api/` owns HTTP routes, bearer auth (`BLOCKQUANT_API_TOKEN` and `BLOCKQUANT_ADMIN_TOKEN`), SQLite WAL state, SSE streaming, and background job execution (`JobExecutor`).
+- `backend/src/blockquant/runner/` is a portable execution package staged onto Colab and RunPod runtimes by `RemoteJobRunner` and invokable locally via `python -m blockquant`. Paths come strictly from `BQ_WORK_ROOT`, `BQ_CONFIG_PATH`, `BQ_RESULT_PATH`, and `BQ_EVENTS_PATH`.
+- `backend/src/blockquant/selfcal/` is vendored and SHA-256 locked by `VENDOR_MANIFEST.json`. Do not edit files in `selfcal/` without updating the manifest and running `tests/test_selfcal_vendor.py`.
 
-## Adding a new provider
+## Implementing a ComputeBackend
 
-The provider ABC lives at
-[`backend/src/blockquant/providers/base.py`](backend/src/blockquant/providers/base.py).
-Three methods are required (`launch`, `terminate`, `run`), seven more
-are optional with safe defaults (`wait_for_active`, `bootstrap`,
-`run_pipeline`, `get_progress`, `is_pipeline_running`, `sync_outputs`,
-`get_result`, `get_cost_per_hour`).
+Compute providers implement `ComputeBackend` in `backend/src/blockquant/providers/base.py`:
 
-Reference implementation: **[`providers/runpod/`](backend/src/blockquant/providers/runpod/)** -
-the canonical example of the SSH + retry-on-transient-network-error
-pattern. Read it before writing a new provider.
+- `capabilities()` returning `BackendCapabilities` (max GPU count, SSH/spot-resume/disk flags, supported GPU tiers, billing unit)
+- `quota_status()` returning `QuotaStatus` (availability, unit, balance, rate per hour, provider details)
+- `provision(spec)` and `wait_ready(handle, timeout_s)`
+- `is_alive(handle)` and `heartbeat(handle)`
+- `exec(handle, cmd, timeout_s, env)` and `spawn_detached(handle, cmd, log_path, pid_path, env)`
+- `upload_bytes(handle, data, remote_path, mode)` and `download_bytes(handle, remote_path)`
+- `tail_log(handle, log_path, offset_bytes)` returning `LogChunk(text, next_offset)`
+- `terminate(handle)`
+- optional `bootstrap(handle)` hook for preparing Python and ExLlamaV3 on fresh runtimes
 
-Checklist for a new provider PR:
+`RemoteJobRunner` (`backend/src/blockquant/orchestrator.py`) drives any `ComputeBackend` identically: provisioning, bootstrapping, staging the runner bundle, uploading a `0600` config file, spawning the runner, tailing JSONL progress events, renewing leases, signaling `PreemptedRun` on runtime loss, and terminating the instance inside `finally`.
 
-1. **Implement the ABC.** Subclass `Provider`, fill in the three required
-   methods, override the optional hooks your backend actually needs.
-2. **Wrap every network-touching call** in retry+reconnect for transient
-   errors. The four resilience patterns are visible in
-   `providers/runpod/provider.py`: `_get_pod_resilient`, `run()`'s retry wrapper,
-   `_sftp_put_with_retry`, and `_upload_directory`'s per-file retry.
-3. **Add a test file** at `backend/tests/providers/test_{name}_provider.py`
-   modelled on `test_runpod_provider.py` (~25 tests, full mock coverage).
-4. **Register the provider** in
-   [`backend/src/blockquant/providers/__init__.py`](backend/src/blockquant/providers/__init__.py).
-5. **Wire it into the bot.** `/quant` has no provider option; `src/commands/quant.js`
-   sets `provider = 'runpod'` and only that path is live, so a new provider
-   means adding the option in
-   [`src/commands/definitions.js`](src/commands/definitions.js) and a path for it there.
-6. **Add config fields** to `QuantConfig` in
-   [`backend/src/blockquant/models.py`](backend/src/blockquant/models.py)
-   and the corresponding pass-through in
-   [`backend/src/api/main.py`](backend/src/api/main.py).
-7. **Document the env vars** in `.env.example`.
+See `backend/src/blockquant/providers/colab/backend.py` and `backend/src/blockquant/providers/runpod/backend.py` for the two built-in implementations.
 
-## Code style
+## Adding new architectures
 
-- Python 3.10+ type hints (`X | None`, not `Optional[X]`).
-- No comments stating *what* the code does; only *why* when non-obvious.
-- Tests are mocked-only (no real network calls in `tests/`).
-- Provider error messages should tell the user *what to do*, not just
-  *what failed*.
+`backend/arch_support.json` lists the ExLlamaV3 architectures and default vision-tower bitrates checked at preflight. Keep `backend/src/blockquant/runtime_pins.py` and `docker/Dockerfile.runpod` in lockstep when bumping `EXLLAMAV3_REF` or wheel pins (enforced by `backend/tests/test_runtime_pins.py`).
 
-## What gets rejected
+## Debugging remote runs
 
-- New providers without tests.
-- Code that hardcodes a model / org / token / pod ID.
-- Anything that re-introduces a `hasattr(provider, ...)` check;
-  extend the ABC instead.
-- Adding back debug scripts with API keys baked in.
-- A `CLAUDE.md` written specifically for this repo (out of scope).
-
-## Filing issues
-
-For bug reports: include the relevant log tail (use the dashboard's
-"raw tail" view if it's a quant-pipeline issue), your provider name +
-GPU choice, and the exact command you ran.
-
-For feature requests: especially welcome are new provider implementations
-(Vast.ai, Hyperstack, Crusoe), Hessian/calibration cache tooling, and
-provenance-receipt schema work; see the project notes for more.
+- Inspect job state and run history via `bq jobs get <job_id>` or `GET /api/v1/jobs/<job_id>`.
+- Replay structured runner events via `bq jobs events <job_id>` or `GET /api/v1/jobs/<job_id>/events` (supports `Last-Event-ID`).
+- For RunPod pods left running after a hard crash, use `backend/scripts/pod_watchdog.py` and `backend/scripts/rescue_upload.py`.

@@ -1,153 +1,82 @@
-# Local Setup
+# Local Development and Deployment
 
-The Discord bot runs quantization jobs on RunPod via `backend/scripts/run_runpod_job.py` (see `README.md`). This document covers setting up the Python backend and Discord bot locally for development, testing, and deployment.
+## Running locally without Docker
 
-## Prerequisites
-
-- Python 3.10+ (3.12 recommended)
-- Node.js 20+
-- Git
-- NVIDIA CUDA GPU (only required if running local quantization directly)
-
-## 1. Clone and Enter the Repo
-
-```bash
-cd path/to/blockquant
-```
-
-## 2. Python Backend
-
-### 2.1 Create Virtual Environment
+### 1. Start the FastAPI control plane
 
 ```bash
 cd backend
-python -m venv .venv
-source .venv/bin/activate
+uv venv .venv
+uv pip install --python .venv/bin/python -r requirements-test.txt
+uv pip install --python .venv/bin/python --no-deps -e .
+
+export BLOCKQUANT_DB_PATH=/tmp/blockquant.db
+export BLOCKQUANT_API_TOKEN=dev-api-token
+export BLOCKQUANT_ADMIN_TOKEN=dev-admin-token
+export BLOCKQUANT_SECRET_KEY=$(.venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+
+.venv/bin/uvicorn api.main:app --host 127.0.0.1 --port 8000 --app-dir src
 ```
 
-### 2.2 Install Dependencies
+Verify liveness:
 
 ```bash
-pip install -r requirements-test.txt
+curl -s http://127.0.0.1:8000/api/v1/health
 ```
 
-### 2.3 Verify ExLlamaV3 (optional, local GPU only)
+### 2. Start the thin Discord bot
 
-If running local conversions, clone ExLlamaV3 at `exllamav3/` beside the repo root (set `EXLLAMAV3_DIR` if it lives elsewhere) and verify:
-
-```bash
-python -c "import exllamav3; print('ExLlamaV3 OK')"
-```
-
-### 2.4 Start FastAPI Server (optional)
+In a second terminal from the repository root:
 
 ```bash
-cd backend
-export HF_TOKEN="your_huggingface_token"
-.venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
-```
-
-## 3. Discord Bot
-
-### 3.1 Install Node Dependencies
-
-```bash
-cd path/to/blockquant
 npm ci
+export BLOCKQUANT_API_URL=http://127.0.0.1:8000
+export BLOCKQUANT_API_TOKEN=dev-api-token
+export BLOCKQUANT_ADMIN_TOKEN=dev-admin-token
+npm run dev
 ```
 
-### 3.2 Configure Environment
+On startup, the bot registers guild slash commands, queries `GET /api/v1/jobs?status=queued,running&kind=quant` to re-attach SSE progress streams to any active Discord threads, and starts the hourly stale-approval reminder sweep. Restarting the bot does not interrupt running compute jobs; the control plane owns job execution and replays missed SSE events via `Last-Event-ID`.
 
-Copy `.env.example` to `.env` in the repo root and set the required values:
-
-```env
-BOT_TOKEN=your_discord_bot_token
-CLIENT_ID=your_discord_app_client_id
-GUILD_ID=your_discord_server_id
-HF_TOKEN=your_huggingface_token
-RUNPOD_API_KEY=your_runpod_api_key
-```
-
-### 3.3 Start the Bot
+### 3. Check in-flight jobs
 
 ```bash
-cd path/to/blockquant
-node src/index.js
+npm run status
 ```
 
-The bot registers slash commands on startup and appears online in your Discord server.
+`scripts/status.mjs` queries `GET /api/v1/jobs?status=queued,running` on the control plane and exits 1 if any jobs are active.
 
-## 4. Verify Everything Works
+## Running the portable runner directly on a local CUDA GPU
 
-### 4.1 API Health Check
+If you have a local CUDA GPU with `exllamav3` installed (see `backend/pyproject.toml` `[project.optional-dependencies].ml`), you can invoke the same `blockquant.runner` package directly without Discord or the FastAPI server:
 
 ```bash
-curl -s http://localhost:8000/health
+python -m blockquant \
+  --model Qwen/Qwen3-8B \
+  --variants 4.0 \
+  --hf-org Honkware \
+  --provider local \
+  --work-root /tmp/blockquant-work
 ```
 
-### 4.2 Test Suites
+## Running the test suites
 
 ```bash
-# Node lint + unit tests
-npm run check
-
-# Python mocked test suite
+# Python tests (660+ offline tests)
 cd backend && .venv/bin/pytest tests -v --tb=short
+
+# Node lint and Vitest tests
+npm run check
 ```
 
-## 5. RunPod Cloud Provider
-
-1. Sign up at https://runpod.io and get an API key from your dashboard
-2. Generate an SSH key pair (if you don't have one):
-   ```bash
-   ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa -N ""
-   ```
-3. Add your public key to RunPod:
-   ```bash
-   runpod ssh add-key --public-key ~/.ssh/id_rsa.pub
-   ```
-4. Set `RUNPOD_API_KEY` in your environment or `.env`.
-5. Use `/quant` in Discord, or run the CLI directly:
-   ```bash
-   python backend/scripts/run_runpod_job.py --model <model_id> --variants 4.5 --gpu "NVIDIA H100 80GB HBM3"
-   ```
-
-## Deploying a change
-
-A `/quant` run takes hours and a `/catbench` run takes 20 minutes, both on paid
-GPUs, so check before you restart:
+## Production Docker Compose deploy
 
 ```bash
-npm run --silent status && pm2 restart blockquant
+cp .env.example .env
+# Edit .env with tokens, Discord IDs, HF credentials, Colab OAuth / RunPod keys, and CADDY_DOMAIN
+docker compose config --no-interpolate
+docker compose up -d --build
+docker compose ps
 ```
 
-`npm run status` lists every controller still running and exits non-zero if
-there is one, so the `&&` holds the restart back. Restarting anyway is safe for
-the work itself (controllers are reparented to init and pm2's tree kill cannot
-reach them, see `src/services/detached.js`), but it is not safe for the Discord
-side of it:
-
-- the progress embed for a running job stops updating and never completes;
-- for `/quant`, the repo cards and the collection are written by the bot after
-  the upload, so they are skipped. Re-run them by hand once the quant lands:
-  `backend/venv/bin/python backend/scripts/publish_quant.py --base <model_id>`;
-- for `/catbench`, the result JSON is left in `backend/logs/` and nothing posts it.
-
-The bot logs both cases on the next boot ("controller survived the restart",
-"finished while the bot was down") with the log file to watch.
-
-## Troubleshooting
-
-### "ExLlamaV3 convert.py not found"
-
-Set `EXLLAMAV3_DIR` environment variable to the absolute path of your `exllamav3/` directory.
-
-### Discord commands not appearing
-
-- Make sure `CLIENT_ID` and `GUILD_ID` are correct in `.env`
-- The bot needs `applications.commands` scope in your Discord app
-- Restart the bot after adding new commands
-
-### Download or quantize stage seems slow
-
-Large models (35B+) can take 20-40 minutes to download and hours to quantize. Check the controller log under `backend/logs/` for Hugging Face Hub or RunPod pod errors.
+`docker-compose.yml` isolates `api` on the internal bridge network (no published host ports), persists SQLite WAL state on `blockquant-data:/data`, starts `bot` only after `api` passes its `/api/v1/health` healthcheck, and exposes only `/api/*` and `/auth/colab/*` through `caddy` on ports 80 and 443.

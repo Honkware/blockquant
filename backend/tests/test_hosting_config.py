@@ -78,3 +78,52 @@ def test_caddyfile_proxies_api_sse_and_colab_oauth_only():
     assert "path /auth/colab/*" in text
     assert "reverse_proxy api:8000" in text
     assert "respond 404" in text
+
+
+def test_env_example_and_docs_have_current_keys_and_no_stale_references():
+    env_text = (REPO / ".env.example").read_text(encoding="utf-8")
+    for required_key in (
+        "BLOCKQUANT_API_URL=",
+        "BLOCKQUANT_API_TOKEN=",
+        "BLOCKQUANT_ADMIN_TOKEN=",
+        "BLOCKQUANT_SECRET_KEY=",
+        "BLOCKQUANT_DB_PATH=",
+        "CADDY_DOMAIN=",
+        "COLAB_OAUTH_CLIENT_ID=",
+        "COLAB_OAUTH_CLIENT_SECRET=",
+        "COLAB_OAUTH_REDIRECT_URI=",
+        "BLOCKQUANT_CHECKPOINT_REPO=",
+        "RUNPOD_SSH_KEY_PATH=",
+    ):
+        assert required_key in env_text
+
+    doc_paths = [
+        REPO / ".env.example",
+        REPO / "README.md",
+        REPO / "CONTRIBUTING.md",
+        REPO / "docs" / "API.md",
+        REPO / "docs" / "COLAB.md",
+        REPO / "docs" / "RUNPOD.md",
+        REPO / "docs" / "LOCAL.md",
+        REPO / "docs" / "RECEIPTS.md",
+    ]
+    stale_tokens = (
+        "celery",
+        "redis",
+        "log_dashboard",
+        "Field Journal",
+        "KIMI_",
+        "CHAT_",
+        "data/jobs.json",
+        "EXLLAMAV3_DIR",
+        "PYTHON_BIN",
+        "pipeline.py",
+        "detached.js",
+    )
+    for path in doc_paths:
+        assert path.is_file(), f"Missing doc file: {path}"
+        content = path.read_text(encoding="utf-8")
+        low = content.lower()
+        for tok in stale_tokens:
+            assert tok.lower() not in low, f"Stale reference {tok!r} found in {path.name}"
+
