@@ -234,3 +234,70 @@ def test_oauth_refresh_success_invalid_grant_and_transient_error():
     finally:
         client.close()
         db.close()
+
+
+def test_pool_helpers_select_lease_label_remove_and_google_token_env(monkeypatch):
+    seen_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json={"access_token": "at-google-env", "expires_in": 3600})
+
+    monkeypatch.delenv("COLAB_OAUTH_TOKEN_URL", raising=False)
+    monkeypatch.setenv("GOOGLE_OAUTH_TOKEN_URL", "https://google-oauth.local/token")
+
+    now = [1000.0]
+    db = Database(":memory:")
+    client = _mock_client(_handler)
+    try:
+        pool = ColabAccountPool(
+            db,
+            secret_key="pool-helpers-key",
+            http_client=client,
+            _now=lambda: now[0],
+        )
+        a_pro = pool.add_account(
+            label="ops-pro",
+            email="pro@honkware.test",
+            refresh_token="rt-pro",
+            tier="pro",
+            cu_balance=90.0,
+        )
+        a_plus = pool.add_account(
+            label="ops-plus",
+            email="plus@honkware.test",
+            refresh_token="rt-plus",
+            tier="pro_plus",
+            cu_balance=140.0,
+        )
+        assert a_plus.id == a_plus["id"]
+        assert a_plus.healthy is True
+        assert a_plus.status == "active"
+        assert pool.get_refresh_token(a_plus.id) == "rt-plus"
+
+        chosen = pool.select_account(gpu_tier="H100")
+        assert chosen is not None and chosen.label == "ops-plus"
+
+        lease = pool.acquire_lease(a_plus.id, job_id="job-lease-1")
+        assert lease.account_id == a_plus.id
+        pool.release_lease(lease)
+        assert db._read("SELECT * FROM leases") == []
+
+        pool.mark_cooldown(a_plus.id, seconds=300.0, error="preempted")
+        fallback = pool.select_account(gpu_tier="H100")
+        assert fallback is not None and fallback.label == "ops-pro"
+
+        pool.mark_cooldown(a_pro.id, seconds=300.0)
+        assert pool.select_account(gpu_tier="A100") is None
+
+        tok = pool.refresh_access_token(a_pro.id, force=True)
+        assert tok == "at-google-env"
+        assert seen_urls == ["https://google-oauth.local/token"]
+
+        assert pool.remove_account("ops-pro") is True
+        assert pool.remove_account("ops-pro") is False
+        assert pool.get_account(a_pro.id) is None
+    finally:
+        client.close()
+        db.close()
+

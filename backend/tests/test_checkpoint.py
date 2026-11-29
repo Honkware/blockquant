@@ -662,3 +662,44 @@ def test_checkpoint_prefix_normalization_prune_guard_and_fallback(tmp_path, monk
     )
     assert run_job(cfg, paths) == 0
     assert cli_hub.deleted_folders == ["jobs/fallback-job-9"]
+
+
+def test_checkpoint_sync_facade_push_pull_measure_and_prune(tmp_path):
+    from blockquant.runner.checkpoint import CheckpointSync
+
+    hub = _FakeDatasetHub(tmp_path)
+    sync = CheckpointSync(
+        repo_id="honkware/bq-checkpoints",
+        prefix="jobs/sync-1",
+        token="hf-sync-tok",
+        api=hub,
+        download_fn=hub.download,
+    )
+
+    src = tmp_path / "src_sync"
+    src.mkdir()
+    (src / "layer_000.bin").write_bytes(b"LAYER0_STATE")
+    (src / "measure.json").write_text(
+        json.dumps({"model.layers.0.self_attn.q_proj": {"err": 0.015}}),
+        encoding="utf-8",
+    )
+    assert sync.push(src, stage="sc_measure") is True
+
+    dst = tmp_path / "dst_sync"
+    assert sync.pull(dst) is True
+    assert (dst / "layer_000.bin").read_bytes() == b"LAYER0_STATE"
+    assert json.loads((dst / "measure.json").read_text(encoding="utf-8"))["model.layers.0.self_attn.q_proj"]["err"] == 0.015
+
+    # Missing/corrupt manifest fails closed with False.
+    empty_sync = CheckpointSync(
+        repo_id="honkware/bq-checkpoints",
+        prefix="jobs/missing-prefix",
+        token="hf-sync-tok",
+        api=hub,
+        download_fn=hub.download,
+    )
+    assert empty_sync.pull(tmp_path / "dst_missing") is False
+
+    assert sync.prune() is True
+    assert hub.deleted_folders == ["jobs/sync-1"]
+

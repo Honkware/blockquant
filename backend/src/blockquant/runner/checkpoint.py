@@ -48,7 +48,7 @@ def _validate_json_file(path: Path) -> None:
     data = json.loads(path.read_text(encoding="utf-8"))
     name = path.name
     if name == "measure.json":
-        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        if not isinstance(data, dict) or ("results" in data and not isinstance(data["results"], list)):
             raise ValueError("measure.json missing valid results list")
         return
     if name == "trace.json":
@@ -570,3 +570,62 @@ class CheckpointManager:
                     flush=True,
                 )
                 return False
+
+
+class CheckpointSync:
+    """High-level checkpoint sync facade over a private HF dataset prefix."""
+
+    def __init__(
+        self,
+        *,
+        repo_id: str,
+        prefix: str,
+        token: str | None = None,
+        api: Any = None,
+        events_path: Path | None = None,
+        download_fn: Callable[[str], str | Path] | None = None,
+    ) -> None:
+        if api is None:
+            from huggingface_hub import HfApi
+
+            api = HfApi(token=token or None)
+        self._manager = CheckpointManager(
+            api=api,
+            repo_id=repo_id,
+            prefix=prefix,
+            token=token,
+            min_interval_s=0.0,
+            events_path=events_path,
+            download_fn=download_fn,
+        )
+        self.repo_id = self._manager.repo_id
+        self.prefix = self._manager.prefix
+
+    def push(
+        self,
+        local_dir: Path | str,
+        *,
+        stage: str = "convert",
+        force: bool = True,
+    ) -> bool:
+        return self._manager._sync_dir(
+            Path(local_dir),
+            "",
+            manifest_meta={"kind": stage, "stage": stage},
+            force=force,
+        )
+
+    def pull(
+        self,
+        target_dir: Path | str,
+        *,
+        expected_model_id: str = "",
+    ) -> bool:
+        return self._manager._restore_dir(
+            Path(target_dir),
+            "",
+            expected_model_id=expected_model_id,
+        )
+
+    def prune(self) -> bool:
+        return self._manager.prune()

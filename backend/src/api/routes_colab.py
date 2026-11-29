@@ -18,6 +18,7 @@ from blockquant.providers.colab.pool import DEFAULT_OAUTH_TOKEN_URL, SecretKeyEr
 router = APIRouter()
 
 DEFAULT_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+DEFAULT_OAUTH_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 DEFAULT_OAUTH_SCOPES = "https://www.googleapis.com/auth/colaboratory openid email"
 OAUTH_STATE_KIND = "colab_oauth_state"
 DEFAULT_OAUTH_STATE_TTL_S = 600.0
@@ -43,6 +44,7 @@ def _oauth_auth_url(request: Request) -> str:
     return (
         getattr(request.app.state, "colab_oauth_auth_url", None)
         or os.environ.get("COLAB_OAUTH_AUTH_URL")
+        or os.environ.get("GOOGLE_OAUTH_AUTH_URL")
         or DEFAULT_OAUTH_AUTH_URL
     ).strip()
 
@@ -51,7 +53,18 @@ def _oauth_token_url(request: Request) -> str:
     return (
         getattr(request.app.state, "colab_oauth_token_url", None)
         or os.environ.get("COLAB_OAUTH_TOKEN_URL")
+        or os.environ.get("GOOGLE_OAUTH_TOKEN_URL")
         or DEFAULT_OAUTH_TOKEN_URL
+    ).strip()
+
+
+def _oauth_userinfo_url(request: Request) -> str:
+    return (
+        getattr(request.app.state, "colab_oauth_userinfo_url", None)
+        or os.environ.get("COLAB_OAUTH_USERINFO_URL")
+        or os.environ.get("GOOGLE_OAUTH_USERINFO_URL")
+        or os.environ.get("GOOGLE_USERINFO_URL")
+        or DEFAULT_OAUTH_USERINFO_URL
     ).strip()
 
 
@@ -122,6 +135,7 @@ def colab_oauth_start(
     if redirect:
         return RedirectResponse(url=auth_url, status_code=302)
     return {
+        "url": auth_url,
         "auth_url": auth_url,
         "state": state,
         "expires_in": int(ttl_s),
@@ -168,40 +182,56 @@ def colab_oauth_callback(
     oauth_http = getattr(request.app.state, "oauth_client", None)
     owns_http = oauth_http is None
     http = oauth_http or httpx.Client(timeout=20.0)
+    email = ""
     try:
-        resp = http.post(_oauth_token_url(request), data=form)
-    except httpx.RequestError as exc:
-        raise HTTPException(status_code=502, detail="Failed to reach Google OAuth token endpoint") from exc
+        try:
+            resp = http.post(_oauth_token_url(request), data=form)
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail="Failed to reach Google OAuth token endpoint") from exc
+
+        try:
+            tok_body = resp.json()
+        except ValueError:
+            tok_body = {}
+        if not isinstance(tok_body, dict):
+            tok_body = {}
+
+        if resp.status_code != 200:
+            err_code = str(tok_body.get("error") or f"HTTP {resp.status_code}")[:80]
+            raise HTTPException(status_code=400, detail=f"OAuth token exchange failed ({err_code})")
+
+        refresh_token = str(tok_body.get("refresh_token") or "").strip()
+        if not refresh_token:
+            raise HTTPException(
+                status_code=400,
+                detail="OAuth token response did not include a refresh_token (ensure prompt=consent)",
+            )
+
+        access_token = str(tok_body.get("access_token") or "").strip() or None
+        expires_in = tok_body.get("expires_in")
+        token_expiry: float | None = None
+        if expires_in is not None:
+            try:
+                token_expiry = time.time() + max(60.0, float(expires_in))
+            except (TypeError, ValueError):
+                token_expiry = None
+
+        email = str(tok_body.get("email") or "").strip()
+        if not email and access_token:
+            try:
+                ui_resp = http.get(
+                    _oauth_userinfo_url(request),
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                if ui_resp.status_code == 200:
+                    ui_body = ui_resp.json()
+                    if isinstance(ui_body, dict):
+                        email = str(ui_body.get("email") or "").strip()
+            except Exception:
+                pass
     finally:
         if owns_http:
             http.close()
-
-    try:
-        tok_body = resp.json()
-    except ValueError:
-        tok_body = {}
-    if not isinstance(tok_body, dict):
-        tok_body = {}
-
-    if resp.status_code != 200:
-        err_code = str(tok_body.get("error") or f"HTTP {resp.status_code}")[:80]
-        raise HTTPException(status_code=400, detail=f"OAuth token exchange failed ({err_code})")
-
-    refresh_token = str(tok_body.get("refresh_token") or "").strip()
-    if not refresh_token:
-        raise HTTPException(
-            status_code=400,
-            detail="OAuth token response did not include a refresh_token (ensure prompt=consent)",
-        )
-
-    access_token = str(tok_body.get("access_token") or "").strip() or None
-    expires_in = tok_body.get("expires_in")
-    token_expiry: float | None = None
-    if expires_in is not None:
-        try:
-            token_expiry = time.time() + max(60.0, float(expires_in))
-        except (TypeError, ValueError):
-            token_expiry = None
 
     try:
         account = pool.enroll_account(
@@ -211,7 +241,7 @@ def colab_oauth_callback(
             token_expiry=token_expiry,
             client_id=client_id or None,
             client_secret=client_secret or None,
-            email=str(tok_body.get("email") or "").strip() or None,
+            email=email or None,
             tier=str(meta.get("tier") or "pro"),
             max_concurrency=int(meta.get("max_concurrency") or 1),
         )
@@ -220,7 +250,13 @@ def colab_oauth_callback(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    return {"enrolled": True, "account": account}
+    return {
+        "enrolled": True,
+        "id": account["id"],
+        "label": account["label"],
+        "email": account["email"],
+        "account": account,
+    }
 
 
 @router.get("/api/v1/colab/accounts", dependencies=[Depends(require_admin_token)])
