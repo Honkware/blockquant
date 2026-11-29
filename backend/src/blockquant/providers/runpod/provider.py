@@ -68,7 +68,7 @@ b=$(oom)
 rc=$?
 a=$(oom)
 case "$a$b" in *[!0-9]*|"") k="?" ;; *) k=$((a - b)) ;; esac
-echo "[exit] code=$rc oom_kills=$k mem_limit=$(mem)"
+printf '\n[exit] code=%s oom_kills=%s mem_limit=%s\n' "$rc" "$k" "$(mem)"
 """
 
 class RunPodProvider(Provider):

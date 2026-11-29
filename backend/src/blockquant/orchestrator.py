@@ -51,7 +51,7 @@ before=$(oom_count); before=${before:-0}
 rc=$?
 after=$(oom_count); after=${after:-0}
 delta=$((after - before))
-echo "[exit] code=$rc oom_kills=$delta mem_limit=$(mem_limit)"
+printf '\n[exit] code=%s oom_kills=%s mem_limit=%s\n' "$rc" "$delta" "$(mem_limit)"
 exit $rc
 """
 
@@ -450,11 +450,14 @@ class RemoteJobRunner:
                 try:
                     chunk = backend.tail_log(handle, events_path, offset_bytes=events_offset)
                 except Exception:
-                    return
-                if chunk.next_offset > events_offset or chunk.text:
-                    events_offset = chunk.next_offset
-                    last_activity = self._now()
-                buf = events_partial + chunk.text
+                    chunk = None
+                text = ""
+                if chunk is not None:
+                    if chunk.next_offset > events_offset or chunk.text:
+                        events_offset = chunk.next_offset
+                        last_activity = self._now()
+                    text = chunk.text
+                buf = events_partial + text
                 if buf:
                     # Split strictly on LF so RFC-8259 JSON strings containing U+2028/U+2029 stay intact.
                     parts = buf.split("\n")
