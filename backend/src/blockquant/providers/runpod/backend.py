@@ -69,6 +69,8 @@ class _SSHSlot:
     lock: threading.RLock = field(default_factory=threading.RLock)
     client: Any | None = None
     endpoint: tuple[str, int] | None = None
+    evicted: bool = False
+    evicted_event: threading.Event = field(default_factory=threading.Event)
 
 
 def _trim_incomplete_utf8(raw: bytes) -> bytes:
@@ -111,6 +113,8 @@ class RunPodBackend(ComputeBackend):
         api_key: str = "",
         *,
         ssh_key_path: str | Path = "",
+        rest_url: str | None = None,
+        graphql_url: str | None = None,
         default_image: str = "",
         default_volume_gb: int = 10,
         default_container_disk_gb: int = 150,
@@ -129,7 +133,22 @@ class RunPodBackend(ComputeBackend):
         if not resolved_key:
             raise ValueError("RunPod API key required (pass api_key or set RUNPOD_API_KEY)")
         self.api_key = resolved_key
-        self._ssh_key_path = Path(ssh_key_path) if ssh_key_path else self.DEFAULT_SSH_KEY
+
+        base_url = (os.environ.get("RUNPOD_API_BASE_URL") or "").strip().rstrip("/")
+        self.rest_url = (
+            (rest_url or "").strip()
+            or (os.environ.get("RUNPOD_REST_URL") or "").strip()
+            or (f"{base_url}/v1" if base_url else REST_BASE_URL)
+        ).rstrip("/")
+        self.graphql_url = (
+            (graphql_url or "").strip()
+            or (os.environ.get("RUNPOD_GRAPHQL_URL") or "").strip()
+            or (f"{base_url}/graphql" if base_url else GRAPHQL_URL)
+        ).rstrip("/")
+
+        raw_ssh = str(ssh_key_path).strip() if ssh_key_path else os.environ.get("RUNPOD_SSH_KEY_PATH", "").strip()
+        self._ssh_key_explicit = bool(raw_ssh)
+        self._ssh_key_path = Path(raw_ssh) if raw_ssh else self.DEFAULT_SSH_KEY
         self._pubkey: str | None = None
         self._key_lock = threading.Lock()
 
@@ -157,6 +176,7 @@ class RunPodBackend(ComputeBackend):
         self._gpu_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
         self._pool_guard = threading.Lock()
         self._ssh_pool: dict[str, _SSHSlot] = {}
+        self._terminated_ids: set[str] = set()
         self._paramiko: Any | None = None
 
         logging.getLogger("paramiko.transport").setLevel(logging.ERROR)
@@ -219,7 +239,7 @@ class RunPodBackend(ComputeBackend):
         for attempt in range(retries):
             try:
                 resp = self._http.post(
-                    GRAPHQL_URL,
+                    self.graphql_url,
                     json=payload,
                     headers=self._auth_headers(),
                 )
@@ -316,7 +336,9 @@ class RunPodBackend(ComputeBackend):
     def provision(self, spec: ComputeSpec) -> InstanceHandle:
         if spec.gpu_count < 1:
             raise ValueError(f"gpu_count must be >= 1, got {spec.gpu_count}")
-        _, pubkey = self._ensure_ssh_key()
+        pubkey: str | None = None
+        if self._ssh_key_explicit or self._ssh_key_path.is_file():
+            _, pubkey = self._ensure_ssh_key()
 
         gpu_type_ids = list(spec.metadata.get("gpu_type_ids") or [])
         if not gpu_type_ids:
@@ -369,7 +391,9 @@ class RunPodBackend(ComputeBackend):
             cloud_primary_gpu = eligible_gpu_ids[0]
             rate, vram_gb = rates_by_gpu[cloud_primary_gpu]
 
-            env_map = {"PUBLIC_KEY": pubkey, **{str(k): str(v) for k, v in spec.env.items()}}
+            env_map = {str(k): str(v) for k, v in spec.env.items()}
+            if pubkey is not None:
+                env_map = {"PUBLIC_KEY": pubkey, **env_map}
             payload: dict[str, Any] = {
                 "name": pod_name,
                 "imageName": image,
@@ -390,7 +414,7 @@ class RunPodBackend(ComputeBackend):
 
             try:
                 resp = self._http.post(
-                    f"{REST_BASE_URL}/pods",
+                    f"{self.rest_url}/pods",
                     json=payload,
                     headers=self._auth_headers(),
                 )
@@ -409,6 +433,8 @@ class RunPodBackend(ComputeBackend):
                 )
                 resolved_rate, resolved_vram = rates_by_gpu.get(str(resolved_gpu), (rate, vram_gb))
                 cost_hr = float(data.get("costPerHr") or resolved_rate or 0.0)
+                with self._pool_guard:
+                    self._terminated_ids.discard(str(pod_id))
                 return InstanceHandle(
                     backend=self.name,
                     instance_id=str(pod_id),
@@ -444,7 +470,7 @@ class RunPodBackend(ComputeBackend):
         for attempt in range(retries):
             try:
                 resp = self._http.get(
-                    f"{REST_BASE_URL}/pods/{pod_id}",
+                    f"{self.rest_url}/pods/{pod_id}",
                     headers=self._auth_headers(),
                 )
                 if resp.status_code == 404:
@@ -490,27 +516,51 @@ class RunPodBackend(ComputeBackend):
             return "GONE"
         return str(pod.get("desiredStatus") or pod.get("status") or "UNKNOWN").upper()
 
+    def _is_terminated(self, instance_id: str) -> bool:
+        with self._pool_guard:
+            return instance_id in self._terminated_ids
+
+    def _wait_or_evicted(self, slot: _SSHSlot, seconds: float) -> bool:
+        if seconds <= 0:
+            return slot.evicted
+        if self._sleep is time.sleep:
+            return slot.evicted_event.wait(seconds)
+        self._sleep(seconds)
+        return slot.evicted
+
     def _slot_for(self, instance_id: str) -> _SSHSlot:
         with self._pool_guard:
             slot = self._ssh_pool.get(instance_id)
             if slot is None:
                 slot = _SSHSlot()
-                self._ssh_pool[instance_id] = slot
+                if instance_id in self._terminated_ids:
+                    slot.evicted = True
+                    slot.evicted_event.set()
+                else:
+                    self._ssh_pool[instance_id] = slot
             return slot
 
     def _evict_ssh_slot(self, instance_id: str) -> None:
         with self._pool_guard:
+            if len(self._terminated_ids) >= 4096:
+                self._terminated_ids.clear()
+            self._terminated_ids.add(instance_id)
             slot = self._ssh_pool.pop(instance_id, None)
         if slot is None:
             return
-        with slot.lock:
-            if slot.client is not None:
-                try:
-                    slot.client.close()
-                except Exception:
-                    pass
-                slot.client = None
-            slot.endpoint = None
+        slot.evicted = True
+        slot.evicted_event.set()
+        if slot.lock.acquire(blocking=False):
+            try:
+                if slot.client is not None:
+                    try:
+                        slot.client.close()
+                    except Exception:
+                        pass
+                    slot.client = None
+                slot.endpoint = None
+            finally:
+                slot.lock.release()
 
     def _invalidate_ssh_client(self, handle: InstanceHandle, failed_client: Any) -> None:
         slot = self._slot_for(handle.instance_id)
@@ -536,6 +586,8 @@ class RunPodBackend(ComputeBackend):
         key_path, _ = self._ensure_ssh_key()
         slot = self._slot_for(handle.instance_id)
         with slot.lock:
+            if slot.evicted or self._is_terminated(handle.instance_id):
+                raise BackendError(f"Pod {handle.instance_id} was terminated")
             if slot.client is not None:
                 transport = slot.client.get_transport()
                 if transport is not None and transport.is_active():
@@ -551,6 +603,8 @@ class RunPodBackend(ComputeBackend):
 
             last_exc: Exception | None = None
             for attempt in range(max(1, connect_retries)):
+                if slot.evicted or self._is_terminated(handle.instance_id):
+                    raise BackendError(f"Pod {handle.instance_id} was terminated")
                 if deadline is not None and self._now() >= deadline:
                     raise BackendTimeoutError(f"Timed out connecting SSH to pod {handle.instance_id}")
                 endpoint = slot.endpoint
@@ -567,13 +621,15 @@ class RunPodBackend(ComputeBackend):
                     if endpoint is None:
                         last_exc = BackendError(f"Pod {handle.instance_id} has no public SSH port yet")
                         if attempt < connect_retries - 1:
-                            self._sleep(min(2**attempt, 10))
+                            if self._wait_or_evicted(slot, min(2**attempt, 10)):
+                                raise BackendError(f"Pod {handle.instance_id} was terminated")
                             continue
                         raise last_exc
 
                 host, port = endpoint
                 client = paramiko.SSHClient()
                 client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                connected = False
                 try:
                     client.connect(
                         hostname=host,
@@ -583,14 +639,7 @@ class RunPodBackend(ComputeBackend):
                         timeout=self._ssh_connect_timeout_s,
                         banner_timeout=self._ssh_connect_timeout_s,
                     )
-                    transport = client.get_transport()
-                    if transport is not None:
-                        transport.set_keepalive(self._ssh_keepalive_s)
-                    slot.client = client
-                    slot.endpoint = (host, port)
-                    handle.metadata["ssh_host"] = host
-                    handle.metadata["ssh_port"] = port
-                    return client
+                    connected = True
                 except Exception as exc:
                     last_exc = exc
                     try:
@@ -600,13 +649,31 @@ class RunPodBackend(ComputeBackend):
                     slot.endpoint = None
                     handle.metadata.pop("ssh_host", None)
                     handle.metadata.pop("ssh_port", None)
+                    if slot.evicted or self._is_terminated(handle.instance_id):
+                        raise BackendError(f"Pod {handle.instance_id} was terminated") from exc
                     if attempt < connect_retries - 1:
                         wait = min(2**attempt, 10)
                         if deadline is not None:
                             wait = min(wait, max(0.0, deadline - self._now()))
-                        if wait > 0:
-                            self._sleep(wait)
+                        if wait > 0 and self._wait_or_evicted(slot, wait):
+                            raise BackendError(f"Pod {handle.instance_id} was terminated") from exc
                         continue
+
+                if connected:
+                    if slot.evicted or self._is_terminated(handle.instance_id):
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                        raise BackendError(f"Pod {handle.instance_id} was terminated")
+                    transport = client.get_transport()
+                    if transport is not None:
+                        transport.set_keepalive(self._ssh_keepalive_s)
+                    slot.client = client
+                    slot.endpoint = (host, port)
+                    handle.metadata["ssh_host"] = host
+                    handle.metadata["ssh_port"] = port
+                    return client
             raise BackendError(f"SSH connect failed for pod {handle.instance_id}: {last_exc}") from last_exc
 
     def wait_ready(
@@ -616,7 +683,10 @@ class RunPodBackend(ComputeBackend):
         poll_interval_s: float = 5.0,
     ) -> InstanceHandle:
         deadline = self._now() + float(timeout_s)
+        slot = self._slot_for(handle.instance_id)
         while self._now() < deadline:
+            if slot.evicted or self._is_terminated(handle.instance_id):
+                raise BackendError(f"Pod {handle.instance_id} was terminated")
             pod = self._get_pod(handle.instance_id)
             if pod is None:
                 raise BackendError(f"Pod {handle.instance_id} not found")
@@ -625,8 +695,9 @@ class RunPodBackend(ComputeBackend):
                 raise BackendError(f"Pod {handle.instance_id} reached terminal state: {status}")
             endpoint = self._extract_ssh_endpoint(pod)
             if endpoint is not None:
+                if slot.evicted or self._is_terminated(handle.instance_id):
+                    raise BackendError(f"Pod {handle.instance_id} was terminated")
                 host, port = endpoint
-                slot = self._slot_for(handle.instance_id)
                 with slot.lock:
                     slot.endpoint = (host, port)
                 handle.metadata["ssh_host"] = host
@@ -639,7 +710,8 @@ class RunPodBackend(ComputeBackend):
             remaining = deadline - self._now()
             if remaining <= 0:
                 break
-            self._sleep(min(poll_interval_s, remaining))
+            if self._wait_or_evicted(slot, min(poll_interval_s, remaining)):
+                raise BackendError(f"Pod {handle.instance_id} was terminated")
         raise BackendTimeoutError(f"Pod {handle.instance_id} did not become SSH-ready within {timeout_s}s")
 
     def is_alive(self, handle: InstanceHandle) -> bool:
@@ -958,7 +1030,7 @@ class RunPodBackend(ComputeBackend):
         for attempt in range(max(1, retries)):
             try:
                 resp = self._http.delete(
-                    f"{REST_BASE_URL}/pods/{pod_id}",
+                    f"{self.rest_url}/pods/{pod_id}",
                     headers=self._auth_headers(),
                 )
                 if resp.status_code == 404:
@@ -985,7 +1057,7 @@ class RunPodBackend(ComputeBackend):
                 pass
             try:
                 resp = self._http.delete(
-                    f"{REST_BASE_URL}/pods/{pod_id}",
+                    f"{self.rest_url}/pods/{pod_id}",
                     headers=self._auth_headers(),
                 )
                 if resp.status_code == 404:

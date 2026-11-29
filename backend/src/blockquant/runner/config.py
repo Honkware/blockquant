@@ -19,6 +19,25 @@ DEFAULT_PROVIDER = "runpod"
 _EVENT_LOCK = threading.Lock()
 
 
+def normalize_checkpoint_prefix(raw: str | None) -> str:
+    """Strip outer slashes and whitespace, rejecting traversal or unsafe checkpoint prefixes."""
+    if raw is None:
+        return ""
+    text = str(raw)
+    if "\x00" in text or "\\" in text:
+        return ""
+    prev = None
+    while text != prev:
+        prev = text
+        text = text.strip().strip("/")
+    if not text:
+        return ""
+    parts = text.split("/")
+    if any(not p.strip() or p.strip() in (".", "..") for p in parts):
+        return ""
+    return "/".join(parts)
+
+
 @dataclass(frozen=True)
 class RunnerPaths:
     work_root: Path
@@ -26,6 +45,8 @@ class RunnerPaths:
     result_path: Path
     events_path: Path | None = None
     provider: str = DEFAULT_PROVIDER
+    checkpoint_repo: str = ""
+    checkpoint_prefix: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> RunnerPaths:
@@ -36,12 +57,18 @@ class RunnerPaths:
         raw_events = (src.get("BQ_EVENTS_PATH") or "").strip()
         events_path = Path(raw_events) if raw_events else None
         provider = (src.get("BQ_PROVIDER") or DEFAULT_PROVIDER).strip().lower() or DEFAULT_PROVIDER
+        checkpoint_repo = (
+            src.get("BQ_CHECKPOINT_REPO") or src.get("BLOCKQUANT_CHECKPOINT_REPO") or ""
+        ).strip()
+        checkpoint_prefix = normalize_checkpoint_prefix(src.get("BQ_CHECKPOINT_PREFIX"))
         return cls(
             work_root=work_root,
             config_path=config_path,
             result_path=result_path,
             events_path=events_path,
             provider=provider,
+            checkpoint_repo=checkpoint_repo,
+            checkpoint_prefix=checkpoint_prefix,
         )
 
     @property
@@ -96,6 +123,10 @@ class RunnerConfig:
     pod_id: str = ""
     runpod_api_key: str = ""
     self_terminate_grace_seconds: float = 300.0
+    checkpoint_repo: str = ""
+    checkpoint_prefix: str = ""
+    checkpoint_interval_s: float = 120.0
+    checkpoint_layer_interval: int = 4
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -138,6 +169,16 @@ class RunnerConfig:
             grace = 300.0
         raw_hf_token = cfg.get("hf_token")
         hf_token = os.environ.get("HF_TOKEN", "") if raw_hf_token is None else str(raw_hf_token)
+        checkpoint_repo = (cfg.get("checkpoint_repo") or "").strip()
+        checkpoint_prefix = normalize_checkpoint_prefix(cfg.get("checkpoint_prefix"))
+        try:
+            ckpt_interval_s = max(0.0, float(cfg.get("checkpoint_interval_s", 120.0)))
+        except (TypeError, ValueError):
+            ckpt_interval_s = 120.0
+        try:
+            ckpt_layer_interval = max(1, int(cfg.get("checkpoint_layer_interval", 4)))
+        except (TypeError, ValueError):
+            ckpt_layer_interval = 4
         return cls(
             model_id=cfg["model_id"],
             variants=[str(v) for v in cfg["variants"]],
@@ -168,6 +209,10 @@ class RunnerConfig:
             pod_id=pod_id,
             runpod_api_key=runpod_api_key,
             self_terminate_grace_seconds=grace,
+            checkpoint_repo=checkpoint_repo,
+            checkpoint_prefix=checkpoint_prefix,
+            checkpoint_interval_s=ckpt_interval_s,
+            checkpoint_layer_interval=ckpt_layer_interval,
             raw=dict(cfg),
         )
 
@@ -210,6 +255,16 @@ class RunnerConfig:
         else:
             base = {"vision_bits": self.vision_bits} if self.vision_bits else {}
         return base | self.pinned
+
+
+def load_job_config(
+    path: Path | str | None = None,
+    *,
+    unlink: bool = True,
+) -> RunnerConfig:
+    """Load a runner job config from disk and unlink it immediately by default."""
+    target = Path(path) if path is not None else RunnerPaths.from_env().config_path
+    return RunnerConfig.load_and_unlink(target, unlink=unlink)
 
 
 def _dir_size_gb(path: Path) -> float | None:

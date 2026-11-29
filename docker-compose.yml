@@ -1,66 +1,75 @@
-version: "3.9"
-
 services:
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
   api:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    ports:
-      - "8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      - BLOCKQUANT_API_URL=http://api:8000
-    depends_on:
-      redis:
-        condition: service_healthy
-    command: uvicorn api.main:app --host 0.0.0.0 --port 8000
+      BLOCKQUANT_DB_PATH: /data/blockquant.db
     volumes:
-      - ./backend/src:/app/src
-      - blockquant-work:/tmp/blockquant-work
-
-  worker:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    env_file:
-      - .env
-    depends_on:
-      redis:
-        condition: service_healthy
-    command: celery -A scheduler.tasks worker --loglevel=info
-    volumes:
-      - ./backend/src:/app/src
-      - blockquant-work:/tmp/blockquant-work
+      - blockquant-data:/data
+      # Optional: uncomment to mount RunPod fallback SSH keys read-only
+      # - ~/.ssh:/home/blockquant/.ssh:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=8).read()"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - internal
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
   bot:
     build:
       context: .
       dockerfile: Dockerfile
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      - BLOCKQUANT_API_URL=http://api:8000
+      NODE_ENV: production
+      BLOCKQUANT_API_URL: http://api:8000
     depends_on:
-      - api
-      - worker
-    command: npm run start
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      CADDY_DOMAIN: ${CADDY_DOMAIN:-localhost}
     volumes:
-      - ./src:/app/src
-      - ./data:/app/data
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: unless-stopped
 
 volumes:
-  redis-data:
-  blockquant-work:
+  blockquant-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  internal:
+    driver: bridge

@@ -1,31 +1,24 @@
 import { MessageFlags } from 'discord.js';
 import { getLogger } from '../logger.js';
-import config from '../config.js';
-import * as db from '../services/db.js';
+import { isAdmin } from '../services/access.js';
+import * as controlPlane from '../services/controlPlane.js';
 import { requestCard, threadRow } from '../utils/cards.js';
-import { runApprovedJob } from './quant.js';
+import { attachJobStream } from './quant.js';
+import { stopButtons } from './stop.js';
 import { toUserMessage } from '../errors/taxonomy.js';
 
 const log = getLogger('cmd:approval');
 
-// In-flight approvals, by job id. The DB status guard below blocks repeat
-// clicks across restarts, but there is an async window between reading the job
-// and writing its new status during which a rapid second click (or a duplicate
-// interaction delivery) could slip through and launch a SECOND set of pods.
-// This Set is checked-and-set synchronously with no await in between, so it
-// closes that window within a single bot process.
-const inFlightApprovals = new Set();
+const inFlightActions = new Set();
 
 /**
- * Handle the Approve / Deny buttons on a pending quant request.
- * Only admins (config.ADMIN_IDS) may act; the request is looked up by the job
- * id encoded in the button customId (`bq:approve:<id>` / `bq:deny:<id>`).
+ * Handle Approve / Deny buttons on a pending quant request (`bq:approve:<id>`, `bq:deny:<id>`).
  */
 export async function handleApproval(interaction) {
   const [ns, action, jobId] = interaction.customId.split(':');
-  if (ns !== 'bq' || !jobId) return false;
+  if (ns !== 'bq' || !jobId || !['approve', 'deny'].includes(action)) return false;
 
-  if (!config.ADMIN_IDS.includes(interaction.user.id)) {
+  if (!isAdmin(interaction.user.id)) {
     await interaction.reply({
       content: 'Only an admin can approve or deny requests.',
       flags: MessageFlags.Ephemeral,
@@ -33,29 +26,31 @@ export async function handleApproval(interaction) {
     return true;
   }
 
-  // Synchronous re-entry lock before the first await so concurrent clicks
-  // cannot both pass db.loadJobs() and launch duplicate pods.
-  if (inFlightApprovals.has(jobId)) {
+  if (inFlightActions.has(jobId)) {
     await interaction.reply({
       content: 'This request is already being handled.',
       flags: MessageFlags.Ephemeral,
     });
     return true;
   }
-  inFlightApprovals.add(jobId);
+  inFlightActions.add(jobId);
 
   try {
-    const jobs = await db.loadJobs();
-    const job = jobs[jobId];
-    if (!job) {
-      await interaction.reply({
-        content: 'That request is no longer available.',
-        flags: MessageFlags.Ephemeral,
-      });
-      return true;
+    let job;
+    try {
+      job = await controlPlane.getJob(jobId);
+    } catch (err) {
+      if (err?.status === 404) {
+        await interaction.reply({
+          content: 'That request is no longer available.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return true;
+      }
+      throw err;
     }
 
-    if (job.status !== db.JOB_STATUS.pending_approval) {
+    if (job.status !== controlPlane.JOB_STATUS.pending_approval) {
       await interaction.reply({
         content: `This request was already handled (status: ${job.status}).`,
         flags: MessageFlags.Ephemeral,
@@ -63,65 +58,117 @@ export async function handleApproval(interaction) {
       return true;
     }
 
-    // The same card, edited in place: who decided and when, buttons gone so a
-    // second admin can't double-act.
-    const decided = (state) => requestCard(job, { state, by: interaction.user.id, at: Date.now() });
-
     if (action === 'deny') {
-      await db.patchJob(jobId, {
-        status: db.JOB_STATUS.rejected,
-        rejectedAt: Date.now(),
+      const updated = await controlPlane.denyJob(jobId, {
         rejectedBy: interaction.user.id,
       });
-      await interaction.update({ embeds: [decided('denied')], components: [] });
+      await interaction.update({
+        embeds: [requestCard(updated || job, { state: 'denied', by: interaction.user.id, at: Date.now() })],
+        components: [],
+      });
       log.info(`Request ${jobId} denied by ${interaction.user.tag}`);
       return true;
     }
 
-    if (action === 'approve' && (await db.loadSettings().catch(() => ({}))).paused) {
-      // Left pending, so the same button works once /resume has run.
+    let approved;
+    try {
+      // The request card explicitly flags RunPod fallback spend before an admin clicks Approve.
+      approved = await controlPlane.approveJob(jobId, {
+        approvedBy: interaction.user.id,
+        ackRunpodSpend: true,
+      });
+    } catch (err) {
+      const msg = err?.detail || toUserMessage(err);
       await interaction.reply({
-        content: 'The bot is paused. Approve this after `/resume`.',
+        content: msg,
         flags: MessageFlags.Ephemeral,
       });
       return true;
     }
 
-    if (action === 'approve') {
-      // Flip status to running BEFORE launching anything. The pending_approval
-      // guard above only blocks repeat clicks once this is persisted, so doing
-      // it here (not inside the hours-long run) is what stops a second click
-      // from spawning a duplicate set of controllers/pods.
-      await db.patchJob(jobId, {
-        status: db.JOB_STATUS.running,
-        approvedAt: Date.now(),
-        approvedBy: interaction.user.id,
-      });
-      await interaction.update({ embeds: [decided('approved')], components: [] });
-      log.info(`Request ${jobId} approved by ${interaction.user.tag}`);
-      try {
-        await runApprovedJob({
-          interaction,
-          job,
-          onThread: (t) => interaction.message.edit({ components: [threadRow(t.url)] }).catch(() => {}),
-        });
-      } catch (err) {
-        log.error(`Failed to start approved job ${jobId}`, { error: err.message });
-        await db.patchJob(jobId, {
-          status: db.JOB_STATUS.failed,
-          failedAt: Date.now(),
-          error: err.message,
-        });
-        await interaction.followUp({
-          content: `Could not start the job: ${toUserMessage(err) || err.message}`,
+    await interaction.update({
+      embeds: [requestCard(approved || job, { state: 'approved', by: interaction.user.id, at: Date.now() })],
+      components: [stopButtons(jobId)],
+    });
+    log.info(`Request ${jobId} approved by ${interaction.user.tag}`);
+
+    attachJobStream({
+      client: interaction.client,
+      job: approved || job,
+      channel: interaction.channel,
+      onThread: (t) =>
+        interaction.message
+          .edit({ components: [threadRow(t.url, stopButtons(jobId).components)] })
+          .catch(() => {}),
+    }).catch((err) => {
+      log.error(`Failed to attach stream for approved job ${jobId}`, { error: err.message });
+    });
+
+    return true;
+  } finally {
+    inFlightActions.delete(jobId);
+  }
+}
+
+/**
+ * Handle Cancel button (`bq:cancel:<id>`) on a pending request card.
+ * Allowed for the original requester or an admin while the job is pending_approval.
+ */
+export async function handleCancelButton(interaction) {
+  const [ns, action, jobId] = interaction.customId.split(':');
+  if (ns !== 'bq' || action !== 'cancel' || !jobId) return false;
+
+  if (inFlightActions.has(jobId)) {
+    await interaction.reply({
+      content: 'This request is already being handled.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return true;
+  }
+  inFlightActions.add(jobId);
+
+  try {
+    let job;
+    try {
+      job = await controlPlane.getJob(jobId);
+    } catch (err) {
+      if (err?.status === 404) {
+        await interaction.reply({
+          content: 'That request is no longer available.',
           flags: MessageFlags.Ephemeral,
         });
+        return true;
       }
+      throw err;
+    }
+
+    const requesterId = job.requester_id ?? job.userId;
+    if (requesterId !== interaction.user.id && !isAdmin(interaction.user.id)) {
+      await interaction.reply({
+        content: 'Only the requester or an admin can cancel this request.',
+        flags: MessageFlags.Ephemeral,
+      });
       return true;
     }
 
-    return false;
+    if (job.status !== controlPlane.JOB_STATUS.pending_approval) {
+      await interaction.reply({
+        content: `This request can no longer be cancelled (status: ${job.status}).`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return true;
+    }
+
+    const cancelled = await controlPlane.cancelJob(jobId, {
+      cancelledBy: interaction.user.id,
+    });
+    await interaction.update({
+      embeds: [requestCard(cancelled || job, { state: 'cancelled', by: interaction.user.id, at: Date.now() })],
+      components: [],
+    });
+    log.info(`Request ${jobId} cancelled by ${interaction.user.tag}`);
+    return true;
   } finally {
-    inFlightApprovals.delete(jobId);
+    inFlightActions.delete(jobId);
   }
 }

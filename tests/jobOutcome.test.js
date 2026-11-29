@@ -1,18 +1,16 @@
 import { describe, it, expect } from 'vitest';
+
 process.env.BOT_TOKEN ??= 'test';
 process.env.CLIENT_ID ??= 'test';
 process.env.GUILD_ID ??= 'test';
-process.env.HF_TOKEN ??= 'test';
 
-const { jobOutcome, jobSpend } = await import('../src/commands/quant.js');
+const { jobOutcome, jobSpend, normalizeOutputs } = await import('../src/commands/quant.js');
 
 const ok = (v, url) => ({ variant: v, bpw: v, pushed: true, url, error: null });
 const bad = (v, error) => ({ variant: v, bpw: v, pushed: false, url: null, error });
 
 describe('judging a finished job', () => {
   it('fails a self-calibrated job whose only success was its own donor', () => {
-    // The first 27B run, exactly: the 3.6 SC variant died in sc_measure, the
-    // 4.0 donor pushed, and the job was recorded as completed.
     const o = jobOutcome(['3.6'], [
       ok('4.0', 'https://huggingface.co/Honkware/Swift-Qwen3.8-27b-exl3-4.0bpw'),
       bad('3.6', 'pod exited without a result file and nothing reached HF'),
@@ -28,11 +26,16 @@ describe('judging a finished job', () => {
     expect(o.extras).toEqual(['u/donor']);
   });
 
-  it('is done when everything asked for landed', () => {
-    const o = jobOutcome(['3.6'], [ok('4.0', 'u/donor'), ok('3.6', 'u/sc')]);
+  it('is done when everything asked for landed (including API hf_repo_id outputs)', () => {
+    const norm = normalizeOutputs([
+      { variant: '3.6', hf_repo_id: 'Honkware/Model-exl3-SC-3.6bpw', _size_gb: 14.2, kl_div: 0.025 },
+    ]);
+    const o = jobOutcome(['3.6'], norm);
     expect(o.status).toBe('completed');
     expect(o.allDone).toBe(true);
     expect(o.failed).toEqual([]);
+    expect(norm[0].sizeGb).toBe(14.2);
+    expect(norm[0].kl).toBe(0.025);
   });
 
   it('calls a mixed multi-bitrate job completed but names what failed', () => {
@@ -48,7 +51,6 @@ describe('judging a finished job', () => {
   });
 
   it('matches variants whatever form the bitrate arrived in', () => {
-    // results carry both variant and bpw, and either can be a string.
     const o = jobOutcome(['5.0'], [{ bpw: '5.0', pushed: true, url: 'u' }]);
     expect(o.allDone).toBe(true);
   });
@@ -60,7 +62,6 @@ describe('judging a finished job', () => {
 });
 
 describe('a donor at the same bitrate as its target', () => {
-  // SC 4.0 builds a 4.0 donor; the two share a label.
   it('does not let the donor stand in for a failed SC variant', () => {
     const o = jobOutcome(['4.0'], [{ ...ok('4.0', 'u/donor'), donor: true }, bad('4.0', 'oom')]);
     expect(o.status).toBe('failed');
@@ -86,18 +87,20 @@ describe('a drafter quantized beside the model', () => {
 });
 
 describe('what a job cost', () => {
-  it('adds every pod, retries and donor included', () => {
-    const pod = (cost, gpu, cloud) => ({ cost, gpu, cloud, secs: 1, rate: 1 });
-    const s = jobSpend([
-      { podCost: { pods: [pod(3.25, 'A100', 'SECURE')] } },
-      { podCost: { pods: [pod(1.0, 'A100', 'SECURE'), pod(9.18, 'A100', 'SECURE')] } },
-      {},
-    ]);
-    expect(s.cost).toBeCloseTo(13.43, 6);
+  it('sums API run records or legacy podCost records', () => {
+    const s = jobSpend({
+      runs: [
+        { gpu_type: 'A100', cloud_type: 'SECURE', actual_cost_usd: 3.25 },
+        { gpu_type: 'A100', cloud_type: 'SECURE', actual_cost_usd: 1.5 },
+      ],
+    });
+    expect(s.cost).toBeCloseTo(4.75, 6);
     expect(s.cards).toBe('A100 (secure)');
   });
 
-  it('says nothing when no pod reported', () => {
+  it('says nothing when no cost was recorded', () => {
     expect(jobSpend([{}, { variant: '4.0' }])).toBe(null);
+    expect(jobSpend({ runs: [] })).toBe(null);
+    expect(jobSpend({ id: 'no-runs' })).toBe(null);
   });
 });

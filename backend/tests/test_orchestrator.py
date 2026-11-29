@@ -3,15 +3,24 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 import tarfile
 import threading
 from typing import Any
 
 import pytest
 
-from blockquant.orchestrator import JobRunSpec, RemoteJobRunner, build_runner_bundle
+from blockquant.orchestrator import (
+    OOM_RUNNER_SCRIPT,
+    JobRunSpec,
+    RemoteJobRunner,
+    _diagnose_failure,
+    build_runner_bundle,
+)
 from blockquant.providers.base import (
     BackendCapabilities,
+    BackendError,
     BackendTimeoutError,
     BootstrapError,
     ComputeBackend,
@@ -379,3 +388,413 @@ def test_jsonl_preserves_unicode_line_and_paragraph_separators():
     assert progress_events[0]["msg"] == msg_with_seps
     assert not any(e.get("kind") == "log" for e in events)
 
+
+def test_remote_job_runner_uses_colab_venv_python_and_forwards_checkpoint_env():
+    class _ColabLikeBackend(FakeBackend):
+        name = "colab"
+
+        def work_root(self, handle: InstanceHandle) -> str:
+            return "/content/bq"
+
+        def bootstrap(self, handle: InstanceHandle) -> bool:
+            handle.metadata["remote_python"] = "/content/.bq-venv/bin/python"
+            return True
+
+    backend = _ColabLikeBackend()
+    backend.event_chunks = ['{"kind":"complete","stage":"done","pct":100}\n']
+    backend.files["/content/bq/bq-result.json"] = b'{"status":"complete","outputs":[]}'
+
+    spec = _spec(
+        extra_env={
+            "BQ_CHECKPOINT_REPO": "honkware/bq-checkpoints",
+            "BQ_CHECKPOINT_PREFIX": "jobs/job-1",
+        }
+    )
+    out = RemoteJobRunner(_sleep=lambda _: None).run(backend, spec)
+    assert out.status == "complete"
+    assert len(backend.spawned) == 1
+    spawned = backend.spawned[0]
+    cmd = spawned["cmd"]
+    log_path = spawned["log_path"]
+    pid_path = spawned["pid_path"]
+    env = spawned["env"]
+    assert "/content/.bq-venv/bin/python -X faulthandler -m blockquant.runner.cli" in cmd
+    assert log_path == "/content/bq/bq.log"
+    assert pid_path == "/content/bq/bq-runner.pid"
+    assert env["BQ_WORK_ROOT"] == "/content/bq"
+    assert env["BQ_PROVIDER"] == "colab"
+    assert env["BQ_CHECKPOINT_REPO"] == "honkware/bq-checkpoints"
+    assert env["BQ_CHECKPOINT_PREFIX"] == "jobs/job-1"
+    assert "HF_TOKEN" not in env
+    assert "hf-test-secret" not in json.dumps(env)
+
+
+def test_catbench_workload_routes_to_catbench_runner_without_runpod_key():
+    import io
+    import tarfile
+
+    from blockquant.orchestrator import build_runner_bundle
+
+    tar_bytes = build_runner_bundle()
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        names = set(tf.getnames())
+    assert "blockquant/runner/catbench.py" in names
+
+    backend = FakeBackend()
+    backend.api_key = "rpa_must_never_enter_catbench"
+    backend.event_chunks = ['{"kind":"complete","stage":"done","pct":100}\n']
+    backend.files["/quant/bq-result.json"] = b'{"status":"complete","model_id":"Qwen/Qwen3-8B"}'
+
+    spec = JobRunSpec(
+        job_id="cb-job-1",
+        run_id="cb-run-1",
+        workload="catbench",
+        compute=ComputeSpec(job_id="cb-job-1", run_id="cb-run-1", gpu_count=1, min_vram_gb=24),
+        runner_config={
+            "model_id": "Qwen/Qwen3-8B",
+            "hf_token": "hf_cb_tok",
+            "runpod_api_key": "rpa_caller_injected",
+            "backstop_seconds": 1800,
+        },
+        extra_env={"RUNPOD_API_KEY": "rpa_env_injected"},
+        poll_interval_s=0.01,
+    )
+    assert spec.entrypoint_module == "blockquant.runner.catbench"
+
+    out = RemoteJobRunner(_sleep=lambda _: None).run(backend, spec)
+    assert out.status == "complete"
+    assert len(backend.spawned) == 1
+    spawned = backend.spawned[0]
+    assert "-m blockquant.runner.catbench" in spawned["cmd"]
+    assert "RUNPOD_API_KEY" not in spawned["env"]
+    assert "rpa_must_never_enter_catbench" not in json.dumps(spawned)
+
+    uploaded_cfg = json.loads(backend.files["/quant/bq-config.json"].decode("utf-8"))
+    assert "runpod_api_key" not in uploaded_cfg
+    assert "pod_id" not in uploaded_cfg
+    assert "backstop_seconds" not in uploaded_cfg
+    assert "rpa_must_never_enter_catbench" not in json.dumps(uploaded_cfg)
+
+
+def test_bound_backend_runs_compute_spec_and_cleans_up_on_spawn_error():
+    events: list[dict] = []
+    backend = FakeBackend()
+    backend.event_chunks = [
+        '{"kind":"progress","stage":"convert","pct":50}\n'
+        '{"kind":"done","stage":"done","pct":100}\n'
+    ]
+    backend.files["/quant/bq-result.json"] = b'{"status":"complete","variants":["4.0"]}'
+
+    runner = RemoteJobRunner(backend=backend, on_event=events.append, _sleep=lambda _: None)
+    spec = ComputeSpec(job_id="j-bound", run_id="r-bound", gpu_count=1, min_vram_gb=24)
+    out = runner.run(
+        spec=spec,
+        job_config={"model_id": "Qwen/Qwen2.5-7B-Instruct", "variants": ["4.0"], "kind": "quant"},
+        poll_interval_s=0.01,
+        heartbeat_interval_s=0.05,
+    )
+    assert out.status == "complete"
+    assert len(backend.terminated) == 1
+    assert any(ev.get("stage") == "convert" for ev in events)
+
+    failing_backend = FakeBackend()
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("spawn exploded")
+
+    failing_backend.spawn_detached = _boom
+    failing_runner = RemoteJobRunner(backend=failing_backend, _sleep=lambda _: None)
+    with pytest.raises(RuntimeError, match="spawn exploded"):
+        failing_runner.run(spec=spec, job_config={"kind": "quant"}, poll_interval_s=0.01)
+    assert len(failing_backend.terminated) == 1
+
+
+def test_cancellation_during_wait_ready_exception_returns_cancelled_and_terminates():
+    cancel_ev = threading.Event()
+    events: list[dict[str, Any]] = []
+
+    class _EvictedWaitReadyBackend(FakeBackend):
+        def wait_ready(self, handle: InstanceHandle, timeout_s: int = 600) -> InstanceHandle:
+            cancel_ev.set()
+            raise BackendError(f"Pod {handle.instance_id} was terminated")
+
+    backend = _EvictedWaitReadyBackend()
+    out = RemoteJobRunner(
+        on_event=events.append,
+        cancel_event=cancel_ev,
+        _sleep=lambda _: None,
+    ).run(backend, _spec())
+
+    assert out.status == "cancelled"
+    assert out.error is None
+    assert backend.terminated == ["inst-1"]
+    assert any(ev.get("stage") == "cancelled" for ev in events)
+
+
+def test_wrapper_exit_nonzero_breaks_on_first_poll_and_fails():
+    backend = FakeBackend()
+    backend.log_chunks = ["ModuleNotFoundError: No module named 'torch'\n[exit] code=1 oom_kills=0 mem_limit=max\n"]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error is not None
+    assert "code 1" in out.error
+    assert backend.terminated == ["inst-1"]
+
+
+def test_wrapper_exit_oom_breaks_on_first_poll_and_classifies_oom():
+    backend = FakeBackend()
+    backend.log_chunks = ["[exit] code=137 oom_kills=1 mem_limit=42949672960\n"]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error is not None
+    assert "OOM-killed" in out.error
+    assert "exit 137" in out.error
+    assert "oom_kills=1" in out.error
+    assert backend.terminated == ["inst-1"]
+
+
+def test_wrapper_exit_zero_with_result_breaks_on_first_poll_and_completes():
+    backend = FakeBackend()
+    backend.log_chunks = ["finished\n[exit] code=0 oom_kills=0 mem_limit=max\n"]
+    backend.process_running = False
+    backend.files["/quant/bq-result.json"] = json.dumps(
+        {"status": "complete", "outputs": [{"variant": "4.0"}]}
+    ).encode("utf-8")
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "complete"
+    assert out.result is not None
+    assert out.result["outputs"][0]["variant"] == "4.0"
+    assert backend.terminated == ["inst-1"]
+
+
+class _SeqProcessBackend(FakeBackend):
+    def __init__(self, alive_seq: list[bool]):
+        super().__init__()
+        self._alive_seq = list(alive_seq)
+        self._alive_idx = 0
+
+    def exec(self, handle: InstanceHandle, cmd: str, timeout_s: int = 300, env=None) -> ExecResult:
+        if "kill -0" in cmd:
+            running = self._alive_seq[min(self._alive_idx, len(self._alive_seq) - 1)]
+            self._alive_idx += 1
+            return ExecResult(stdout="running\n" if running else "done\n", stderr="", code=0)
+        return super().exec(handle, cmd, timeout_s=timeout_s, env=env)
+
+
+def test_spurious_exit_zero_while_alive_then_real_exit_one_reports_code_one():
+    backend = _SeqProcessBackend([True, True, False])
+    backend.log_chunks = [
+        "[exit] code=0 oom_kills=0\n",
+        "still working\n",
+        "[exit] code=1 oom_kills=0 mem_limit=max\n",
+    ]
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 3
+    assert out.status == "failed"
+    assert out.error == "Remote process exited with code 1"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_spurious_exit_two_while_alive_then_real_oom_reports_oom_kill():
+    backend = _SeqProcessBackend([True, False])
+    backend.log_chunks = [
+        "[exit] code=2 oom_kills=0\n",
+        "[exit] code=137 oom_kills=1 mem_limit=42949672960\n",
+    ]
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 2
+    assert out.status == "failed"
+    assert out.error == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_diagnose_failure_prefers_explicit_exit_code_or_last_anchored_sentinel():
+    assert (
+        _diagnose_failure(["[exit] code=0 oom_kills=0", "[exit] code=1 oom_kills=0"])
+        == "Remote process exited with code 1"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0", "[exit] code=137 oom_kills=1"])
+        == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0", "[exit] code=0 oom_kills=0"])
+        == "Remote workload exited without producing a result file"
+    )
+    assert (
+        _diagnose_failure(["printed docs: [exit] code=1 oom_kills=0"])
+        == "Remote workload exited without producing a result file"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=0 oom_kills=0"], exit_code=1, oom_kills=0)
+        == "Remote process exited with code 1"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0"], exit_code=137, oom_kills=1)
+        == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    )
+    assert (
+        _diagnose_failure(["[exit] code=2 oom_kills=0"], exit_code=0, oom_kills=0)
+        == "Remote workload exited without producing a result file"
+    )
+
+
+def test_embedded_exit_substring_does_not_latch_wrapper_exit_seen():
+    # Poll 1 logs an embedded substring while alive, poll 2 sees one transient False,
+    # poll 3 sees True again, and polls 4-5 confirm exit via two consecutive stopped checks.
+    backend = _SeqProcessBackend([True, False, True, False, False])
+    backend.log_chunks = ["printed docs: [exit] code=0 oom_kills=0\n"]
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 5
+    assert out.status == "failed"
+    assert out.error == "Remote workload exited without producing a result file"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_chunk_split_exit_sentinel_reassembles_and_diagnoses_oom():
+    backend = FakeBackend()
+    backend.log_chunks = [
+        "[exit] code=13",
+        "7 oom_kills=1 mem_limit=max\n",
+    ]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 2
+    assert out.status == "failed"
+    assert out.error == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    assert out.final_log_tail == "[exit] code=137 oom_kills=1 mem_limit=max"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_chunk_split_exit_sentinel_without_trailing_newline_flushes_on_final_drain():
+    backend = FakeBackend()
+    backend.log_chunks = [
+        "[exit] code=13",
+        "7 oom_kills=1 mem_limit=max",
+    ]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 2
+    assert out.status == "failed"
+    assert out.error == "Remote process OOM-killed (exit 137, oom_kills=1)"
+    assert out.final_log_tail == "[exit] code=137 oom_kills=1 mem_limit=max"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_oom_runner_script_cr_progress_exit_one_matches_on_first_poll(tmp_path):
+    script = tmp_path / "bq-run.sh"
+    script.write_text(OOM_RUNNER_SCRIPT, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "/bin/sh",
+            str(script),
+            sys.executable,
+            "-c",
+            r"import sys; sys.stdout.write('100%|##########|\r'); sys.stdout.flush(); sys.exit(1)",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout.startswith(b"100%|##########|\r\n[exit] code=1 ")
+
+    backend = FakeBackend()
+    backend.log_chunks = [proc.stdout.decode("utf-8")]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error == "Remote process exited with code 1"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_oom_runner_script_partial_stdout_sigsegv_matches_on_first_poll(tmp_path):
+    script = tmp_path / "bq-run.sh"
+    script.write_text(OOM_RUNNER_SCRIPT, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "/bin/sh",
+            str(script),
+            sys.executable,
+            "-c",
+            "import os, signal, sys; sys.stdout.write('Loading layer 12...'); sys.stdout.flush(); os.kill(os.getpid(), signal.SIGSEGV)",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 139
+    assert proc.stdout.startswith(b"Loading layer 12...\n[exit] code=139 ")
+
+    backend = FakeBackend()
+    backend.log_chunks = [proc.stdout.decode("utf-8")]
+    backend.process_running = False
+    polls: list[float] = []
+
+    out = RemoteJobRunner(_sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error == "Remote process segfaulted (exit 139)"
+    assert backend.terminated == ["inst-1"]
+
+
+def test_final_drain_flushes_buffered_partial_event_when_tail_log_raises():
+    class _FinalEventDropBackend(FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self._event_calls = 0
+
+        def tail_log(self, handle: InstanceHandle, log_path: str, offset_bytes: int = 0) -> LogChunk:
+            if log_path.endswith("bq-events.jsonl"):
+                self._event_calls += 1
+                if self._event_calls >= 2:
+                    raise RuntimeError("ssh drop on events final drain")
+            return super().tail_log(handle, log_path, offset_bytes=offset_bytes)
+
+    backend = _FinalEventDropBackend()
+    backend.event_chunks = ['{"kind":"fatal","msg":"disk full before flush"}']
+    backend.log_chunks = ["\n[exit] code=1 oom_kills=0 mem_limit=max\n"]
+    backend.process_running = False
+
+    events: list[dict[str, Any]] = []
+    polls: list[float] = []
+    out = RemoteJobRunner(on_event=events.append, _sleep=polls.append).run(backend, _spec())
+
+    assert len(polls) == 1
+    assert out.status == "failed"
+    assert out.error == "disk full before flush"
+    assert out.events_seen == 1
+    assert any(ev.get("kind") == "fatal" and ev.get("msg") == "disk full before flush" for ev in events)
+    assert backend.terminated == ["inst-1"]

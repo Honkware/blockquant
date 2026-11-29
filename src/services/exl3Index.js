@@ -9,6 +9,7 @@ const HF = 'https://huggingface.co/api';
 async function hfGet(path) {
   const resp = await fetch(`${HF}${path}`, {
     headers: config.HF_TOKEN ? { Authorization: `Bearer ${config.HF_TOKEN}` } : {},
+    signal: AbortSignal.timeout(15_000),
   });
   if (!resp.ok) throw new Error(`HF ${resp.status} on ${path.split('?')[0]}`);
   return resp.json();

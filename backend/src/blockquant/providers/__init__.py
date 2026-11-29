@@ -47,7 +47,12 @@ def get_backend(name: str, **kwargs) -> ComputeBackend:
         from blockquant.providers.runpod.backend import RunPodBackend
 
         return RunPodBackend(**kwargs)
-    raise ValueError(f"Unknown compute backend: {name!r}. Available: runpod")
+    if norm == "colab":
+        from blockquant.providers.colab.backend import ColabBackend
+
+        return ColabBackend(**kwargs)
+    raise ValueError(f"Unknown compute backend: {name!r}. Available: runpod, colab")
+
 
 
 __all__ = [
