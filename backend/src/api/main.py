@@ -28,9 +28,16 @@ from blockquant.providers.colab.pool import ColabAccountPool
 
 
 def _default_backends(colab_pool: ColabAccountPool) -> dict[str, ComputeBackend]:
-    out: dict[str, ComputeBackend] = {
-        "colab": ColabBackend(pool=colab_pool),
-    }
+    transport = (os.environ.get("BLOCKQUANT_COLAB_TRANSPORT") or "api").strip().lower()
+    if transport == "cli":
+        from blockquant.providers.colab.cli_backend import ColabCliBackend
+
+        colab: ComputeBackend = ColabCliBackend()
+    elif transport == "api":
+        colab = ColabBackend(pool=colab_pool)
+    else:
+        raise ValueError(f"BLOCKQUANT_COLAB_TRANSPORT must be 'api' or 'cli', got {transport!r}")
+    out: dict[str, ComputeBackend] = {"colab": colab}
     rp_key = (os.environ.get("RUNPOD_API_KEY") or "").strip()
     if rp_key:
         from blockquant.providers.runpod.backend import RunPodBackend
