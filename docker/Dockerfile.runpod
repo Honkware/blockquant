@@ -3,7 +3,7 @@
 # Bakes every gotcha we discovered the hard way so that a RunPod pod is
 # "quant-ready" the instant it boots (no apt-get, no pip during the run).
 #
-# One image for every architecture. exllamav3 1.6.6 covers every registered
+# One image for every architecture. exllamav3 1.7.0 covers every registered
 # archs from a single build: the linear-attention family (qwen3_5, qwen3_next,
 # nemotronh) needs flash-linear-attention, which is installed here, and nothing
 # else needs a separate bake.
@@ -87,9 +87,18 @@ RUN python -m pip install \
 # Bump EXLLAMAV3_REF behind an end-to-end validation pass, with the wheel and
 # its digest. The controller's health check enforces a minimum reported
 # version (_MIN_EXLLAMAV3 in providers/runpod/provider.py); this reports
-# 1.6.6+cu128.torch2.8.0. EXLLAMAV3_REF is the commit the v1.6.6 tag points
+# 1.7.0+cu128.torch2.8.0. EXLLAMAV3_REF is the commit the v1.7.0 tag points
 # at, which the vendored selfcal scripts are pinned to. pip records no commit
 # for a wheel, so it is written out for blockquant.json to read.
+#
+# 1.6.6 -> 1.7.0: convert now factors a scaled Hessian per tensor by default
+# (-sh used to be opt-in; --no-scaled_hessian restores the old shared
+# factorization). That changes what a quant comes out as, so _MIN_EXLLAMAV3
+# moved to 1.7.0 with it. Looped-layer models stream correctly through convert
+# and keep a ckpt/pending_h.pt across -r resumes, which the checkpoint sync
+# picks up like any other work-dir file. New archs HYV4FlashForConditionalGeneration,
+# Inkling2LoopForConditionalGeneration and the Qwen4 family (dense and MoE,
+# text and vision). Still the torch 2.8 / cu128 / cp312 wheel.
 #
 # 1.6.5 -> 1.6.6: much less VRAM during quantization (quantize.py), a
 # malloc_trim() after every expert block, which is host RAM on a big MoE, and a
@@ -115,12 +124,12 @@ RUN python -m pip install \
 # Vision, carried over from the 1.4.2 -> 1.4.9 bump: --vision_bits used to
 # default to 16 (tower copied unquantized) and now defaults to auto, so a tower
 # the arch declares validated goes to 6 bpw and every other tower stays at 16.
-ARG EXLLAMAV3_REF=bd1f519172406a9560bd5c90e61000691bb69a07
-ARG EXLLAMAV3_WHEEL=https://github.com/turboderp-org/exllamav3/releases/download/v1.6.6/exllamav3-1.6.6%2Bcu128.torch2.8.0-cp312-cp312-linux_x86_64.whl
-ARG EXLLAMAV3_WHEEL_SHA256=974cc71e04defe35c939e7451a2b8ff923fbdd7133c4112d36f860dccb79bb0f
-RUN wget -q -O /tmp/exllamav3-1.6.6+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl "${EXLLAMAV3_WHEEL}" \
-    && echo "${EXLLAMAV3_WHEEL_SHA256}  /tmp/exllamav3-1.6.6+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl" | sha256sum -c - \
-    && python -m pip install --no-deps /tmp/exllamav3-1.6.6+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl \
+ARG EXLLAMAV3_REF=56e52987512477e61531ea52b9faaf2b885b0f8f
+ARG EXLLAMAV3_WHEEL=https://github.com/turboderp-org/exllamav3/releases/download/v1.7.0/exllamav3-1.7.0%2Bcu128.torch2.8.0-cp312-cp312-linux_x86_64.whl
+ARG EXLLAMAV3_WHEEL_SHA256=44b72dc1711b4dc6ac3fe6359bfd68fb28f9a562fb0661475a50f13c826f0362
+RUN wget -q -O /tmp/exllamav3-1.7.0+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl "${EXLLAMAV3_WHEEL}" \
+    && echo "${EXLLAMAV3_WHEEL_SHA256}  /tmp/exllamav3-1.7.0+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl" | sha256sum -c - \
+    && python -m pip install --no-deps /tmp/exllamav3-1.7.0+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl \
     && rm /tmp/exllamav3-*.whl \
     && mkdir -p /opt/blockquant && echo "${EXLLAMAV3_REF}" > /opt/blockquant/exllamav3_ref
 
