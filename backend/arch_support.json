@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-11-09T17:59:04+00:00",
+  "generated_at": "2026-12-05T21:55:21+00:00",
   "exllamav3": {
-    "ref": "bd1f519",
-    "version": "1.6.6"
+    "ref": "56e5298",
+    "version": "1.7.0"
   },
   "architectures": [
     "AfmoeForCausalLM",
@@ -38,8 +38,10 @@
     "GptOssForCausalLM",
     "HCXVisionV2ForCausalLM",
     "HYV3ForCausalLM",
+    "HYV4FlashForConditionalGeneration",
     "HyperCLOVAXForCausalLM",
     "IQuestCoderForCausalLM",
+    "Inkling2LoopForConditionalGeneration",
     "KimiLinearForCausalLM",
     "LagunaForCausalLM",
     "Lfm2ForCausalLM",
@@ -74,6 +76,10 @@
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4ForCausalLM",
+    "Qwen4ForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
     "SeedOssForCausalLM",
     "SmolLM3ForCausalLM",
     "SolarOpenForCausalLM",
@@ -88,6 +94,8 @@
     "Glm4vForConditionalGeneration": 6,
     "Glm4vMoeForConditionalGeneration": 6,
     "Glm5NextForConditionalGeneration": 6,
+    "HYV4FlashForConditionalGeneration": 6,
+    "Inkling2LoopForConditionalGeneration": 6,
     "Lfm2VlForConditionalGeneration": 6,
     "Lfm3VlForConditionalGeneration": 6,
     "MuseGlimmerForConditionalGeneration": 6,
@@ -100,6 +108,10 @@
     "Qwen3_5MoeForCausalLM": 6,
     "Qwen3_5MoeForConditionalGeneration": 6,
     "Qwen4ExpForConditionalGeneration": 6,
+    "Qwen4ForCausalLM": 6,
+    "Qwen4ForConditionalGeneration": 6,
+    "Qwen4MoeForCausalLM": 6,
+    "Qwen4MoeForConditionalGeneration": 6,
     "Step3p7ForConditionalGeneration": 6
   },
   "default_head_bits": 6

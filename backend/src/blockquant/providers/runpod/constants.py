@@ -19,6 +19,6 @@ POD_ENV: dict[str, str] = {
 
 TERMINAL_POD_STATES = frozenset({"EXITED", "TERMINATED", "FAILED", "GONE"})
 DEFAULT_IMAGE = "runpod/pytorch:1.0.3-cu1290-torch280-ubuntu2204"
-MIN_EXLLAMAV3 = (1, 6, 5)
+MIN_EXLLAMAV3 = (1, 7, 0)
 BAKED_OPT_DIR = "/opt/blockquant"
 REMOTE_WORK_ROOT = "/quant"

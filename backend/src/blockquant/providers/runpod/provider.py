@@ -46,7 +46,7 @@ logger = get_logger(__name__)
 # docker/Dockerfile.runpod. quant.py passes -mb/-ngb and a leveled -hq, which
 # 1.5 rejects outright, so an older bake has to fail here rather than at
 # convert time with the pod already billing.
-_MIN_EXLLAMAV3 = (1, 6, 5)
+_MIN_EXLLAMAV3 = (1, 7, 0)
 
 
 
