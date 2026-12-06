@@ -10,6 +10,8 @@ services:
       BLOCKQUANT_DB_PATH: /data/blockquant.db
     volumes:
       - blockquant-data:/data
+      # colab CLI sign-in and session state (BLOCKQUANT_COLAB_TRANSPORT=cli)
+      - colab-cli:/home/blockquant/.config/colab-cli
       # Optional: uncomment to mount RunPod fallback SSH keys read-only
       # - ~/.ssh:/home/blockquant/.ssh:ro
     healthcheck:
@@ -67,6 +69,7 @@ services:
 
 volumes:
   blockquant-data:
+  colab-cli:
   caddy-data:
   caddy-config:
 

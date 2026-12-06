@@ -20,7 +20,7 @@ The Compose stack runs three services:
 - `bot`: Thin Node 20 Discord adapter talking to `http://api:8000` over HTTP and SSE.
 - `caddy`: Reverse proxy on ports 80 and 443 forwarding `/api/*` (with SSE flushing) and `/auth/colab/*` to `api:8000`.
 
-Enroll Google Colab accounts via `bq colab add-account` or the admin-protected `/auth/colab/start` OAuth route. With `provider=auto`, single-GPU jobs that fit Colab hardware gates (L4 24 GB, A100 40 GB, or H100 80 GB, T4 excluded, <=200 GB disk, <=83 GB RAM) run on Colab when an enrolled account has capacity; multi-GPU or larger jobs fall back to RunPod with explicit spend acknowledgement. See [docs/COLAB.md](docs/COLAB.md) and [docs/RUNPOD.md](docs/RUNPOD.md).
+Enroll Google Colab accounts via `bq colab add-account` or the admin-protected `/auth/colab/start` OAuth route, or set `BLOCKQUANT_COLAB_TRANSPORT=cli` to go through Google's `colab` CLI with a single sign-in instead. With `provider=auto`, single-GPU jobs that fit Colab hardware gates (L4 24 GB, A100 40 GB, or H100 80 GB, T4 excluded, <=200 GB disk, <=83 GB RAM) run on Colab when an enrolled account has capacity; multi-GPU or larger jobs fall back to RunPod with explicit spend acknowledgement. See [docs/COLAB.md](docs/COLAB.md) and [docs/RUNPOD.md](docs/RUNPOD.md).
 
 ## Discord commands
 
@@ -105,7 +105,8 @@ Caddyfile                  TLS reverse proxy for /api/* (SSE) and /auth/colab/*
 
 ## Documentation
 
-- [docs/COLAB.md](docs/COLAB.md): Google Colab OAuth pool, hardware gates, `uv` bootstrap, and checkpoint preemption resume
+- [docs/COLAB.md](docs/COLAB.md): Google Colab OAuth pool or `colab` CLI transport, hardware gates, `uv` bootstrap, and checkpoint preemption resume
+- [docs/ORACLE.md](docs/ORACLE.md): Deploying the Compose stack on an Oracle Cloud VM
 - [docs/API.md](docs/API.md): Control plane endpoints, auth headers, SSE replay, and `bq` CLI
 - [docs/RUNPOD.md](docs/RUNPOD.md): RunPod backend, pricing table, SSH setup, and orphan pod watchdog
 - [docs/LOCAL.md](docs/LOCAL.md): Local development setup, tests, and local GPU runner

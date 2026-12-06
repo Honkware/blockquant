@@ -1,5 +1,5 @@
-# data.py, vendored verbatim from turboderp-org/exllamav3 at cdc785d (v1.6.5).
-# Upstream: https://raw.githubusercontent.com/turboderp-org/exllamav3/cdc785db89e263e65e5849cb53e1ada156411414/eval/qbench/data.py
+# data.py, vendored verbatim from turboderp-org/exllamav3 at 56e5298 (v1.7.0).
+# Upstream: https://raw.githubusercontent.com/turboderp-org/exllamav3/56e52987512477e61531ea52b9faaf2b885b0f8f/eval/qbench/data.py
 # turboderp's code. Read VENDOR_MANIFEST.json before editing or re-vendoring.
 
 """
@@ -86,6 +86,9 @@ def resolve_project_paths(project: dict, project_file: str):
     project["logit_cache"]["dir"] = resolve(project["logit_cache"]["dir"])
     for m in project["models"]:
         m["source"] = resolve(m["source"])
+        extra = (m.get("options") or {}).get("extra_shards")
+        if extra:
+            m["options"]["extra_shards"] = [resolve(f) for f in ([extra] if isinstance(extra, str) else extra)]
     output = project.get("output", {})
     for key in ("plot_ppl", "plot_kld", "plot_ppl_vram", "plot_kld_vram", "plot_kld_spread",
                 "plot_kld_spread_vram", "plot_kld_hist", "plot_kld_hist_combined",

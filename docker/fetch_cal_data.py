@@ -16,7 +16,7 @@ FILES = (
     "c4.utf8", "code.utf8", "multilingual.utf8",
     "technical.utf8", "tiny.utf8", "wiki.utf8",
 )
-DEFAULT_REF = "bd1f519172406a9560bd5c90e61000691bb69a07"
+DEFAULT_REF = "56e52987512477e61531ea52b9faaf2b885b0f8f"
 URL_TEMPLATE = (
     "https://raw.githubusercontent.com/turboderp-org/exllamav3/{ref}/"
     "exllamav3/conversion/standard_cal_data/"

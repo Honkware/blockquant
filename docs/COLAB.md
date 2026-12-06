@@ -14,6 +14,34 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 3. If hosting behind Caddy, set `COLAB_OAUTH_REDIRECT_URI=https://<CADDY_DOMAIN>/auth/colab/callback` and add that URI to your OAuth client's authorized redirect URIs.
 4. Set `BLOCKQUANT_CHECKPOINT_REPO` to a private Hugging Face dataset repository (for example `your-org/bq-checkpoints`) so preempted Colab runs can resume on another account in the pool.
 
+## 1a. Colab CLI transport (no OAuth client needed)
+
+Set `BLOCKQUANT_COLAB_TRANSPORT=cli` to drive Colab through Google's [`colab` CLI](https://github.com/googlecolab/google-colab-cli) instead of the pooled OAuth client. The API image ships the CLI (pinned `google-colab-cli==0.8.1`) in its own venv, so nothing in sections 1 and 2 is needed: no Google OAuth client, no `BLOCKQUANT_SECRET_KEY` for Colab, no account enrollment. Routing, hardware gates, bootstrap and checkpoint resume (sections 3 to 5) are unchanged.
+
+Sign in once. The CLI prints a Google URL, you approve in any browser, and paste back the code Google shows:
+
+```bash
+docker compose exec -it api colab --auth oauth2 usage
+```
+
+The token lands in a file keyring on the `colab-cli` volume, so it survives restarts and rebuilds. Running `colab usage` again should print your compute-unit balance without prompting. If it ever prompts again, the refresh token was revoked; repeat the sign-in.
+
+What the backend does per job:
+- `colab new -s bq-<run_id> --gpu <L4|A100|H100>`, then the same `nvidia-smi`/disk/RAM probe as the API transport.
+- Every remote command is one `colab exec` that runs it under `bash -c` and reports stdout, stderr and the exit code back in a single line. Environment values (the HF token) are uploaded as a short-lived JSON file and deleted before the command starts, so they never appear in `colab` argv or in the CLI's execution history.
+- `colab stop` on finish, failure or `/stop`, then the session's CLI history file is removed.
+- If `colab new` fails or times out, any assignment that appeared during the attempt with no local session name is stopped too. Colab can finish allocating a VM after the client gives up, and it bills until unassigned.
+
+Gating: a job is Colab-eligible when `colab usage` succeeds, the balance is at least `BLOCKQUANT_COLAB_CLI_MIN_BALANCE` (default 1 CU), and fewer than `BLOCKQUANT_COLAB_CLI_MAX_SESSIONS` (default 1) runtimes are active on the account. Otherwise `provider=auto` falls back to RunPod with the usual spend acknowledgement. `BLOCKQUANT_COLAB_CLI_HIGH_MEM=1` adds `--high-mem` (Pro/Pro+; L4 ignores it).
+
+To check nothing is left running (and billing):
+
+```bash
+docker compose exec api colab usage      # Active assignments: 0
+docker compose exec api colab sessions   # "[?]" rows are assignments with no local session
+docker compose exec api colab stop -s <endpoint-or-name>
+```
+
 ## 2. Enrolling Colab accounts
 
 Accounts are stored encrypted in SQLite (`provider_accounts`) using Fernet keyed by `BLOCKQUANT_SECRET_KEY`. Credentials are never returned by API endpoints or logged.
