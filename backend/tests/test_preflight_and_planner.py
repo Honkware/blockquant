@@ -208,19 +208,21 @@ def test_planner_variants_kl_split_scaling_and_provider_routing():
     assert donor_bitrate_for(4.2) == "6.0"
     assert donor_bitrate_for(6.3) == "6.5"
 
-    # KL-split saving scales with n_variants.
+    # KL eval streams by default (no split pod needed); legacy resident KL still computes split savings.
     floor = kl_min_vram(70.2, 24)
     assert floor == 81
     save_1 = kl_split_saving(GPUS, 70.2, floor, 24, is_moe=True, n_variants=1)
     save_4 = kl_split_saving(GPUS, 70.2, floor, 24, is_moe=True, n_variants=4)
     assert save_1 > 1.5
     assert save_4 > save_1 * 3.0
-    assert plan_kl_split(GPUS, size_gb=70.2, is_moe=True, n_variants=2)["floor"] == 81
+    assert plan_kl_split(GPUS, size_gb=70.2, is_moe=True, n_variants=2) is None
+    assert plan_kl_split(GPUS, size_gb=70.2, is_moe=True, n_variants=2, streaming_kl=False)["floor"] == 81
 
     # B200 is excluded from plan_pods.
     pods = plan_pods(GPUS, size_gb=16.0, sc=False, kl=True)
     assert pods and all("B200" not in p["gpu_type"] for p in pods)
-    assert sc_min_vram(60.0, 24) == 76
+    assert sc_min_vram(60.0, 24) == 31
+    assert sc_min_vram(140.0, 24) == 67
     assert recommend_container_disk_gb(70.0, ["4.0", "6.0"], sc=True) >= 150
     assert retry_min_vram(["CUDA out of memory"], prev=24) == 32
     assert retry_min_vram(["network blip"], prev=24) == 24
@@ -339,10 +341,10 @@ def test_evaluate_colab_eligibility_and_auto_router_caps():
         assert q_7b["container_disk_gb"] < 120
         assert q_7b["min_ram_gb"] == recommend_min_ram_gb(14.0, sc=False)
 
-        # 20B (>14B) cannot pick L4 -> promotes to A100/H100 (never T4).
+        # 20B (>14B) cannot pick L4 -> promotes to A100 (never T4).
         res_20b = evaluate_colab_eligibility(size_gb=40.0, params_b=20.0, min_vram=24, colab_pool=pool)
         assert res_20b["eligible"] is True
-        assert res_20b["colab_tier"] in ("A100", "H100")
+        assert res_20b["colab_tier"] == "A100"
         assert "T4" not in res_20b["gpu_type"]
 
         # Multi-GPU request -> ineligible on Colab; provider=auto falls back to RunPod with spend ack.
@@ -360,54 +362,13 @@ def test_evaluate_colab_eligibility_and_auto_router_caps():
         assert q_multi["requires_runpod_spend_ack"] is True
         assert "single-GPU" in (q_multi["fallback_reason"] or "")
 
-        # Model exceeding RAM/disk/VRAM caps (70B = 140GB) -> falls back on auto, fails on explicit colab.
-        q_big_auto = quote_job(
-            model_id="meta-llama/Llama-3.1-70B-Instruct",
-            variants=["4.0"],
-            size_gb=140.0,
-            params_b=70.0,
-            provider="auto",
-            colab_pool=pool,
-            runpod_gpus=GPUS,
-        )
-        assert q_big_auto["provider_selected"] == "runpod"
-        assert q_big_auto["fallback_to_runpod"] is True
-        assert q_big_auto["requires_runpod_spend_ack"] is True
-
-        q_big_colab = quote_job(
-            model_id="meta-llama/Llama-3.1-70B-Instruct",
-            variants=["4.0"],
-            size_gb=140.0,
-            params_b=70.0,
-            provider="colab",
-            colab_pool=pool,
-            runpod_gpus=GPUS,
-        )
-        assert q_big_colab["eligible"] is False
-        assert q_big_colab["provider_selected"] is None
-        assert q_big_colab["fallback_to_runpod"] is False
-
-        # 14B+KL requires 34GB VRAM (A100) and 32B+KL requires 74GB VRAM (H100).
+        # 14B + streaming KL stays on L4 (24GB); 32B dense + KL fits A100 (<=40B dense).
         elig_14b_kl = evaluate_colab_eligibility(
             size_gb=28.0, params_b=14.0, kl=True, min_vram=24, colab_pool=pool
         )
         assert elig_14b_kl["eligible"] is True
-        assert elig_14b_kl["colab_tier"] == "A100"
-        assert elig_14b_kl["min_vram_gb"] == 34
-
-        q_14b_kl = quote_job(
-            model_id="Qwen/Qwen2.5-14B-Instruct",
-            variants=["4.0"],
-            size_gb=28.0,
-            params_b=14.0,
-            kl=True,
-            provider="auto",
-            colab_pool=pool,
-            runpod_gpus=GPUS,
-        )
-        assert q_14b_kl["provider_selected"] == "colab"
-        assert q_14b_kl["colab_tier"] == "A100"
-        assert q_14b_kl["min_vram_gb"] == 34
+        assert elig_14b_kl["colab_tier"] == "L4"
+        assert elig_14b_kl["min_vram_gb"] == 24
 
         q_32b_kl = quote_job(
             model_id="Qwen/Qwen2.5-32B-Instruct",
@@ -420,11 +381,81 @@ def test_evaluate_colab_eligibility_and_auto_router_caps():
             runpod_gpus=GPUS,
         )
         assert q_32b_kl["provider_selected"] == "colab"
-        assert q_32b_kl["colab_tier"] == "H100"
-        assert q_32b_kl["min_vram_gb"] == 74
+        assert q_32b_kl["colab_tier"] == "A100"
+        assert q_32b_kl["min_vram_gb"] == 24
 
-        # RunPod quote also carries min_vram_gb.
+        # 30B MoE (>20B MoE cap on A100) promotes to H100.
+        q_30b_moe = quote_job(
+            model_id="Qwen/Qwen3-30B-A3B",
+            variants=["4.0"],
+            size_gb=60.0,
+            params_b=30.0,
+            is_moe=True,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_30b_moe["provider_selected"] == "colab"
+        assert q_30b_moe["colab_tier"] == "H100"
+
+        # 70B & 120B BF16 auto-enable shard streaming + compact compile and run on Colab H100.
+        q_70b_auto = quote_job(
+            model_id="meta-llama/Llama-3.3-70B-Instruct",
+            variants=["4.0"],
+            size_gb=140.0,
+            params_b=70.0,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_70b_auto["provider_selected"] == "colab"
+        assert q_70b_auto["colab_tier"] == "H100"
+        assert q_70b_auto["shard_streaming"] is True
+        assert q_70b_auto["compact_compile"] is True
+        assert q_70b_auto["container_disk_gb"] <= 200
+        assert q_70b_auto["min_ram_gb"] <= 83
+
+        q_120b_auto = quote_job(
+            model_id="org/Dense-120B",
+            variants=["4.0"],
+            size_gb=240.0,
+            params_b=120.0,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_120b_auto["provider_selected"] == "colab"
+        assert q_120b_auto["colab_tier"] == "H100"
+        assert q_120b_auto["shard_streaming"] is True
+        assert q_120b_auto["container_disk_gb"] <= 200
+
+        # 405B (810GB) exceeds Colab 200GB disk cap even with shard streaming -> RunPod fallback / Colab fail.
+        q_big_auto = quote_job(
+            model_id="meta-llama/Llama-3.1-405B-Instruct",
+            variants=["4.0"],
+            size_gb=810.0,
+            params_b=405.0,
+            provider="auto",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_big_auto["provider_selected"] == "runpod"
+        assert q_big_auto["fallback_to_runpod"] is True
+        assert q_big_auto["requires_runpod_spend_ack"] is True
         assert q_big_auto["min_vram_gb"] >= 24
+
+        q_big_colab = quote_job(
+            model_id="meta-llama/Llama-3.1-405B-Instruct",
+            variants=["4.0"],
+            size_gb=810.0,
+            params_b=405.0,
+            provider="colab",
+            colab_pool=pool,
+            runpod_gpus=GPUS,
+        )
+        assert q_big_colab["eligible"] is False
+        assert q_big_colab["provider_selected"] is None
+        assert q_big_colab["fallback_to_runpod"] is False
 
         # Pool cooling down -> falls back on auto with concrete pool reason.
         pool.set_cooldown(acc["id"], 600.0, error="preempted")
@@ -582,11 +613,8 @@ def test_standalone_scripts_load_dotenv_without_overriding_caller_env(tmp_path, 
     scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
     for name in (
         "publish_quant.py",
-        "run_runpod_job.py",
         "run_catbench_job.py",
-        "pod_watchdog.py",
         "rescue_upload.py",
-        "remote_log_syncer.py",
     ):
         src = (scripts_dir / name).read_text(encoding="utf-8")
         assert "override=True" not in src, f"{name} must not clobber caller env with override=True"
@@ -664,3 +692,57 @@ def test_preflight_model_and_schema_handle_variant_presets_and_invalid_entries(t
     assert res["donor_repo"] == "Honkware/m1-exl3-8.0bpw"
 
 
+def test_uncoupled_layer_vram_ram_disk_and_preflight_metadata(tmp_path):
+    from blockquant.planner import (
+        convert_min_vram,
+        estimate_layer_gb,
+        recommend_container_disk_gb,
+        recommend_min_ram_gb,
+        vram_floor,
+    )
+
+    assert estimate_layer_gb(140.0, layers=80) == pytest.approx(1.75)
+    assert estimate_layer_gb(140.0) == pytest.approx(1.75)
+    assert convert_min_vram(140.0, floor=24, layers=80, hidden_size=8192) == 24
+    assert convert_min_vram(240.0, floor=24, layers=96, hidden_size=8192) == 24
+    # Massive single-layer MoE can exceed 24GB if layer_gb is large.
+    assert convert_min_vram(320.0, floor=24, layers=32, hidden_size=8192, is_moe=True) > 24
+
+    # KL eval streams, so kl=True does not inflate vram_floor to full model size.
+    assert vram_floor(size_gb=140.0, sc=False, kl=True, layers=80, hidden_size=8192) == 24
+    assert vram_floor(size_gb=70.0, sc=False, kl=True, streaming_kl=True) == 24
+    assert vram_floor(size_gb=70.0, sc=False, kl=True, streaming_kl=False) == 80
+
+    # Host RAM sized from calibration states + single swapped layer fits Colab 83GB up through 120B+.
+    assert recommend_min_ram_gb(140.0, sc=False, layers=80, hidden_size=8192) < 40
+    assert recommend_min_ram_gb(140.0, sc=True, layers=80, hidden_size=8192) < 45
+    assert recommend_min_ram_gb(240.0, sc=True, layers=96, hidden_size=8192) < 60
+
+    # Shard streaming + compact compile fits 70B & 120B BF16 inside Colab 200GB disk.
+    assert recommend_container_disk_gb(140.0, ["4.0"], floor_gb=50, shard_streaming=True, compact_compile=True) <= 90
+    assert recommend_container_disk_gb(240.0, ["4.0"], floor_gb=50, shard_streaming=True, compact_compile=True) <= 120
+    assert recommend_container_disk_gb(810.0, ["4.0"], floor_gb=50, shard_streaming=True, compact_compile=True) > 200
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"architectures": ["LlamaForCausalLM"], "num_hidden_layers": 80, "hidden_size": 8192, "vocab_size": 128256}),
+        encoding="utf-8",
+    )
+
+    class _FakeApi:
+        def model_info(self, repo_id, revision=None, files_metadata=False):
+            return types.SimpleNamespace(
+                id=repo_id,
+                gated=False,
+                sha="rev70b",
+                siblings=[types.SimpleNamespace(rfilename="config.json")],
+            )
+
+    res = preflight_model(
+        "meta-llama/Llama-3.3-70B-Instruct",
+        api=_FakeApi(),
+        download_fn=lambda repo_id, filename, **kwargs: str(cfg_path),
+        weights_fn=lambda repo_id, token, sub, rev: (types.SimpleNamespace(sha="rev70b"), ["a.safetensors"], 140_000_000_000),
+    )
+    assert res["layers"] == 80
+    assert res["hidden_size"] == 8192
