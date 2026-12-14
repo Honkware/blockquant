@@ -23,7 +23,7 @@ from pathlib import Path
 
 # The ref the image is built at (docker/Dockerfile.runpod EXLLAMAV3_REF). Bump
 # both together, behind an end-to-end validation pass.
-IMAGE_REF = "56e52987512477e61531ea52b9faaf2b885b0f8f"
+IMAGE_REF = "813d9d3f13379770e260b9178a465fcb75ddf6fc"
 
 # What --check measures the committed file against: the branch releases are cut
 # from, matching what the image pins to.
