@@ -1,5 +1,5 @@
-# measure.py, vendored verbatim from turboderp-org/exllamav3 at cdc785d (v1.6.5).
-# Upstream: https://raw.githubusercontent.com/turboderp-org/exllamav3/cdc785db89e263e65e5849cb53e1ada156411414/eval/qbench/measure.py
+# measure.py, vendored verbatim from turboderp-org/exllamav3 at 813d9d3 (v1.7.4).
+# Upstream: https://raw.githubusercontent.com/turboderp-org/exllamav3/813d9d3f13379770e260b9178a465fcb75ddf6fc/eval/qbench/measure.py
 # turboderp's code. Read VENDOR_MANIFEST.json before editing or re-vendoring.
 
 """
@@ -100,6 +100,7 @@ class DiffStats:
                     "kld_p25": klf.quantile(0.25).item(),
                     "kld_p75": klf.quantile(0.75).item(),
                     "kld_p90": klf.quantile(0.9).item(),
+                    "kld_p99": klf.quantile(0.99).item(),
                     "kld_buckets": [
                         {
                             "conf_range": [lo, min(hi, 1.0)],
@@ -137,7 +138,7 @@ def print_stats(label: str, res: dict):
         return
     line = f" -- {label:24}   ppl {res['ppl']:9.4f}"
     if "kld" in res:
-        line += f"   kld {res['kld']:.6f}   median {res['kld_median']:.6f}   p90 {res['kld_p90']:.6f}"
+        line += f"   kld {res['kld']:.6f}   median {res['kld_median']:.6f}   p90 {res['kld_p90']:.6f}   p99 {res['kld_p99']:.6f}"
     if res.get("nonfinite_share"):
         line += f"   !! {100 * res['nonfinite_share']:.1f}% non-finite tokens excluded"
     print(line)
