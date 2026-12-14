@@ -303,6 +303,7 @@ def _run_sc_stages(
     trace_only: bool = False,
     *,
     events_path: Path | None = None,
+    shard_manifest: Path | None = None,
 ) -> tuple[Path | None, Path]:
     """Run vendored self-calibration stages and return (recipe_path, cal_path)."""
     sc = _selfcal_dir()
@@ -315,6 +316,21 @@ def _run_sc_stages(
     measure = work_root / "measure.json"
     recipe = work_root / f"recipe-{bpw}.yaml"
 
+    stream_env: dict[str, str] | None = None
+    if shard_manifest is not None and Path(shard_manifest).is_file():
+        from blockquant.runner.shard_stream import write_subprocess_sitecustomize
+
+        site_dir = work_root.parent / ".bq-site"
+        write_subprocess_sitecustomize(site_dir)
+        src_root = str(Path(__file__).resolve().parents[2])
+        stream_env = dict(os.environ)
+        stream_env["BQ_SHARD_MANIFEST"] = str(shard_manifest)
+        existing_pp = stream_env.get("PYTHONPATH", "")
+        parts = [str(site_dir), src_root]
+        if existing_pp:
+            parts.append(existing_pp)
+        stream_env["PYTHONPATH"] = os.pathsep.join(parts)
+
     def stage(name: str, args: list[str], produces: Path, done=None) -> None:
         ok = done or (lambda p: p.stat().st_size > 0)
         if produces.exists() and ok(produces):
@@ -326,11 +342,13 @@ def _run_sc_stages(
         _t0 = time.monotonic()
         print(f"[sc] {name} ...", flush=True)
         emit_event("stage_start", f"sc:{name}", msg=f"starting {name}", events_path=events_path)
+        popen_env = stream_env if (stream_env is not None and name in ("sc_rfn_probe", "sc_measure")) else None
         proc = subprocess.Popen(
             [sys.executable, "-u", str(sc / f"{name}.py"), *args],
             cwd=str(sc),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=popen_env,
         )
         tail = _heartbeat(proc, name, events_path=events_path, on_heartbeat=on_checkpoint)
         rc = proc.wait()

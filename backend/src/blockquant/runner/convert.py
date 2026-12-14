@@ -1,6 +1,8 @@
 """ExLlamaV3 conversion argv builder, layer progress tap, and drafter conversion."""
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import json
 import re
 import shutil
@@ -9,8 +11,10 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from blockquant.runner.config import emit_event
+from blockquant.runner.shard_stream import activate_compile_compaction
 
 _LAYER_RE = re.compile(r"layers\.(\d+)")
 
@@ -163,6 +167,9 @@ def run_convert_variant(
     checkpoint_layer_interval: int = 4,
     checkpoint_interval_s: float = 120.0,
     progress_poll_s: float = 15.0,
+    kl_collector: Any = None,
+    compact_compile: bool = False,
+    shard_cache: Any = None,
 ) -> float:
     """Run exllamav3 conversion for one variant and return elapsed seconds."""
     print(f"[quantize] {variant} bpw ...", flush=True)
@@ -273,7 +280,36 @@ def run_convert_variant(
     old_stdout = sys.stdout
     sys.stdout = _LayerTap(old_stdout, lstate)
     try:
-        exl_main(in_args, job_state)
+        with contextlib.ExitStack() as stack:
+            _convert_mod = sys.modules.get(getattr(exl_main, "__module__", "") or "")
+            if _convert_mod is None:
+                _convert_mod = sys.modules.get("exllamav3.conversion.convert_model")
+            if kl_collector is not None and _convert_mod is not None:
+                stack.enter_context(kl_collector.attach_to_convert(_convert_mod))
+            if compact_compile and work_dir is not None:
+                _have_exl_compile = importlib.util.find_spec("exllamav3.conversion.compile") is not None
+                _mock_compile = (
+                    _convert_mod
+                    if (
+                        _convert_mod is not None
+                        and hasattr(_convert_mod, "compile_model")
+                        and hasattr(_convert_mod, "save_file")
+                    )
+                    else None
+                )
+                if _have_exl_compile or _mock_compile is not None:
+                    stack.enter_context(
+                        activate_compile_compaction(
+                            work_dir,
+                            shard_cache=shard_cache,
+                            enabled=True,
+                            compile_mod=_mock_compile,
+                            convert_mod=_convert_mod if hasattr(_convert_mod, "compile_model") else None,
+                        )
+                    )
+            exl_main(in_args, job_state)
+            if kl_collector is not None:
+                kl_collector.finalize()
     finally:
         sys.stdout = old_stdout
         q_done.set()

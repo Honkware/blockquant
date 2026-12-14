@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import importlib.util
 import json
 import os
 import shutil
@@ -27,12 +29,10 @@ from blockquant.runner.convert import (
     build_convert_argv,
     run_convert_variant,
 )
-from blockquant.runner.eval_kl import (
-    _backfill_sibling_kl,
-    _kl_div_eval,
-    _kl_only,
-    _sample_generate,
-)
+from blockquant.runner.eval_kl import _kl_div_eval
+from blockquant.runner.kl_backfill import _backfill_sibling_kl, _kl_only
+from blockquant.runner.kl_stream import PiggybackKLCollector
+from blockquant.runner.sample import _sample_generate
 from blockquant.runner.hub import (
     _finalize_cards,
     _pin_heads,
@@ -48,6 +48,11 @@ from blockquant.runner.selfcal_runner import (
     _sc_cache_repo,
     _sc_cache_restore,
     _sc_cache_save,
+)
+from blockquant.runner.shard_stream import (
+    MANIFEST_FILENAME,
+    StreamingShardCache,
+    activate_shard_streaming,
 )
 
 
@@ -65,6 +70,9 @@ def _all_variants_verified_published(variants: list[str], outputs: list[dict[str
 def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
     """Execute a complete quantization or KL-only job using env-configured paths."""
     kl_ref_state: dict[str, Any] = {}
+    stream_stack = contextlib.ExitStack()
+    shard_cache: StreamingShardCache | None = None
+    manifest_path: Path | None = None
     t0 = time.time()
     events_path = paths.events_path
     try:
@@ -118,6 +126,17 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
             os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
 
         model_dir, base_revision = download_base_model(cfg, paths.model_dir, events_path=events_path)
+        cand_manifest = workspace / MANIFEST_FILENAME
+        if cand_manifest.is_file():
+            manifest_path = cand_manifest
+            shard_cache = StreamingShardCache.from_manifest(manifest_path, hf_token=cfg.hf_token)
+            stream_stack.callback(shard_cache.close)
+            if importlib.util.find_spec("exllamav3.loader.safetensors") is not None:
+                stream_stack.enter_context(activate_shard_streaming(shard_cache))
+            print(
+                f"[download] on-demand shard cache active ({len(shard_cache.shard_order)} shards)",
+                flush=True,
+            )
 
         api = owner = model_name = None
         repo_ids: list[str] = []
@@ -336,6 +355,7 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                     on_checkpoint=_sc_ckpt_cb,
                     trace_only=cfg.sc_lite,
                     events_path=events_path,
+                    shard_manifest=manifest_path if shard_cache is not None else None,
                 )
 
             resumed_work = False
@@ -381,6 +401,20 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                 if ckpt is not None
                 else None
             )
+            kl_collector = None
+            _has_ref_stage = bool(
+                kl_ref_state.get("stage")
+                and (Path(str(kl_ref_state["stage"])) / "conf.safetensors").is_file()
+            )
+            if cfg.kl_eval and not resumed_work and not _has_ref_stage:
+                _trace = sc_work / "trace.json"
+                kl_collector = PiggybackKLCollector(
+                    fp16_dir=model_dir,
+                    ref_state=kl_ref_state,
+                    work_dir=quant_root,
+                    rows=cfg.kl_rows,
+                    trace_path=_trace if _trace.is_file() else None,
+                )
             quant_secs = run_convert_variant(
                 variant=variant,
                 model_dir=model_dir,
@@ -394,6 +428,9 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
                 on_checkpoint=_work_ckpt_cb,
                 checkpoint_layer_interval=cfg.checkpoint_layer_interval,
                 checkpoint_interval_s=cfg.checkpoint_interval_s,
+                kl_collector=kl_collector,
+                compact_compile=bool(cfg.compact_compile or shard_cache is not None),
+                shard_cache=shard_cache,
             )
 
             rec = {"variant": variant, "path": str(out_dir)}
@@ -570,6 +607,7 @@ def run_job(cfg: RunnerConfig, paths: RunnerPaths) -> int:
         emit_event("error", "fatal", msg=err_msg, events_path=events_path)
         return 1
     finally:
+        stream_stack.close()
         if kl_ref_state.get("stage"):
             shutil.rmtree(kl_ref_state["stage"], ignore_errors=True)
 

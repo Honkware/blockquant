@@ -16,6 +16,7 @@ from blockquant.runner.provenance import (
     _provenance,
     _written_quant_config,
 )
+from blockquant.runner.shard_stream import MANIFEST_FILENAME, prepare_streaming_manifest
 
 _UPLOAD_TRIES = 4
 # Non-retryable HTTP status codes; 429/5xx and socket drops retry with backoff.
@@ -242,7 +243,9 @@ def download_base_model(
                 flush=True,
             )
 
+    _info = None
     _files = None
+    _nbytes = 0
     try:
         _info, _files, _nbytes = repo_weights(
             cfg.model_id,
@@ -259,9 +262,59 @@ def download_base_model(
             flush=True,
         )
         _total_gb = 0.0
+
+    _file_list = list(_files) if isinstance(_files, list) else []
+    _size_by_path: dict[str, int] = {}
+    for _sib in getattr(_info, "siblings", ()) or ():
+        _rfn = getattr(_sib, "rfilename", None)
+        _sz = getattr(_sib, "size", None)
+        if isinstance(_rfn, str) and _sz is not None:
+            try:
+                if int(_sz) > 0:
+                    _size_by_path[_rfn] = int(_sz)
+            except (TypeError, ValueError):
+                pass
+    _shard_candidates = [f for f in _file_list if f.endswith(".safetensors")]
+    _shard_files = [(f, _size_by_path[f]) for f in _shard_candidates if f in _size_by_path]
+    _can_stream = bool(_shard_candidates) and len(_shard_files) == len(_shard_candidates)
+
+    use_streaming = False
+    if _can_stream:
+        if cfg.shard_streaming:
+            use_streaming = True
+            print("[download] shard streaming enabled by config", flush=True)
+        elif _total_gb > 0:
+            try:
+                model_dir.parent.mkdir(parents=True, exist_ok=True)
+                free_gb = shutil.disk_usage(model_dir.parent).free / (1024**3)
+                parsed_v = []
+                for _v in cfg.variants or ("4.0",):
+                    try:
+                        parsed_v.append(float(_v))
+                    except (TypeError, ValueError):
+                        pass
+                max_bpw = max(parsed_v, default=4.0)
+                quant_gb = _total_gb * (max_bpw / 16.0)
+                donor_gb = (
+                    _total_gb * (max(6.0, max_bpw) / 16.0)
+                    if (cfg.sc and not cfg.kl_only_repos)
+                    else 0.0
+                )
+                full_needed_gb = _total_gb + (2.0 * quant_gb if not cfg.kl_only_repos else 0.0) + donor_gb + 15.0
+                if full_needed_gb > free_gb:
+                    use_streaming = True
+                    print(
+                        f"[download] disk tight ({free_gb:.1f} GB free < {full_needed_gb:.1f} GB needed) "
+                        "-> enabling on-demand shard streaming",
+                        flush=True,
+                    )
+            except Exception:  # ignore: shutil.disk_usage or size check failure falls back to non-streaming
+                pass
+
     if not _files:
         _files = [f"{cfg.subfolder}/*"] if cfg.subfolder else None
 
+    manifest_path = model_dir.parent / MANIFEST_FILENAME
     _what = f"{cfg.model_id}/{cfg.subfolder}" if cfg.subfolder else cfg.model_id
     print(f"[download] {_what} ({_total_gb:.1f} GB) at {base_revision or 'main'} ...", flush=True)
     emit_event(
@@ -272,50 +325,83 @@ def download_base_model(
         events_path=events_path,
     )
 
-    _dl_done = threading.Event()
-    _dl_err: dict[str, Exception] = {}
-
-    def _do_download() -> None:
-        try:
+    if use_streaming:
+        _non_shard = [f for f in _file_list if not f.endswith(".safetensors")]
+        if _non_shard:
             snapshot_download(
                 repo_id=cfg.model_id,
                 revision=base_revision,
                 local_dir=str(model_dir),
                 token=cfg.hf_token or None,
-                allow_patterns=_files,
+                allow_patterns=_non_shard,
             )
-        except Exception as exc:
-            _dl_err["exc"] = exc
-        finally:
-            _dl_done.set()
+        prepare_streaming_manifest(
+            model_id=cfg.model_id,
+            revision=base_revision,
+            subfolder=cfg.subfolder or "",
+            hf_token=cfg.hf_token,
+            model_dir=model_dir,
+            manifest_path=manifest_path,
+            cache_dir=model_dir.parent / "shard_cache",
+            shard_files=_shard_files,
+        )
+        print(
+            f"[download] streaming manifest ready ({len(_shard_files)} shard headers cached)",
+            flush=True,
+        )
+        emit_event(
+            "stage_done",
+            "download",
+            pct=100,
+            msg=f"streaming manifest ({len(_shard_files)} shards)",
+            events_path=events_path,
+        )
+    else:
+        manifest_path.unlink(missing_ok=True)
+        _dl_done = threading.Event()
+        _dl_err: dict[str, Exception] = {}
 
-    _dl_thread = threading.Thread(target=_do_download, daemon=True)
-    _dl_thread.start()
-    while not _dl_done.wait(20):
-        gb = _dir_size_gb(model_dir) or 0.0
-        if _total_gb > 0:
-            pct = min(99, int(gb / _total_gb * 100))
-            print(f"[download] {pct}% ({gb:.1f}/{_total_gb:.1f} GB)", flush=True)
-            emit_event(
-                "progress",
-                "download",
-                pct=pct,
-                msg=f"{gb:.1f}/{_total_gb:.1f} GB",
-                events_path=events_path,
-            )
-        else:
-            print(f"[download] {gb:.1f} GB downloaded...", flush=True)
-            emit_event(
-                "heartbeat",
-                "download",
-                msg=f"{gb:.1f} GB downloaded",
-                events_path=events_path,
-            )
-    _dl_thread.join()
-    if "exc" in _dl_err:
-        raise _dl_err["exc"]
-    print("[download] complete", flush=True)
-    emit_event("stage_done", "download", pct=100, msg="complete", events_path=events_path)
+        def _do_download() -> None:
+            try:
+                snapshot_download(
+                    repo_id=cfg.model_id,
+                    revision=base_revision,
+                    local_dir=str(model_dir),
+                    token=cfg.hf_token or None,
+                    allow_patterns=_files,
+                )
+            except Exception as exc:
+                _dl_err["exc"] = exc
+            finally:
+                _dl_done.set()
+
+        _dl_thread = threading.Thread(target=_do_download, daemon=True)
+        _dl_thread.start()
+        while not _dl_done.wait(20):
+            gb = _dir_size_gb(model_dir) or 0.0
+            if _total_gb > 0:
+                pct = min(99, int(gb / _total_gb * 100))
+                print(f"[download] {pct}% ({gb:.1f}/{_total_gb:.1f} GB)", flush=True)
+                emit_event(
+                    "progress",
+                    "download",
+                    pct=pct,
+                    msg=f"{gb:.1f}/{_total_gb:.1f} GB",
+                    events_path=events_path,
+                )
+            else:
+                print(f"[download] {gb:.1f} GB downloaded...", flush=True)
+                emit_event(
+                    "heartbeat",
+                    "download",
+                    msg=f"{gb:.1f} GB downloaded",
+                    events_path=events_path,
+                )
+        _dl_thread.join()
+        if "exc" in _dl_err:
+            raise _dl_err["exc"]
+        print("[download] complete", flush=True)
+        emit_event("stage_done", "download", pct=100, msg="complete", events_path=events_path)
 
     resolved_dir = model_dir
     if cfg.subfolder:

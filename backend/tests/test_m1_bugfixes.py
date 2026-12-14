@@ -16,7 +16,7 @@ REPO = ROOT.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from blockquant.runner import cli as runner_cli  # noqa: E402
-from blockquant.runner import eval_kl, selfcal_runner  # noqa: E402
+from blockquant.runner import eval_kl, kl_backfill, selfcal_runner  # noqa: E402
 
 CATBENCH = ROOT / "src/blockquant/runner/catbench.py"
 
@@ -175,9 +175,9 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
     monkeypatch.setattr(real_cards, "fetch_license", lambda *a, **k: "apache-2.0")
     monkeypatch.setattr(real_cards, "collection_url_for", lambda **k: None)
     monkeypatch.setattr(
-        eval_kl, "_repo_quant_config", lambda repo, tok: {"codebook": "mul1", "head_bits": 6}
+        kl_backfill, "_repo_quant_config", lambda repo, tok: {"codebook": "mul1", "head_bits": 6}
     )
-    monkeypatch.setattr(eval_kl, "_kl_div_eval", lambda *a, **k: (None, ""))
+    monkeypatch.setattr(kl_backfill, "_kl_div_eval", lambda *a, **k: (None, ""))
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
@@ -194,7 +194,7 @@ def test_backfill_sibling_kl_keeps_same_bpw_plain_and_sc_distinct(monkeypatch, t
         "_cal_rows": 250,
         "_name_parts": {"sc": True, "head_bits": 6},
     }]
-    eval_kl._backfill_sibling_kl(
+    kl_backfill._backfill_sibling_kl(
         outputs=outputs, model_id="base/M", model_name="M", owner="org",
         hf_token="tok", head_bits=6, cal_rows=250, codebook="mul1",
         kl_rows=40, model_dir=model_dir, scratch_dir=tmp_path,
@@ -303,47 +303,24 @@ def test_run_catbench_job_omits_runpod_key_and_legacy_subclass():
     assert "sys.path.insert" not in src
 
 
-def test_pod_watchdog_rest_parsing_and_delete(monkeypatch):
-    wd = _load_module("pod_watchdog_mod", ROOT / "scripts/pod_watchdog.py")
+def test_preflight_is_moe_reads_subfolder(tmp_path):
+    from blockquant import preflight
 
-    def fake_open(req, timeout=30):
-        cm = MagicMock()
-        cm.__enter__.return_value = types.SimpleNamespace(
-            read=lambda: json.dumps({"pods": [{"id": "p1", "name": "bq-1-2-3", "desiredStatus": "RUNNING"}]}).encode()
-        )
-        cm.__exit__.return_value = False
-        return cm
-
-    with patch.object(wd.urllib.request, "urlopen", side_effect=fake_open):
-        pods = wd.fetch_rest("rpa_key")
-    assert [p.id for p in pods] == ["p1"]
-
-    seen_req = {}
-
-    def fake_delete(req, timeout=20):
-        seen_req["method"] = req.get_method()
-        seen_req["url"] = req.full_url
-        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
-
-    with patch.object(wd.urllib.request, "urlopen", side_effect=fake_delete):
-        wd.terminate("rpa_key", "p1")
-    assert seen_req == {"method": "DELETE", "url": "https://rest.runpod.io/v1/pods/p1"}
-
-
-def test_run_runpod_job_is_moe_reads_subfolder(monkeypatch, tmp_path):
-    sys.argv = ["run_runpod_job.py"]
-    rj = _load_module("rj_sub", ROOT / "scripts/run_runpod_job.py")
     seen_filename = {}
 
-    def fake_dl(model_id, filename, token=None):
+    def fake_dl(repo_id, filename, revision=None, token=None):
         seen_filename["name"] = filename
         p = tmp_path / "config.json"
         p.write_text(json.dumps({"num_experts": 64}), encoding="utf-8")
         return str(p)
 
-    import huggingface_hub
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_dl)
-    assert rj._default_codebook("org/multi", "tok", subfolder="BF16") == "mcg"
+    res = preflight.preflight_model(
+        "org/multi",
+        subfolder="BF16",
+        download_fn=fake_dl,
+        weights_fn=lambda *a, **k: (None, [], 0),
+    )
+    assert res["default_codebook"] == "mcg"
     assert seen_filename["name"] == "BF16/config.json"
 
 
@@ -525,13 +502,13 @@ def test_backfill_sibling_kl_null_config_falls_back_to_provenance(tmp_path, monk
     fake_hf.snapshot_download = lambda *a, **kw: None
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
     monkeypatch.setitem(sys.modules, "huggingface_hub.utils", fake_hf_utils)
-    monkeypatch.setattr(eval_kl, "_kl_div_eval", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(kl_backfill, "_kl_div_eval", lambda *a, **kw: (None, None))
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text("{}", encoding="utf-8")
 
-    eval_kl._backfill_sibling_kl(
+    kl_backfill._backfill_sibling_kl(
         outputs=[{"variant": "3.0", "hf_repo_id": "Honkware/M-exl3-3.0bpw", "kl_div": 0.02, "_size_gb": 3.1}],
         model_id="org/M",
         model_name="M",

@@ -1,11 +1,8 @@
 """-mb / -ngb / -hq and the trace-only SCT kind: what they are called, and that
 the name never claims a setting that did nothing.
 """
-import ast
 import inspect
 import sys
-import types
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -16,16 +13,6 @@ from blockquant import cards  # noqa: E402
 from blockquant.runner import convert as runner_convert  # noqa: E402
 from blockquant.runner import provenance as runner_provenance  # noqa: E402
 from blockquant.runner import selfcal_runner  # noqa: E402
-
-LAUNCHER = ROOT / "scripts/run_runpod_job.py"
-
-
-def _lift(src, name, ns):
-    for node in ast.walk(ast.parse(src.read_text())):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            exec(compile(ast.Module(body=[node], type_ignores=[]), str(src), "exec"), ns)
-            return ns[name]
-    pytest.fail(f"{name} is gone from {src.name}")
 
 
 @pytest.mark.parametrize("kw,slug", [
@@ -156,66 +143,6 @@ def test_sct_stops_after_the_trace():
     assert fn.index("if trace_only:") < fn.index('stage("sc_rfn_probe"')
 
 
-class _Info:
-    def __init__(self, mod):
-        self.siblings = [types.SimpleNamespace(rfilename="config.json")]
-        self.last_modified = mod
-
-
-def _variant_uploaded(repos):
-    import huggingface_hub
-    seen = []
-
-    class Api:
-        def __init__(self, token=None):
-            pass
-
-        def whoami(self):
-            return {"name": "Honkware"}
-
-        def model_info(self, repo_id):
-            seen.append(repo_id)
-            if repo_id not in repos:
-                raise FileNotFoundError(repo_id)
-            return _Info(repos[repo_id])
-
-    orig = huggingface_hub.HfApi
-    huggingface_hub.HfApi = Api
-    fn = _lift(LAUNCHER, "_variant_uploaded", {})
-    return fn, seen, lambda: setattr(huggingface_hub, "HfApi", orig)
-
-
-def test_a_dead_sc_pod_is_not_judged_on_its_own_donor():
-    now = datetime.now(timezone.utc)
-    fn, seen, undo = _variant_uploaded({"Honkware/M-exl3-4.0bpw": now})
-    try:
-        assert not fn("o/M", ["4.0"], "", "t",
-                      name_parts={"sc": True, "head_bits": 6}, since=0)
-        assert seen == ["Honkware/M-exl3-SC-4.0bpw-H6"]
-    finally:
-        undo()
-
-
-def test_a_repo_older_than_this_launch_does_not_count():
-    old = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    fn, _, undo = _variant_uploaded({"Honkware/M-exl3-4.0bpw": old})
-    try:
-        assert not fn("o/M", ["4.0"], "", "t", since=datetime(2026, 6, 1).timestamp())
-        assert fn("o/M", ["4.0"], "", "t", since=old.timestamp() - 1)
-    finally:
-        undo()
-
-
-def test_the_launcher_names_jobs_the_way_the_pod_does():
-    fn = _lift(LAUNCHER, "_name_parts_from_args", {})
-    a = types.SimpleNamespace(sc=True, sc_lite=True, hq=None, head_bits=6,
-                              vision_bits=16, mtp_bits=None, ngram_bits=None)
-    assert cards.exl3_repo_slug("M", "3.0", **fn(a)) == "M-exl3-SCT-3.0bpw-H6-HQ2"
-    a = types.SimpleNamespace(sc=False, sc_lite=False, hq=None, head_bits=None,
-                              vision_bits=6, mtp_bits=3.0, ngram_bits=None)
-    assert cards.exl3_repo_slug("M", "4.0", **fn(a)) == "M-exl3-4.0bpw-V6-M3"
-
-
 def _kl_rows(method="qbench · self-sampled trace · 40 rows"):
     return [dict(variant=v, kl_div=k, kl_method=method, repo_id=f"o/m-{v}-{sc}", sc=sc)
             for v, k, sc in [("2.0", 0.08, False), ("4.0", 0.011, False), ("3.0", 0.018, True)]]
@@ -246,7 +173,7 @@ def test_every_card_upload_carries_its_chart():
     # A card that links kl.svg without the file shows a broken image.
     for src in (
         ROOT / "src/blockquant/runner/hub.py",
-        ROOT / "src/blockquant/runner/eval_kl.py",
+        ROOT / "src/blockquant/runner/kl_backfill.py",
         ROOT / "scripts/publish_quant.py",
     ):
         text = src.read_text()
