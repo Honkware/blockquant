@@ -66,6 +66,7 @@ def test_any_variant_with_a_trace_on_disk_is_scored_on_it():
     for path in (
         ROOT / "src/blockquant/runner/cli.py",
         ROOT / "src/blockquant/runner/eval_kl.py",
+        ROOT / "src/blockquant/runner/kl_backfill.py",
     ):
         calls.extend(
             n for n in ast.walk(ast.parse(path.read_text()))
