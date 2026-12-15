@@ -10,6 +10,7 @@ from blockquant.providers.colab.pool import (
     SecretKeyError,
     sanitize_account,
 )
+from blockquant.providers.colab.runtime import ColabRuntimeBase
 
 __all__ = [
     "AccountAuthError",
@@ -18,6 +19,7 @@ __all__ = [
     "ColabAssignment",
     "ColabBackend",
     "ColabClient",
+    "ColabRuntimeBase",
     "SecretKeyError",
     "sanitize_account",
     "strip_xssi_prefix",
