@@ -78,6 +78,8 @@ class QuoteRequest(BaseModel):
     provider: Literal["auto", "colab", "runpod"] = "auto"
     size_gb: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     params_b: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    layers: int | None = Field(default=None, ge=1, le=512)
+    hidden_size: int | None = Field(default=None, ge=64, le=131072)
     is_moe: bool | None = None
     sc: bool = False
     sc_lite: bool = False
@@ -167,6 +169,8 @@ class CreateJobRequest(BaseModel):
     max_price: float | None = Field(default=None, gt=0.0, le=50.0, allow_inf_nan=False)
     size_gb: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     params_b: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    layers: int | None = Field(default=None, ge=1, le=512)
+    hidden_size: int | None = Field(default=None, ge=64, le=131072)
     is_moe: bool = False
     kl_eval: bool | None = None
     kl_rows: int = Field(default=40, ge=1, le=200)
