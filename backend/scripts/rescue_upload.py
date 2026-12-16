@@ -25,7 +25,8 @@ logging.getLogger("paramiko.transport").setLevel(logging.ERROR)
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-from blockquant.providers.runpod import RunPodProvider
+from blockquant.providers.base import InstanceHandle
+from blockquant.providers.runpod import RunPodBackend
 
 
 FIX_SCRIPT = r'''#!/usr/bin/env python3
@@ -81,53 +82,56 @@ def main():
     if not hf_token:
         print("ERROR: HF_TOKEN missing"); sys.exit(1)
 
-    provider = RunPodProvider()
-    provider._pod_id = args.pod  # skip create: pod already exists
+    backend = RunPodBackend(api_key=os.environ["RUNPOD_API_KEY"])
+    handle = InstanceHandle(backend="runpod", instance_id=args.pod, gpu_type="")
 
-    print(f"[rescue] connecting to pod {args.pod} ...")
-    endpoint = provider._get_ssh_endpoint(args.pod, timeout=120)
-    print(f"[rescue] ssh endpoint: {endpoint['host']}:{endpoint['port']}")
-
-    ls = provider.run(args.pod, f"ls -lh {args.remote_dir} 2>&1 | head -20")
-    print(f"[rescue] {args.remote_dir} contents:")
-    print(ls["stdout"])
-    if ls["code"] != 0 or "No such" in ls["stdout"]:
-        print("ERROR: remote dir missing"); sys.exit(2)
-
-    script = (FIX_SCRIPT
-              .replace("__REPO_ID__", args.repo)
-              .replace("__FOLDER__", args.remote_dir))
-    provider._upload_bytes(args.pod, script.encode("utf-8"), "/root/upload_fix.py", mode=0o700)
-    provider._upload_bytes(args.pod, hf_token.encode("utf-8"), "/root/.bq-rescue-token", mode=0o600)
-
-    py_probe = provider.run(
-        args.pod,
-        "for p in python python3 python3.11 python3.12; do "
-        "  command -v $p >/dev/null && $p -c 'import huggingface_hub' 2>/dev/null && echo $p && break; "
-        "done"
-    )
-    py = py_probe["stdout"].strip() or "python3"
-    print(f"[rescue] using interpreter: {py}")
-
-    print("[rescue] starting upload (may take 5-15 min for ~18GB)...")
     try:
-        res = provider.run(args.pod, f"{py} /root/upload_fix.py 2>&1", timeout=3600)
+        print(f"[rescue] connecting to pod {args.pod} ...")
+        handle = backend.wait_ready(handle, timeout_s=120)
+        print(f"[rescue] ssh endpoint: {handle.metadata.get('ssh_host')}:{handle.metadata.get('ssh_port')}")
+
+        ls = backend.exec(handle, f"ls -lh {args.remote_dir} 2>&1 | head -20")
+        print(f"[rescue] {args.remote_dir} contents:")
+        print(ls.stdout)
+        if ls.code != 0 or "No such" in ls.stdout:
+            print("ERROR: remote dir missing"); sys.exit(2)
+
+        script = (FIX_SCRIPT
+                  .replace("__REPO_ID__", args.repo)
+                  .replace("__FOLDER__", args.remote_dir))
+        backend.upload_bytes(handle, script.encode("utf-8"), "/root/upload_fix.py", mode=0o700)
+        backend.upload_bytes(handle, hf_token.encode("utf-8"), "/root/.bq-rescue-token", mode=0o600)
+
+        py_probe = backend.exec(
+            handle,
+            "for p in python python3 python3.11 python3.12; do "
+            "  command -v $p >/dev/null && $p -c 'import huggingface_hub' 2>/dev/null && echo $p && break; "
+            "done"
+        )
+        py = py_probe.stdout.strip() or "python3"
+        print(f"[rescue] using interpreter: {py}")
+
+        print("[rescue] starting upload (may take 5-15 min for ~18GB)...")
+        try:
+            res = backend.exec(handle, f"{py} /root/upload_fix.py 2>&1", timeout_s=3600)
+        finally:
+            backend.exec(handle, "rm -f /root/.bq-rescue-token /root/upload_fix.py", timeout_s=30)
+        print(res.stdout[-3000:])
+        if res.code != 0:
+            print(f"ERROR: upload failed exit {res.code}")
+            print(res.stderr[-2000:])
+            sys.exit(3)
+
+        print(f"[rescue] upload OK -> https://huggingface.co/{args.repo}")
+
+        if args.terminate:
+            print(f"[rescue] terminating pod {args.pod}...")
+            backend.terminate(handle)
+        else:
+            print("[rescue] pod left alive (no --terminate flag). "
+                  "Don't forget to call cleanup_pods.py when done.")
     finally:
-        provider.run(args.pod, "rm -f /root/.bq-rescue-token /root/upload_fix.py", timeout=30)
-    print(res["stdout"][-3000:])
-    if res["code"] != 0:
-        print(f"ERROR: upload failed exit {res['code']}")
-        print(res["stderr"][-2000:])
-        sys.exit(3)
-
-    print(f"[rescue] upload OK -> https://huggingface.co/{args.repo}")
-
-    if args.terminate:
-        print(f"[rescue] terminating pod {args.pod}...")
-        provider.terminate(args.pod)
-    else:
-        print("[rescue] pod left alive (no --terminate flag). "
-              "Don't forget to call cleanup_pods.py when done.")
+        backend.close()
 
 
 if __name__ == "__main__":
