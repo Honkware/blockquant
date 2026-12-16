@@ -614,6 +614,10 @@ class JobExecutor:
                     cb = str(runner_cfg.get("codebook") or "").strip().lower()
                     if not cb or cb == "auto":
                         runner_cfg["codebook"] = default_codebook_for_model(bool(runner_cfg.get("is_moe", False)))
+                    if quote.get("shard_streaming") and not runner_cfg.get("shard_streaming"):
+                        runner_cfg["shard_streaming"] = True
+                    if quote.get("compact_compile") and not runner_cfg.get("compact_compile"):
+                        runner_cfg["compact_compile"] = True
                     if not runner_cfg.get("hf_token") and os.environ.get("HF_TOKEN"):
                         runner_cfg["hf_token"] = os.environ["HF_TOKEN"]
                     extra_env = {}
@@ -623,7 +627,7 @@ class JobExecutor:
                         extra_env["BQ_CHECKPOINT_REPO"] = ckpt_repo
                         extra_env["BQ_CHECKPOINT_PREFIX"] = ckpt_prefix
 
-                    for meta_k in ("params_b", "size_gb", "sc"):
+                    for meta_k in ("params_b", "size_gb", "sc", "is_moe"):
                         if cfg.get(meta_k) is not None:
                             spec_metadata[meta_k] = cfg.get(meta_k)
 
