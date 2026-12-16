@@ -1,13 +1,12 @@
-"""Preflight, quoting, job lifecycle, CatBench wrappers, and SSE event stream routes."""
+"""Preflight, quoting, job lifecycle, and job SSE event routes."""
 from __future__ import annotations
 
-import asyncio
 import functools
+import inspect
 import json
 import os
 import time
 import uuid
-from collections.abc import Iterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -19,7 +18,6 @@ from api.executor import LEASE_TTL_S, _safe_positive_float, _safe_positive_int
 from api.schemas import (
     ApproveJobRequest,
     CancelJobRequest,
-    CatBenchPreflightRequest,
     CreateCatBenchRequest,
     CreateJobRequest,
     DenyJobRequest,
@@ -28,15 +26,12 @@ from api.schemas import (
     QuoteRequest,
     RetryJobRequest,
     StopJobRequest,
-    StoreCatBenchRequest,
 )
-from blockquant.catbench_store import persist_catbench_result
-from blockquant.db import TERMINAL_JOB_STATUSES
+from api.sse import _parse_after_id, _stream_job_events
 from blockquant.planner import (
     MIN_VRAM_GB,
     expand_variants,
     plan_exl3_targets,
-    quote_catbench,
     quote_job,
     retry_min_vram,
 )
@@ -44,31 +39,21 @@ from blockquant.preflight import (
     DEFAULT_CATBENCH_MAX_GB,
     default_codebook_for_model,
     inspect_existing_repo,
-    preflight_catbench,
     preflight_model,
 )
 
 router = APIRouter()
 
 
-def _parse_after_id(request: Request, after_id_param: int | None) -> int:
-    raw = request.headers.get("last-event-id")
-    if raw is not None and raw.strip():
-        try:
-            val = int(raw.strip())
-            return max(0, val)
-        except ValueError:
-            return 0
-    if after_id_param is not None:
-        return max(0, int(after_id_param))
-    return 0
-
-
-def _format_sse(ev: dict[str, Any]) -> str:
-    ev_id = ev["id"]
-    ev_kind = str(ev.get("kind") or "message").replace("\n", "").replace("\r", "")
-    data = json.dumps(ev, separators=(",", ":"), ensure_ascii=False)
-    return f"id: {ev_id}\nevent: {ev_kind}\ndata: {data}\n\n"
+def _call_quote_fn(qfn: Any, qkw: dict[str, Any]) -> dict[str, Any]:
+    params = inspect.signature(qfn).parameters
+    kw = dict(qkw)
+    if "layers" not in params and not any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        kw.pop("layers", None)
+        kw.pop("hidden_size", None)
+    return qfn(**kw)
 
 
 def _runpod_catalog_and_balance(request: Request, gpu_count: int) -> tuple[list[dict[str, Any]], float | None]:
@@ -115,6 +100,8 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
 
     size_gb = float(payload.size_gb or 0.0)
     params_b = payload.params_b
+    layers = payload.layers
+    hidden_size = payload.hidden_size
     is_moe = bool(payload.is_moe) if payload.is_moe is not None else False
     has_vision = False
     default_vb = None
@@ -132,6 +119,10 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
         size_gb = float(pf.get("size_gb") or 0.0)
         if params_b is None and pf.get("params_b") is not None:
             params_b = pf.get("params_b")
+        if layers is None and pf.get("layers") is not None:
+            layers = pf.get("layers")
+        if hidden_size is None and pf.get("hidden_size") is not None:
+            hidden_size = pf.get("hidden_size")
         is_moe = bool(pf.get("is_moe", is_moe))
         has_vision = bool(pf.get("has_vision", False))
         default_vb = pf.get("default_vision_bits")
@@ -177,29 +168,32 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
 
     max_price = payload.resolved_max_price()
     qfn = request.app.state.quote_fn or quote_job
-    result = qfn(
-        model_id=payload.model_id,
-        variants=payload.variants,
-        size_gb=size_gb,
-        params_b=params_b,
-        is_moe=is_moe,
-        sc=payload.sc,
-        sc_lite=payload.sc_lite,
-        needs_donor=payload.needs_donor,
-        donor_bpw=payload.donor_bpw,
-        gpu_count=payload.gpu_count,
-        min_vram=payload.min_vram,
-        kl=bool(kl_eval),
-        kl_split_enabled=bool(kl_split),
-        provider=payload.provider,
-        runpod_gpus=gpus,
-        runpod_balance=balance,
-        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-        variants_to_run=variants_to_run,
-        already_uploaded=already_uploaded,
-        vocab_size=vocab_size,
-        max_price_per_hour=max_price,
-    )
+    qkw: dict[str, Any] = {
+        "model_id": payload.model_id,
+        "variants": payload.variants,
+        "size_gb": size_gb,
+        "params_b": params_b,
+        "is_moe": is_moe,
+        "sc": payload.sc,
+        "sc_lite": payload.sc_lite,
+        "needs_donor": payload.needs_donor,
+        "donor_bpw": payload.donor_bpw,
+        "gpu_count": payload.gpu_count,
+        "min_vram": payload.min_vram,
+        "kl": bool(kl_eval),
+        "kl_split_enabled": bool(kl_split),
+        "provider": payload.provider,
+        "runpod_gpus": gpus,
+        "runpod_balance": balance,
+        "colab_eligibility_fn": request.app.state.colab_eligibility_fn,
+        "variants_to_run": variants_to_run,
+        "already_uploaded": already_uploaded,
+        "vocab_size": vocab_size,
+        "layers": layers,
+        "hidden_size": hidden_size,
+        "max_price_per_hour": max_price,
+    }
+    result = _call_quote_fn(qfn, qkw)
     out = dict(result)
     out["conflicts"] = conflicts
     if payload.provider == "colab":
@@ -211,6 +205,8 @@ def quote_endpoint(payload: QuoteRequest, request: Request) -> Any:
 
 def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, Any]:
     if payload.kind == "catbench":
+        from api.routes_catbench import _create_catbench_job_impl
+
         try:
             cb_payload = CreateCatBenchRequest(
                 model_id=payload.model_id,
@@ -246,6 +242,8 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     if size_gb <= 0.0 and isinstance(payload.quote, dict):
         size_gb = _safe_positive_float(payload.quote.get("size_gb"))
     params_b = payload.params_b
+    layers = payload.layers
+    hidden_size = payload.hidden_size
     is_moe = bool(payload.is_moe)
     vocab_size = None
     if size_gb <= 0.0 and params_b is None:
@@ -268,6 +266,10 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
                         size_gb = pf_size
                     if pf.get("params_b") is not None:
                         params_b = pf.get("params_b")
+                    if layers is None and pf.get("layers") is not None:
+                        layers = pf.get("layers")
+                    if hidden_size is None and pf.get("hidden_size") is not None:
+                        hidden_size = pf.get("hidden_size")
                     if "is_moe" in pf and "is_moe" not in payload.model_fields_set:
                         is_moe = bool(pf.get("is_moe"))
                     vocab_size = pf.get("vocab_size")
@@ -291,28 +293,31 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
     gpus, balance = _runpod_catalog_and_balance(request, payload.gpu_count)
     qfn = request.app.state.quote_fn or quote_job
     kl_eval = settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval
-    quote = qfn(
-        model_id=payload.model_id,
-        variants=list(payload.variants),
-        size_gb=size_gb,
-        params_b=params_b,
-        is_moe=is_moe,
-        sc=payload.sc,
-        sc_lite=payload.sc_lite,
-        needs_donor=eff_needs_donor,
-        donor_bpw=eff_donor_bpw,
-        gpu_count=payload.gpu_count,
-        min_vram=payload.min_vram,
-        kl=bool(kl_eval),
-        kl_split_enabled=bool(settings.get("kl_split", True)),
-        provider=payload.provider,
-        runpod_gpus=gpus,
-        runpod_balance=balance,
-        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-        already_uploaded=list(payload.already_uploaded),
-        vocab_size=vocab_size,
-        max_price_per_hour=max_price,
-    )
+    create_qkw: dict[str, Any] = {
+        "model_id": payload.model_id,
+        "variants": list(payload.variants),
+        "size_gb": size_gb,
+        "params_b": params_b,
+        "is_moe": is_moe,
+        "sc": payload.sc,
+        "sc_lite": payload.sc_lite,
+        "needs_donor": eff_needs_donor,
+        "donor_bpw": eff_donor_bpw,
+        "gpu_count": payload.gpu_count,
+        "min_vram": payload.min_vram,
+        "kl": bool(kl_eval),
+        "kl_split_enabled": bool(settings.get("kl_split", True)),
+        "provider": payload.provider,
+        "runpod_gpus": gpus,
+        "runpod_balance": balance,
+        "colab_eligibility_fn": request.app.state.colab_eligibility_fn,
+        "already_uploaded": list(payload.already_uploaded),
+        "vocab_size": vocab_size,
+        "layers": layers,
+        "hidden_size": hidden_size,
+        "max_price_per_hour": max_price,
+    }
+    quote = _call_quote_fn(qfn, create_qkw)
 
     if payload.provider == "colab":
         if not quote.get("eligible", False) or quote.get("provider_selected") != "colab":
@@ -388,7 +393,11 @@ def _create_job_impl(payload: CreateJobRequest, request: Request) -> dict[str, A
             "min_ram_gb": quote.get("min_ram_gb"),
             "size_gb": size_gb,
             "params_b": params_b,
+            "layers": layers,
+            "hidden_size": hidden_size,
             "is_moe": is_moe,
+            "shard_streaming": bool(quote.get("shard_streaming", False)),
+            "compact_compile": bool(quote.get("compact_compile", False)),
             "kl_eval": settings.get("kl_eval", True) if payload.kl_eval is None else payload.kl_eval,
             "kl_rows": payload.kl_rows,
             "backfill_kl": payload.backfill_kl,
@@ -876,27 +885,34 @@ def retry_job(
     max_price = _safe_positive_float(old_cfg.get("max_price")) or None
     gpus, balance = _runpod_catalog_and_balance(request, gpu_count)
     qfn = request.app.state.quote_fn or quote_job
-    new_quote = qfn(
-        model_id=old["model_id"],
-        variants=remaining,
-        size_gb=size_gb,
-        params_b=old_cfg.get("params_b"),
-        is_moe=bool(old_cfg.get("is_moe", False)),
-        sc=bool(old_cfg.get("sc", False)),
-        sc_lite=bool(old_cfg.get("sc_lite", False)),
-        needs_donor=needs_donor,
-        donor_bpw=donor_bpw,
-        gpu_count=gpu_count,
-        min_vram=min_vram,
-        kl=bool(kl_eval),
-        kl_split_enabled=kl_split,
-        provider=provider_req,
-        runpod_gpus=gpus,
-        runpod_balance=balance,
-        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-        already_uploaded=already_uploaded,
-        max_price_per_hour=max_price,
-    )
+    retry_qkw: dict[str, Any] = {
+        "model_id": old["model_id"],
+        "variants": remaining,
+        "size_gb": size_gb,
+        "params_b": old_cfg.get("params_b"),
+        "is_moe": bool(old_cfg.get("is_moe", False)),
+        "sc": bool(old_cfg.get("sc", False)),
+        "sc_lite": bool(old_cfg.get("sc_lite", False)),
+        "needs_donor": needs_donor,
+        "donor_bpw": donor_bpw,
+        "gpu_count": gpu_count,
+        "min_vram": min_vram,
+        "kl": bool(kl_eval),
+        "kl_split_enabled": kl_split,
+        "provider": provider_req,
+        "runpod_gpus": gpus,
+        "runpod_balance": balance,
+        "colab_eligibility_fn": request.app.state.colab_eligibility_fn,
+        "already_uploaded": already_uploaded,
+        "layers": old_cfg.get("layers"),
+        "hidden_size": old_cfg.get("hidden_size"),
+        "max_price_per_hour": max_price,
+    }
+    new_quote = _call_quote_fn(qfn, retry_qkw)
+    if new_quote.get("shard_streaming") is not None:
+        new_cfg["shard_streaming"] = bool(new_quote.get("shard_streaming"))
+    if new_quote.get("compact_compile") is not None:
+        new_cfg["compact_compile"] = bool(new_quote.get("compact_compile"))
 
     if provider_req == "colab":
         if not new_quote.get("eligible", False) or new_quote.get("provider_selected") != "colab":
@@ -955,87 +971,6 @@ def retry_job(
     return new_job
 
 
-def _iter_db_events(
-    db: Any,
-    job_id: str,
-    after_id: int,
-    *,
-    page_size: int = 500,
-) -> Iterator[dict[str, Any]]:
-    cursor = max(0, int(after_id))
-    step = max(1, int(page_size))
-    while True:
-        batch = db.list_events(job_id, after_id=cursor, limit=step)
-        if not batch:
-            return
-        for ev in batch:
-            yield ev
-        cursor = int(batch[-1]["id"])
-        if len(batch) < step:
-            return
-
-
-async def _stream_job_events(job_id: str, request: Request, after_id: int) -> StreamingResponse:
-    db = request.app.state.db
-    bus = request.app.state.event_bus
-    keepalive_s = float(request.app.state.sse_keepalive_s)
-
-    job = db.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
-
-    async def _gen():
-        # Subscribe BEFORE replaying DB history so no live event is missed across the handoff.
-        with bus.subscribe(job_id) as queue:
-            last_sent = after_id
-            for ev in _iter_db_events(db, job_id, after_id):
-                if ev["id"] > last_sent:
-                    last_sent = ev["id"]
-                    yield _format_sse(ev)
-
-            current = db.get_job(job_id)
-            if current is None or current["status"] in TERMINAL_JOB_STATUSES:
-                for tail_ev in _iter_db_events(db, job_id, last_sent):
-                    if tail_ev["id"] > last_sent:
-                        last_sent = tail_ev["id"]
-                        yield _format_sse(tail_ev)
-                return
-
-            while True:
-                if await request.is_disconnected():
-                    return
-                try:
-                    ev = await asyncio.wait_for(queue.get(), timeout=keepalive_s)
-                except asyncio.TimeoutError:
-                    current = db.get_job(job_id)
-                    if current is None or current["status"] in TERMINAL_JOB_STATUSES:
-                        # Drain any final persisted events before closing.
-                        for tail_ev in _iter_db_events(db, job_id, last_sent):
-                            if tail_ev["id"] > last_sent:
-                                last_sent = tail_ev["id"]
-                                yield _format_sse(tail_ev)
-                        return
-                    yield ": ping\n\n"
-                    continue
-
-                if ev["id"] <= last_sent:
-                    continue
-                last_sent = ev["id"]
-                yield _format_sse(ev)
-                if ev.get("kind") == "status" and (ev.get("payload") or {}).get("status") in TERMINAL_JOB_STATUSES:
-                    return
-
-    return StreamingResponse(
-        _gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
 @router.get("/api/v1/jobs/{job_id}/events", dependencies=[Depends(require_api_token)])
 async def job_events(
     job_id: str,
@@ -1044,211 +979,3 @@ async def job_events(
 ) -> StreamingResponse:
     cursor = _parse_after_id(request, after_id)
     return await _stream_job_events(job_id, request, cursor)
-
-
-@router.post("/api/v1/catbench/preflight", dependencies=[Depends(require_api_token)])
-def catbench_preflight_endpoint(
-    payload: CatBenchPreflightRequest,
-    request: Request,
-) -> dict[str, Any]:
-    fn = request.app.state.catbench_preflight_fn or preflight_catbench
-    return fn(
-        payload.model_id,
-        revision=payload.revision,
-        hf_token=os.environ.get("HF_TOKEN", ""),
-        max_gb=payload.max_gb,
-    )
-
-
-def _create_catbench_job_impl(payload: CreateCatBenchRequest, request: Request) -> dict[str, Any]:
-    db = request.app.state.db
-    executor = request.app.state.executor
-    settings = db.get_settings()
-
-    if settings.get("paused"):
-        raise HTTPException(status_code=409, detail="Job submissions are currently paused")
-
-    size_gb = _safe_positive_float(payload.size_gb) or None
-    fmt = payload.format or "bf16"
-    if request.app.state.catbench_preflight_fn is not None or size_gb is None:
-        pf_fn = request.app.state.catbench_preflight_fn or preflight_catbench
-        gate = pf_fn(
-            payload.model_id,
-            revision=payload.revision,
-            hf_token=os.environ.get("HF_TOKEN", ""),
-            max_gb=payload.max_gb,
-        )
-        if not gate.get("ok"):
-            raise HTTPException(
-                status_code=422,
-                detail=gate.get("error") or f"CatBench preflight failed for {payload.model_id}",
-            )
-        if gate.get("gb") is not None:
-            size_gb = float(gate["gb"])
-        fmt = str(gate.get("format") or fmt)
-    elif size_gb > payload.max_gb:
-        raise HTTPException(
-            status_code=422,
-            detail=f"`{payload.model_id}` is ~{size_gb:.0f} GB, above the {payload.max_gb:.0f} GB CatBench limit",
-        )
-
-    eff_size_gb = float(size_gb or 0.0)
-    gpus, balance = _runpod_catalog_and_balance(request, 1)
-    cb_qfn = request.app.state.catbench_quote_fn or quote_catbench
-    quote = cb_qfn(
-        model_id=payload.model_id,
-        size_gb=eff_size_gb,
-        min_vram=payload.min_vram,
-        max_price=payload.max_price,
-        provider=payload.provider,
-        runpod_gpus=gpus,
-        runpod_balance=balance,
-        colab_eligibility_fn=request.app.state.colab_eligibility_fn,
-    )
-
-    if payload.provider == "colab":
-        if not quote.get("eligible", False) or quote.get("provider_selected") != "colab":
-            raise HTTPException(
-                status_code=503,
-                detail=quote.get("fallback_reason") or quote.get("error") or "Colab backend is unavailable",
-            )
-
-    needs_spend_ack = bool(quote.get("requires_runpod_spend_ack")) or (
-        payload.provider == "auto" and quote.get("provider_selected") == "runpod"
-    )
-    if needs_spend_ack and not payload.ack_runpod_spend:
-        reason = quote.get("fallback_reason") or "Colab unavailable"
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"CatBench fell back from Colab to RunPod ({reason}); "
-                "ack_runpod_spend=true is required to start"
-            ),
-        )
-
-    job_id = uuid.uuid4().hex[:16]
-    if not db.acquire_lease("catbench:global", job_id, "catbench", LEASE_TTL_S):
-        raise HTTPException(status_code=409, detail="Another CatBench job is already active")
-
-    created_job = False
-    try:
-        job_cfg = {
-            "model_id": payload.model_id,
-            "revision": payload.revision,
-            "size_gb": eff_size_gb,
-            "format": fmt,
-            "max_gb": payload.max_gb,
-            "min_vram": payload.min_vram or quote.get("min_vram_gb") or MIN_VRAM_GB,
-            "max_price": payload.max_price,
-            "min_ram_gb": quote.get("min_ram_gb"),
-        }
-        job = db.create_job(
-            {
-                "id": job_id,
-                "kind": "catbench",
-                "status": "queued",
-                "model_id": payload.model_id,
-                "subfolder": "",
-                "requester_id": payload.requester_id.strip(),
-                "requester_name": payload.requester_name,
-                "provider_requested": payload.provider,
-                "provider_selected": quote.get("provider_selected"),
-                "config": job_cfg,
-                "quote": quote,
-                "metadata": dict(payload.metadata),
-            }
-        )
-        created_job = True
-        executor.emit_and_persist(job_id, "status", {"status": "queued", "kind": "catbench"}, stage="init")
-        executor.start_job(job_id)
-    except Exception as exc:
-        try:
-            if created_job:
-                db.transition_job_status(
-                    job_id,
-                    {"queued"},
-                    "failed",
-                    error=str(exc),
-                    failed_at=time.time(),
-                )
-        finally:
-            db.release_lease("catbench:global", owner_id=job_id)
-        raise
-    return job
-
-
-@router.post("/api/v1/catbench", status_code=201, dependencies=[Depends(require_api_token)])
-def create_catbench_job(payload: CreateCatBenchRequest, request: Request) -> dict[str, Any]:
-    return _create_catbench_job_impl(payload, request)
-
-
-@router.get("/api/v1/catbench/{job_id}", dependencies=[Depends(require_api_token)])
-def get_catbench_job(job_id: str, request: Request) -> dict[str, Any]:
-    job = request.app.state.db.get_job(job_id, include_runs=True)
-    if job is None or job.get("kind") != "catbench":
-        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
-    return job
-
-
-@router.get("/api/v1/catbench/{job_id}/events", dependencies=[Depends(require_api_token)])
-async def catbench_events(
-    job_id: str,
-    request: Request,
-    after_id: int | None = Query(default=None),
-) -> StreamingResponse:
-    job = request.app.state.db.get_job(job_id)
-    if job is None or job.get("kind") != "catbench":
-        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
-    cursor = _parse_after_id(request, after_id)
-    return await _stream_job_events(job_id, request, cursor)
-
-
-@router.post("/api/v1/catbench/{job_id}/stop", dependencies=[Depends(require_api_token)])
-def stop_catbench_job(
-    job_id: str,
-    request: Request,
-    payload: StopJobRequest | None = None,
-) -> dict[str, Any]:
-    job = request.app.state.db.get_job(job_id)
-    if job is None or job.get("kind") != "catbench":
-        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
-    return stop_job(job_id, request, payload)
-
-
-@router.post("/api/v1/catbench/{job_id}/store", dependencies=[Depends(require_api_token)])
-def store_catbench_job(
-    job_id: str,
-    payload: StoreCatBenchRequest,
-    request: Request,
-) -> dict[str, Any]:
-    db = request.app.state.db
-    job = db.get_job(job_id)
-    if job is None or job.get("kind") != "catbench":
-        raise HTTPException(status_code=404, detail=f"CatBench job {job_id!r} not found")
-    if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
-        raise HTTPException(
-            status_code=409,
-            detail=f"CatBench job {job_id!r} is not completed (status={job.get('status')!r})",
-        )
-
-    store_fn = request.app.state.catbench_store_fn or persist_catbench_result
-    receipt = store_fn(
-        job["result"],
-        svg_png_b64=payload.svg_png_b64,
-        python_png_b64=payload.python_png_b64,
-        display_name=payload.display_name,
-        mirror_dir=request.app.state.catbench_mirror_dir,
-        repo=request.app.state.catbench_dataset,
-        hf_token=os.environ.get("HF_TOKEN", ""),
-        dry_run=payload.dry_run,
-    )
-    if not receipt.get("ok"):
-        raise HTTPException(
-            status_code=422,
-            detail=receipt.get("error") or "CatBench result failed store validation",
-        )
-
-    updated_result = dict(job["result"])
-    updated_result["store_receipt"] = receipt
-    db.update_job(job_id, result=updated_result)
-    return receipt
