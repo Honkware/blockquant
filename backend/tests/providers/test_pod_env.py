@@ -10,11 +10,8 @@ import pathlib
 import re
 
 from blockquant.providers.runpod.backend import RunPodBackend
-from blockquant.providers.runpod.provider import RunPodProvider
 
 DOCKERFILE = pathlib.Path(__file__).resolve().parents[3] / "docker" / "Dockerfile.runpod"
-PROVIDER = (pathlib.Path(__file__).resolve().parents[2]
-            / "src" / "blockquant" / "providers" / "runpod" / "provider.py")
 BACKEND = (pathlib.Path(__file__).resolve().parents[2]
            / "src" / "blockquant" / "providers" / "runpod" / "backend.py")
 
@@ -26,30 +23,27 @@ def _dockerfile_env(name: str) -> str:
 
 
 def test_pod_env_matches_the_image():
-    for cls in (RunPodProvider, RunPodBackend):
-        for name, value in cls.POD_ENV.items():
-            assert _dockerfile_env(name) == value, (
-                f"{name} is {value!r} in {cls.__name__} but {_dockerfile_env(name)!r} in the Dockerfile"
-            )
+    for name, value in RunPodBackend.POD_ENV.items():
+        assert _dockerfile_env(name) == value, (
+            f"{name} is {value!r} in RunPodBackend but {_dockerfile_env(name)!r} in the Dockerfile"
+        )
 
 
 def test_every_remote_exec_carries_the_env():
-    for src_path in (PROVIDER, BACKEND):
-        text = src_path.read_text()
-        sites = re.findall(r"client\.exec_command\(\s*([^,\n]+)", text)
-        assert sites, f"no exec_command call sites found in {src_path.name}"
-        for s in sites:
-            # Allow passing a pre-wrapped `wrapped` variable produced by _with_pod_env.
-            assert "_with_pod_env" in s or "wrapped" in s, (
-                f"a remote exec in {src_path.name} skips the pod env: {s}"
-            )
-        if any("wrapped" in s for s in sites):
-            assert "wrapped = self._with_pod_env(" in text
+    text = BACKEND.read_text()
+    sites = re.findall(r"client\.exec_command\(\s*([^,\n]+)", text)
+    assert sites, f"no exec_command call sites found in {BACKEND.name}"
+    for s in sites:
+        # Allow passing a pre-wrapped `wrapped` variable produced by _with_pod_env.
+        assert "_with_pod_env" in s or "wrapped" in s, (
+            f"a remote exec in {BACKEND.name} skips the pod env: {s}"
+        )
+    if any("wrapped" in s for s in sites):
+        assert "wrapped = self._with_pod_env(" in text
 
 
 def test_the_export_is_shell_safe(monkeypatch):
-    for cls in (RunPodProvider, RunPodBackend):
-        monkeypatch.setattr(cls, "POD_ENV", {"X": "8.0;12.0+PTX"})
-        out = cls._with_pod_env("echo hi")
-        assert out.endswith("; echo hi")
-        assert "'8.0;12.0+PTX'" in out
+    monkeypatch.setattr(RunPodBackend, "POD_ENV", {"X": "8.0;12.0+PTX"})
+    out = RunPodBackend._with_pod_env("echo hi")
+    assert out.endswith("; echo hi")
+    assert "'8.0;12.0+PTX'" in out
