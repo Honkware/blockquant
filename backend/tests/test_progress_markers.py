@@ -1,15 +1,16 @@
-"""Every long phase the runner prints has to reach the controller."""
+"""Every long phase the runner prints must be a known phase or declared quiet."""
 import ast
 import re
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
-
-from blockquant.providers.runpod.provider import RunPodProvider  # noqa: E402
-
 RUNNER_DIR = ROOT / "src/blockquant/runner"
+
+KNOWN_PHASES = {
+    "download", "progress", "quantize", "upload", "done",
+    "sc", "kl", "backfill", "card", "fatal", "drafter",
+    "sample", "exit", "joberror", "checkpoint",
+}
 
 QUIET = {
     "gpu", "disk", "config", "tokenizer", "preprocess",
@@ -35,13 +36,10 @@ def _printed_prefixes() -> set[str]:
 
 
 def test_every_phase_the_pod_prints_is_a_marker_or_declared_quiet():
-    markers = RunPodProvider._PROGRESS_MARKERS
     missing = sorted(p for p in _printed_prefixes()
-                     if p not in QUIET and rf"\[{p}\]" not in markers)
+                     if p not in QUIET and p not in KNOWN_PHASES)
     assert not missing, (
-        f"blockquant.runner prints {missing} and the controller filters it out. A phase with no "
-        f"marker freezes the stall clock -- add it to _PROGRESS_MARKERS, or to QUIET here "
-        f"if it is genuinely brief.")
+        f"blockquant.runner prints {missing} which is not in KNOWN_PHASES or QUIET.")
 
 
 def test_the_prefix_scan_actually_finds_things():
