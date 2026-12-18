@@ -1574,8 +1574,8 @@ def test_executor_propagates_planner_vram_floor_and_rejects_silent_colab_downgra
     from blockquant.providers.colab.pool import ColabAccountPool
 
     for case_name, size_gb, params_b, expected_floor, assigned_accel, gpu_line in (
-        ("14b_kl_l4_downgrade", 28.0, 14.0, 34, "L4", "NVIDIA L4, 23034"),
-        ("32b_kl_a100_downgrade", 64.0, 32.0, 74, "A100", "NVIDIA A100-SXM4-40GB, 40960"),
+        ("30b_sc_l4_downgrade", 60.0, 30.0, 31, "L4", "NVIDIA L4, 23034"),
+        ("70b_sc_a100_downgrade", 140.0, 70.0, 67, "A100", "NVIDIA A100-SXM4-40GB, 40960"),
     ):
         db = Database(":memory:")
         try:
@@ -1656,6 +1656,8 @@ def test_executor_propagates_planner_vram_floor_and_rejects_silent_colab_downgra
                         "provider": "auto",
                         "size_gb": size_gb,
                         "params_b": params_b,
+                        "sc": True,
+                        "head_bits": 6,
                         "kl_eval": True,
                         "auto_start": True,
                     },
@@ -1764,88 +1766,88 @@ def test_oom_retry_bumps_from_planner_vram_floor_and_actual_tier():
             runner_factory=_runner_factory,
         )
         with TestClient(app) as client:
-            # 14B + KL OOM on Colab A100 (40GB) bumps 40 -> 48 and upgrades to H100 (80GB).
-            j14 = client.post(
+            # 20B + KL OOM on Colab A100 (40GB) bumps 40 -> 48 and upgrades to H100 (80GB).
+            j20 = client.post(
                 "/api/v1/jobs",
                 headers=_auth("api-tok"),
                 json={
-                    "model_id": "Qwen/Qwen2.5-14B-Instruct",
+                    "model_id": "org/Dense-20B",
                     "variants": ["4.0"],
-                    "size_gb": 28.0,
-                    "params_b": 14.0,
+                    "size_gb": 40.0,
+                    "params_b": 20.0,
                     "kl_eval": True,
                     "min_vram": 24,
                     "provider": "auto",
                     "auto_start": True,
                 },
             )
-            assert j14.status_code == 201
-            assert j14.json()["quote"]["colab_tier"] == "A100"
-            assert j14.json()["quote"]["vram_gb"] == 40
-            assert j14.json()["quote"]["min_vram_gb"] == 34
+            assert j20.status_code == 201
+            assert j20.json()["quote"]["colab_tier"] == "A100"
+            assert j20.json()["quote"]["vram_gb"] == 40
+            assert j20.json()["quote"]["min_vram_gb"] == 24
             app.state.executor.wait_for_idle(timeout_s=5.0)
 
-            r14 = client.post(f"/api/v1/jobs/{j14.json()['id']}/retry", headers=_auth("api-tok"))
-            assert r14.status_code == 201
-            b14 = r14.json()
-            assert b14["config"]["min_vram"] == 48
-            assert b14["provider_selected"] == "colab"
-            assert b14["quote"]["colab_tier"] == "H100"
-            assert b14["quote"]["vram_gb"] == 80
-            assert b14["quote"]["min_vram_gb"] == 48
+            r20 = client.post(f"/api/v1/jobs/{j20.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r20.status_code == 201
+            b20 = r20.json()
+            assert b20["config"]["min_vram"] == 48
+            assert b20["provider_selected"] == "colab"
+            assert b20["quote"]["colab_tier"] == "H100"
+            assert b20["quote"]["vram_gb"] == 80
+            assert b20["quote"]["min_vram_gb"] == 48
 
-            # 32B + KL OOM on Colab H100 (80GB) bumps 80 -> 96 and falls back to RunPod with spend ack.
-            j32 = client.post(
+            # 70B + KL OOM on Colab H100 (80GB) bumps 80 -> 96 and falls back to RunPod with spend ack.
+            j70 = client.post(
                 "/api/v1/jobs",
                 headers=_auth("api-tok"),
                 json={
-                    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+                    "model_id": "meta-llama/Llama-3.3-70B-Instruct",
                     "variants": ["4.0"],
-                    "size_gb": 64.0,
-                    "params_b": 32.0,
+                    "size_gb": 140.0,
+                    "params_b": 70.0,
                     "kl_eval": True,
                     "min_vram": 24,
                     "provider": "auto",
                     "auto_start": True,
                 },
             )
-            assert j32.status_code == 201
-            assert j32.json()["quote"]["colab_tier"] == "H100"
-            assert j32.json()["quote"]["vram_gb"] == 80
-            assert j32.json()["quote"]["min_vram_gb"] == 74
+            assert j70.status_code == 201
+            assert j70.json()["quote"]["colab_tier"] == "H100"
+            assert j70.json()["quote"]["vram_gb"] == 80
+            assert j70.json()["quote"]["min_vram_gb"] == 24
             app.state.executor.wait_for_idle(timeout_s=5.0)
 
-            r32 = client.post(f"/api/v1/jobs/{j32.json()['id']}/retry", headers=_auth("api-tok"))
-            assert r32.status_code == 201
-            b32 = r32.json()
-            assert b32["config"]["min_vram"] == 96
-            assert b32["provider_selected"] == "runpod"
-            assert b32["quote"]["fallback_to_runpod"] is True
-            assert b32["quote"]["requires_runpod_spend_ack"] is True
-            assert b32["quote"]["min_vram_gb"] == 96
+            r70 = client.post(f"/api/v1/jobs/{j70.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r70.status_code == 201
+            b70 = r70.json()
+            assert b70["config"]["min_vram"] == 96
+            assert b70["provider_selected"] == "runpod"
+            assert b70["quote"]["fallback_to_runpod"] is True
+            assert b70["quote"]["requires_runpod_spend_ack"] is True
+            assert b70["quote"]["min_vram_gb"] == 96
 
             # Explicit provider=colab fails cleanly with 503 when OOM bumps past 80GB cap.
-            j32_colab = client.post(
+            j70_colab = client.post(
                 "/api/v1/jobs",
                 headers=_auth("api-tok"),
                 json={
-                    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+                    "model_id": "meta-llama/Llama-3.3-70B-Instruct",
                     "variants": ["4.0"],
-                    "size_gb": 64.0,
-                    "params_b": 32.0,
+                    "size_gb": 140.0,
+                    "params_b": 70.0,
                     "kl_eval": True,
                     "min_vram": 24,
                     "provider": "colab",
                     "auto_start": True,
                 },
             )
-            assert j32_colab.status_code == 201
+            assert j70_colab.status_code == 201
             app.state.executor.wait_for_idle(timeout_s=5.0)
 
-            r32_colab = client.post(f"/api/v1/jobs/{j32_colab.json()['id']}/retry", headers=_auth("api-tok"))
-            assert r32_colab.status_code == 503
-            assert "96 GB" in r32_colab.json()["detail"]
-            assert db.get_job(j32_colab.json()["id"])["retried_as"] is None
+            r70_colab = client.post(f"/api/v1/jobs/{j70_colab.json()['id']}/retry", headers=_auth("api-tok"))
+            assert r70_colab.status_code == 503
+            assert "96 GB" in r70_colab.json()["detail"]
+            assert db.get_job(j70_colab.json()["id"])["retried_as"] is None
 
             # 7B OOM on Colab L4 (24GB) still bumps 24 -> 32 and upgrades to A100 (40GB).
             j7 = client.post(
@@ -1871,16 +1873,18 @@ def test_oom_retry_bumps_from_planner_vram_floor_and_actual_tier():
             assert r7.json()["config"]["min_vram"] == 32
             assert r7.json()["quote"]["colab_tier"] == "A100"
 
-            # Non-OOM failure preserves min_vram unchanged.
+            # Non-OOM failure preserves min_vram unchanged while retaining elevated planner floor.
             fail_message["error"] = "HF upload failed: HTTP 500"
             j_non_oom = client.post(
                 "/api/v1/jobs",
                 headers=_auth("api-tok"),
                 json={
-                    "model_id": "Qwen/Qwen2.5-14B-Instruct",
+                    "model_id": "org/Dense-30B-SC",
                     "variants": ["4.0"],
-                    "size_gb": 28.0,
-                    "params_b": 14.0,
+                    "size_gb": 60.0,
+                    "params_b": 30.0,
+                    "sc": True,
+                    "head_bits": 6,
                     "kl_eval": True,
                     "min_vram": 24,
                     "provider": "auto",
@@ -1893,7 +1897,7 @@ def test_oom_retry_bumps_from_planner_vram_floor_and_actual_tier():
             r_non_oom = client.post(f"/api/v1/jobs/{j_non_oom.json()['id']}/retry", headers=_auth("api-tok"))
             assert r_non_oom.status_code == 201
             assert r_non_oom.json()["config"]["min_vram"] == 24
-            assert r_non_oom.json()["quote"]["min_vram_gb"] == 34
+            assert r_non_oom.json()["quote"]["min_vram_gb"] == 31
             assert r_non_oom.json()["quote"]["colab_tier"] == "A100"
     finally:
         db.close()
@@ -2265,7 +2269,7 @@ def test_non_oom_retry_persists_sanitized_config_and_executor_handles_corrupt_ro
 
 
 def test_catbench_rejects_zero_size_gb_and_enforces_preflight(monkeypatch):
-    import api.routes_jobs as routes_jobs
+    import api.routes_catbench as routes_catbench
 
     pf_calls: list[str] = []
 
@@ -2280,7 +2284,7 @@ def test_catbench_rejects_zero_size_gb_and_enforces_preflight(monkeypatch):
             "error": f"{model_id} exceeds {max_gb} GB limit",
         }
 
-    monkeypatch.setattr(routes_jobs, "preflight_catbench", _mock_preflight)
+    monkeypatch.setattr(routes_catbench, "preflight_catbench", _mock_preflight)
 
     backend = _FakeControlBackend()
     app = create_app(
@@ -2493,7 +2497,7 @@ def test_approve_active_catbench_and_concurrent_approve_preserve_global_lease(tm
 
 
 def test_jobs_endpoint_catbench_enforces_preflight_and_size_cap(monkeypatch):
-    import api.routes_jobs as routes_jobs
+    import api.routes_catbench as routes_catbench
 
     pf_calls: list[tuple[str, float]] = []
 
@@ -2510,7 +2514,7 @@ def test_jobs_endpoint_catbench_enforces_preflight_and_size_cap(monkeypatch):
             }
         return {"ok": True, "model_id": model_id, "revision": revision, "gb": 16.0, "format": "bf16", "error": None}
 
-    monkeypatch.setattr(routes_jobs, "preflight_catbench", _mock_preflight)
+    monkeypatch.setattr(routes_catbench, "preflight_catbench", _mock_preflight)
 
     backend = _FakeControlBackend()
     app = create_app(
@@ -2684,15 +2688,34 @@ def test_quote_explicit_colab_returns_503_on_hardware_cap_and_empty_pool():
                     "params_b": 70.0,
                 },
             )
-            assert r_70b.status_code == 503
+            assert r_70b.status_code == 200
             body_70b = r_70b.json()
-            assert body_70b["eligible"] is False
-            assert body_70b["provider_selected"] is None
-            assert body_70b["fallback_to_runpod"] is False
-            assert body_70b["fallback_reason"]
-            assert body_70b["error"] == body_70b["fallback_reason"]
-            assert body_70b["detail"] == body_70b["fallback_reason"]
-            assert isinstance(body_70b["conflicts"], list)
+            assert body_70b["eligible"] is True
+            assert body_70b["provider_selected"] == "colab"
+            assert body_70b["colab_tier"] == "H100"
+            assert body_70b["shard_streaming"] is True
+            assert body_70b["compact_compile"] is True
+
+            r_405b = client.post(
+                "/api/v1/quote",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "meta-llama/Llama-3.1-405B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "colab",
+                    "size_gb": 810.0,
+                    "params_b": 405.0,
+                },
+            )
+            assert r_405b.status_code == 503
+            body_405b = r_405b.json()
+            assert body_405b["eligible"] is False
+            assert body_405b["provider_selected"] is None
+            assert body_405b["fallback_to_runpod"] is False
+            assert body_405b["fallback_reason"]
+            assert body_405b["error"] == body_405b["fallback_reason"]
+            assert body_405b["detail"] == body_405b["fallback_reason"]
+            assert isinstance(body_405b["conflicts"], list)
     finally:
         pool_ready.close()
         db_with_pool.close()
@@ -3318,8 +3341,10 @@ def test_job_record_exposes_fallback_fields_and_preflights_omitted_size_gb():
 
     def fake_preflight(model_id: str, **_kwargs):
         preflight_calls.append(model_id)
+        if "405B" in model_id:
+            return {"size_gb": 810.0, "params_b": 405.0, "is_moe": False, "vocab_size": 128256, "layers": 126, "hidden_size": 16384}
         if "70B" in model_id:
-            return {"size_gb": 140.0, "params_b": 70.0, "is_moe": False, "vocab_size": 128256}
+            return {"size_gb": 140.0, "params_b": 70.0, "is_moe": False, "vocab_size": 128256, "layers": 80, "hidden_size": 8192}
         return {"size_gb": 15.2, "params_b": 7.0, "is_moe": False, "vocab_size": 152064}
 
     app = create_app(
@@ -3353,7 +3378,7 @@ def test_job_record_exposes_fallback_fields_and_preflights_omitted_size_gb():
             assert j_7b["requires_runpod_spend_ack"] is False
             assert j_7b["quote"]["fallback_to_runpod"] is False
 
-            # 70B model with omitted size_gb must preflight and fall back to RunPod with top-level visibility.
+            # 70B model with omitted size_gb preflights and routes to Colab H100 with shard streaming.
             r_70b = client.post(
                 "/api/v1/jobs",
                 headers=_auth("api-tok"),
@@ -3365,21 +3390,44 @@ def test_job_record_exposes_fallback_fields_and_preflights_omitted_size_gb():
             )
             assert r_70b.status_code == 201
             j_70b = r_70b.json()
-            assert j_70b["provider_selected"] == "runpod"
-            assert j_70b["fallback_to_runpod"] is True
-            assert j_70b["requires_runpod_spend_ack"] is True
-            assert j_70b["fallback_reason"]
-            assert j_70b["fallback_reason"] == j_70b["quote"]["fallback_reason"]
-            assert j_70b["config"]["size_gb"] == pytest.approx(140.0)
-            assert j_70b["config"]["params_b"] == pytest.approx(70.0)
+            assert j_70b["provider_selected"] == "colab"
+            assert j_70b["quote"]["colab_tier"] == "H100"
+            assert j_70b["config"]["shard_streaming"] is True
+            assert j_70b["config"]["compact_compile"] is True
+            assert j_70b["config"]["layers"] == 80
+            assert j_70b["config"]["hidden_size"] == 8192
 
-            fetched = client.get(f"/api/v1/jobs/{j_70b['id']}", headers=_auth("api-tok"))
+            # 405B model with omitted size_gb must preflight and fall back to RunPod with top-level visibility.
+            r_405b = client.post(
+                "/api/v1/jobs",
+                headers=_auth("api-tok"),
+                json={
+                    "model_id": "meta-llama/Llama-3.1-405B-Instruct",
+                    "variants": ["4.0"],
+                    "provider": "auto",
+                },
+            )
+            assert r_405b.status_code == 201
+            j_405b = r_405b.json()
+            assert j_405b["provider_selected"] == "runpod"
+            assert j_405b["fallback_to_runpod"] is True
+            assert j_405b["requires_runpod_spend_ack"] is True
+            assert j_405b["fallback_reason"]
+            assert j_405b["fallback_reason"] == j_405b["quote"]["fallback_reason"]
+            assert j_405b["config"]["size_gb"] == pytest.approx(810.0)
+            assert j_405b["config"]["params_b"] == pytest.approx(405.0)
+
+            fetched = client.get(f"/api/v1/jobs/{j_405b['id']}", headers=_auth("api-tok"))
             assert fetched.status_code == 200
             fbody = fetched.json()
             assert fbody["fallback_to_runpod"] is True
             assert fbody["requires_runpod_spend_ack"] is True
-            assert fbody["fallback_reason"] == j_70b["quote"]["fallback_reason"]
-            assert preflight_calls == ["Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.3-70B-Instruct"]
+            assert fbody["fallback_reason"] == j_405b["quote"]["fallback_reason"]
+            assert preflight_calls == [
+                "Qwen/Qwen2.5-7B-Instruct",
+                "meta-llama/Llama-3.3-70B-Instruct",
+                "meta-llama/Llama-3.1-405B-Instruct",
+            ]
     finally:
         pool.close()
         db.close()

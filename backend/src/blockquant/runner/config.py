@@ -127,6 +127,8 @@ class RunnerConfig:
     checkpoint_prefix: str = ""
     checkpoint_interval_s: float = 120.0
     checkpoint_layer_interval: int = 4
+    shard_streaming: bool = False
+    compact_compile: bool = False
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -179,6 +181,8 @@ class RunnerConfig:
             ckpt_layer_interval = max(1, int(cfg.get("checkpoint_layer_interval", 4)))
         except (TypeError, ValueError):
             ckpt_layer_interval = 4
+        shard_streaming = bool(cfg.get("shard_streaming", False))
+        compact_compile = bool(cfg.get("compact_compile", False))
         return cls(
             model_id=cfg["model_id"],
             variants=[str(v) for v in cfg["variants"]],
@@ -213,6 +217,8 @@ class RunnerConfig:
             checkpoint_prefix=checkpoint_prefix,
             checkpoint_interval_s=ckpt_interval_s,
             checkpoint_layer_interval=ckpt_layer_interval,
+            shard_streaming=shard_streaming,
+            compact_compile=compact_compile,
             raw=dict(cfg),
         )
 

@@ -1,8 +1,7 @@
-"""Provider and ComputeBackend abstract base classes.
+"""ComputeBackend abstract base class and transport types.
 
-Defines both the legacy ``Provider`` surface (retained for compatibility until
-legacy launchers are retired) and the transport-agnostic ``ComputeBackend``
-contract shared by RunPod, Google Colab, and orchestrator services.
+Defines the transport-agnostic ``ComputeBackend`` contract shared by RunPod,
+Google Colab, and orchestrator services.
 """
 from __future__ import annotations
 
@@ -10,86 +9,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
-
-class Provider(ABC):
-    name: str = ""
-
-    # Lifecycle: every backend must implement these three.
-
-    @abstractmethod
-    def launch(self, config: dict) -> str:
-        """Launch the compute instance. Returns an instance_id."""
-        ...
-
-    @abstractmethod
-    def terminate(self, instance_id: str) -> None:
-        """Release the instance. Must be safe to call on a dead instance."""
-        ...
-
-    @abstractmethod
-    def run(self, instance_id: str, command: str) -> dict:
-        """Execute a shell command on the instance.
-
-        Returns a dict with keys ``stdout``, ``stderr``, ``code``.
-        """
-        ...
-
-    # Optional hooks: defaults are safe no-ops regardless of backend.
-
-    def wait_for_active(self, instance_id: str) -> dict:
-        """Block until the instance is reachable. Default: assume ready."""
-        return {"status": "active", "id": instance_id}
-
-    def bootstrap(self, instance_id: str) -> bool:
-        """Install dependencies on the instance. Default: nothing to do."""
-        return True
-
-    def run_pipeline(
-        self,
-        instance_id: str,
-        model_id: str,
-        format: str,
-        variants: list[str],
-        hf_token: str = "",
-        hf_org: str = "",
-        head_bits: int | None = None,
-        subfolder: str = "",
-        codebook: str = "mul1",
-    ) -> dict:
-        """Kick off the remote quantization. Default: not supported."""
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not support run_pipeline()"
-        )
-
-    def get_progress(self, instance_id: str, lines: int = 15, raw: bool = False) -> str:
-        """Return the tail of the remote progress log. Default: empty."""
-        return ""
-
-    def pod_is_gone(self, instance_id: str) -> bool:
-        """True when the instance no longer exists or reached a terminal state."""
-        return False
-
-    def is_pipeline_running(self, instance_id: str) -> bool:
-        """True while the remote pipeline process is alive. Default: False."""
-        return False
-
-    def sync_outputs(
-        self,
-        instance_id: str,
-        local_dir: Path,
-        remote_rel_path: str = "",
-    ) -> list[Path]:
-        """Pull outputs back to the local workspace. Default: no-op."""
-        return []
-
-    def get_result(self) -> dict | None:
-        """Return parsed result metadata from the most recent run_pipeline."""
-        return None
-
-    def get_cost_per_hour(self) -> float:
-        """Hourly USD rate for the whole instance (all attached GPUs). Default: 0.0."""
-        return 0.0
 
 
 class BackendError(RuntimeError):

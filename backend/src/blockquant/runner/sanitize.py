@@ -189,6 +189,15 @@ def _model_has_tensor(model_dir: Path, match) -> bool:
             return True
     files = list(model_dir.glob("*.safetensors"))
     if not files:
+        from blockquant.runner.shard_stream import MANIFEST_FILENAME, manifest_has_tensor
+
+        for parent in (model_dir.parent, model_dir.parent.parent):
+            manifest_path = parent / MANIFEST_FILENAME
+            if manifest_path.is_file():
+                try:
+                    return manifest_has_tensor(manifest_path, match)
+                except Exception:
+                    return True
         return True
     for sf in files:
         try:

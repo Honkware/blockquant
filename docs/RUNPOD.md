@@ -22,15 +22,15 @@ If you run Colab-only, leave `RUNPOD_API_KEY` empty and skip the SSH mount.
 
 ## GPU selection and pricing
 
-`backend/gpu_table.json` stores static fallback pricing, relative conversion speed factors, excluded GPU families, and the KL-split saving threshold. Live RunPod stock and per-cloud pricing (`COMMUNITY` and `SECURE`) are queried through `RunPodBackend.list_gpu_types()` and ranked in `backend/src/blockquant/planner.py`:
+`backend/gpu_table.json` stores static fallback pricing, relative conversion speed factors, excluded GPU families, and the KL-split saving threshold. Live RunPod stock and per-cloud pricing (`COMMUNITY` and `SECURE`) are queried through `RunPodBackend.list_gpu_types()` and ranked in `backend/src/blockquant/planner/`:
 - Quantization jobs rank cards by price per unit of conversion speed (`price / speed`) under the per-GPU price cap.
 - CatBench jobs rank single-GPU cards cheapest-first (`plan_catbench_pods`) under the `$2.60/hr` cap.
 
-## Orphan pod watchdog and rescue
+## Orphan pod cleanup and rescue
 
 If the control plane host loses power mid-run, two standalone scripts help recover:
 
-- `backend/scripts/pod_watchdog.py`: lists pods via RunPod REST v1, checks whether their owning host/process is gone, and terminates stranded pods.
+- `backend/scripts/cleanup_pods.py`: lists active RunPod pods and terminates any except an optional pod ID to keep.
 - `backend/scripts/rescue_upload.py`: uploads already-converted local artifacts from a surviving pod to Hugging Face using `HF_TOKEN` from the environment (without writing tokens to disk).
 
 ## Pre-baked RunPod image

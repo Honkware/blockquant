@@ -108,7 +108,7 @@ def test_a_wheel_install_takes_its_commit_from_the_image(monkeypatch, tmp_path):
 
 
 def test_the_health_gate_reads_a_wheel_version():
-    src = (ROOT / "src/blockquant/providers/runpod/provider.py").read_text()
+    src = (ROOT / "src/blockquant/providers/runpod/backend.py").read_text()
     assert "v.split('+')[0].split('.')" in src
     v = "1.6.5+cu128.torch2.8.0"
     p = tuple(int(x) for x in v.split("+")[0].split(".")[:3] if x.isdigit())

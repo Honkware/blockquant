@@ -73,17 +73,28 @@ def test_the_pod_downloads_only_the_picked_files():
 
 
 def test_weights_py_reaches_the_pod_and_the_image():
-    prov = (ROOT / "src/blockquant/providers/runpod/provider.py").read_text()
-    assert 'f"{script_dir}/weights.py"' in prov
+    import io
+    import tarfile
+
+    sys.path.insert(0, str(ROOT / "src"))
+    from blockquant import orchestrator
+
+    with tarfile.open(fileobj=io.BytesIO(orchestrator.build_runner_bundle()), mode="r:gz") as tf:
+        assert "blockquant/weights.py" in tf.getnames()
     docker = (ROOT.parent / "docker/Dockerfile.runpod").read_text()
     assert "/opt/blockquant/weights.py" in docker
 
 
-def test_the_launcher_and_the_quote_size_from_the_same_files(monkeypatch):
+def test_the_launcher_and_the_quote_size_from_the_same_files(tmp_path):
     sys.path.insert(0, str(ROOT / "src"))
-    import blockquant.weights
-    from blockquant.providers.runpod.provider import RunPodProvider
+    from blockquant import preflight
+
     files, index = _two_shard_sets()
-    monkeypatch.setattr(blockquant.weights, "repo_weights",
-                        lambda *a, **k: (None, *weights.pick(files, index)))
-    assert RunPodProvider._base_download_gb("o/m") == 57.0
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text('{"architectures": ["Qwen2ForCausalLM"]}', encoding="utf-8")
+    res = preflight.preflight_model(
+        "o/m",
+        download_fn=lambda **k: str(cfg_path),
+        weights_fn=lambda *a, **k: (None, *weights.pick(files, index)),
+    )
+    assert res["size_gb"] == 57.0

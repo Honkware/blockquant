@@ -138,12 +138,23 @@ def model_facts(cfg: dict[str, Any]) -> dict[str, Any]:
                     break
         if layers is not None:
             break
+    hidden_size = None
+    for s in (cfg.get("text_config"), cfg):
+        if isinstance(s, dict):
+            for key in ("hidden_size", "d_model", "n_embd", "dim"):
+                val = s.get(key)
+                if isinstance(val, int) and val > 0:
+                    hidden_size = val
+                    break
+        if hidden_size is not None:
+            break
     return {
         "has_vision": has_vision,
         "is_moe": is_moe,
         "num_experts": num_experts,
         "vocab_size": vocab_size,
         "layers": layers,
+        "hidden_size": hidden_size,
     }
 
 
@@ -637,6 +648,8 @@ def preflight_model(
         default_vision_bits=auto_vision_bits(arch) if has_vision else None,
         default_codebook=default_codebook_for_model(facts["is_moe"]),
         vocab_size=facts["vocab_size"],
+        layers=facts["layers"],
+        hidden_size=facts["hidden_size"],
         existing_variants=existing_variants,
         donor_repo=donor_repo,
     )

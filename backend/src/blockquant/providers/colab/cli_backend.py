@@ -35,7 +35,7 @@ from blockquant.providers.base import (
     QuotaExhaustedError,
     QuotaStatus,
 )
-from blockquant.providers.colab.backend import ACCELERATOR_VRAM_GB, ColabBackend
+from blockquant.providers.colab.runtime import ACCELERATOR_VRAM_GB, ColabRuntimeBase
 
 _SENTINEL = "__BQ_CLI_RESULT_5e2c__:"
 _SESSION_LINE_RE = re.compile(r"^\[(?P<name>[^\]]*)\] (?P<endpoint>\S+) \| Hardware: (?P<hw>[^|]+?)\s*(?:\||$)")
@@ -96,8 +96,8 @@ def parse_sessions(text: str) -> list[dict[str, str]]:
     return rows
 
 
-class ColabCliBackend(ColabBackend):
-    """ColabBackend whose transport is the `colab` CLI instead of ColabClient."""
+class ColabCliBackend(ColabRuntimeBase):
+    """ColabRuntimeBase whose transport is the `colab` CLI instead of ColabClient."""
 
     ACCOUNT_ID = "colab-cli"
     ENV_DIR = "/content/.bq-env"
@@ -117,7 +117,7 @@ class ColabCliBackend(ColabBackend):
         _sleep: Callable[[float], None] = time.sleep,
         _now: Callable[[], float] = time.monotonic,
     ) -> None:
-        super().__init__(pool=None, _sleep=_sleep, _now=_now)  # type: ignore[arg-type]
+        super().__init__(_sleep=_sleep, _now=_now)
         env = os.environ
         self._bin = colab_bin or env.get("BLOCKQUANT_COLAB_CLI_BIN") or "colab"
         self._auth = (auth or env.get("BLOCKQUANT_COLAB_CLI_AUTH") or "").strip()
