@@ -1,54 +1,40 @@
 # Contributing
 
-## Development setup
+## Setup and tests
 
-Requirements: Python 3.12+ (with `uv` recommended) and Node.js 20+.
+Requires Python 3.12+ (`uv` recommended) and Node.js 20+. All suites run offline without a GPU, Discord, or API keys.
 
-```bash
-# Node thin bot dependencies and checks
-npm ci
-npm run check
-
-# Python control plane dependencies and tests
-cd backend
-uv venv .venv
+```sh
+npm ci && npm run check
+cd backend && uv venv .venv
 uv pip install --python .venv/bin/python -r requirements-test.txt
 .venv/bin/pytest tests -v --tb=short
 ```
 
-All tests in `tests/` and `backend/tests/` run offline with no GPU, no live Discord connection, and no external API keys.
+## Layout
 
-## Architecture boundaries
+- `src/`: thin Discord adapter over `src/services/controlPlane.js`. Do not spawn Python or persist job JSON from Node.
+- `backend/src/api/`: FastAPI routes, bearer auth (`BLOCKQUANT_API_TOKEN`, `BLOCKQUANT_ADMIN_TOKEN`), SQLite WAL, SSE, and `JobExecutor`.
+- `backend/src/blockquant/runner/`: portable execution bundle staged remotely by `RemoteJobRunner` or invoked locally via `python -m blockquant`. Paths come only from `BQ_WORK_ROOT`, `BQ_CONFIG_PATH`, `BQ_RESULT_PATH`, and `BQ_EVENTS_PATH`.
+- `backend/src/blockquant/selfcal/`: vendored and SHA-256 locked by `VENDOR_MANIFEST.json`. Update the manifest and run `tests/test_selfcal_vendor.py` after any change.
 
-- `src/` is a thin Discord adapter over the FastAPI control plane (`src/services/controlPlane.js`). Do not spawn Python subprocesses or persist job JSON files from Node.
-- `backend/src/api/` owns HTTP routes, bearer auth (`BLOCKQUANT_API_TOKEN` and `BLOCKQUANT_ADMIN_TOKEN`), SQLite WAL state, SSE streaming, and background job execution (`JobExecutor`).
-- `backend/src/blockquant/runner/` is a portable execution package staged onto Colab and RunPod runtimes by `RemoteJobRunner` and invokable locally via `python -m blockquant`. Paths come strictly from `BQ_WORK_ROOT`, `BQ_CONFIG_PATH`, `BQ_RESULT_PATH`, and `BQ_EVENTS_PATH`.
-- `backend/src/blockquant/selfcal/` is vendored and SHA-256 locked by `VENDOR_MANIFEST.json`. Do not edit files in `selfcal/` without updating the manifest and running `tests/test_selfcal_vendor.py`.
+## ComputeBackend
 
-## Implementing a ComputeBackend
+Providers implement `ComputeBackend` (`backend/src/blockquant/providers/base.py`):
 
-Compute providers implement `ComputeBackend` in `backend/src/blockquant/providers/base.py`:
+```text
+capabilities() -> BackendCapabilities        quota_status() -> QuotaStatus
+provision(spec) / wait_ready(handle, t)      is_alive(handle) / heartbeat(handle)
+exec(handle, cmd, timeout_s, env)            spawn_detached(handle, cmd, log, pid, env)
+upload_bytes(handle, data, path, mode)       download_bytes(handle, path)
+tail_log(handle, log, offset) -> LogChunk    terminate(handle)
+bootstrap(handle)  # optional
+```
 
-- `capabilities()` returning `BackendCapabilities` (max GPU count, SSH/spot-resume/disk flags, supported GPU tiers, billing unit)
-- `quota_status()` returning `QuotaStatus` (availability, unit, balance, rate per hour, provider details)
-- `provision(spec)` and `wait_ready(handle, timeout_s)`
-- `is_alive(handle)` and `heartbeat(handle)`
-- `exec(handle, cmd, timeout_s, env)` and `spawn_detached(handle, cmd, log_path, pid_path, env)`
-- `upload_bytes(handle, data, remote_path, mode)` and `download_bytes(handle, remote_path)`
-- `tail_log(handle, log_path, offset_bytes)` returning `LogChunk(text, next_offset)`
-- `terminate(handle)`
-- optional `bootstrap(handle)` hook for preparing Python and ExLlamaV3 on fresh runtimes
+`RemoteJobRunner` (`backend/src/blockquant/orchestrator.py`) drives every backend uniformly: provision, bootstrap, stage runner, upload `0600` config, tail JSONL events, renew leases, raise `PreemptedRun` on loss, and terminate in `finally`. Built-in implementations live in `backend/src/blockquant/providers/colab/backend.py` and `backend/src/blockquant/providers/runpod/backend.py`.
 
-`RemoteJobRunner` (`backend/src/blockquant/orchestrator.py`) drives any `ComputeBackend` identically: provisioning, bootstrapping, staging the runner bundle, uploading a `0600` config file, spawning the runner, tailing JSONL progress events, renewing leases, signaling `PreemptedRun` on runtime loss, and terminating the instance inside `finally`.
+## Architectures and debugging
 
-See `backend/src/blockquant/providers/colab/backend.py` and `backend/src/blockquant/providers/runpod/backend.py` for the two built-in implementations.
-
-## Adding new architectures
-
-`backend/arch_support.json` lists the ExLlamaV3 architectures and default vision-tower bitrates checked at preflight. Keep `backend/src/blockquant/runtime_pins.py` and `docker/Dockerfile.runpod` in lockstep when bumping `EXLLAMAV3_REF` or wheel pins (enforced by `backend/tests/test_runtime_pins.py`).
-
-## Debugging remote runs
-
-- Inspect job state and run history via `bq jobs get <job_id>` or `GET /api/v1/jobs/<job_id>`.
-- Replay structured runner events via `bq jobs events <job_id>` or `GET /api/v1/jobs/<job_id>/events` (supports `Last-Event-ID`).
-- For RunPod pods left running after a hard crash, use `backend/scripts/cleanup_pods.py` and `backend/scripts/rescue_upload.py`.
+- `backend/arch_support.json` lists supported architectures and vision-tower defaults. Keep `backend/src/blockquant/runtime_pins.py` and `docker/Dockerfile.runpod` in lockstep when bumping `EXLLAMAV3_REF` or wheel pins (`backend/tests/test_runtime_pins.py`).
+- Inspect state and events with `bq jobs get <job_id>` and `bq jobs events <job_id>` (supports `Last-Event-ID`).
+- Recover crashed RunPod runs with `backend/scripts/cleanup_pods.py` and `backend/scripts/rescue_upload.py`.
