@@ -128,12 +128,18 @@ RUN python -m pip install \
 # Vision, carried over from the 1.4.2 -> 1.4.9 bump: --vision_bits used to
 # default to 16 (tower copied unquantized) and now defaults to auto, so a tower
 # the arch declares validated goes to 6 bpw and every other tower stays at 16.
-ARG EXLLAMAV3_REF=813d9d3f13379770e260b9178a465fcb75ddf6fc
-ARG EXLLAMAV3_WHEEL=https://github.com/turboderp-org/exllamav3/releases/download/v1.7.4/exllamav3-1.7.4%2Bcu128.torch2.8.0-cp312-cp312-linux_x86_64.whl
-ARG EXLLAMAV3_WHEEL_SHA256=3fc1ada02dad447eaa4d52ca44d1313f02cbc715728f665c50d57210a696b9b8
-RUN wget -q -O /tmp/exllamav3-1.7.4+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl "${EXLLAMAV3_WHEEL}" \
-    && echo "${EXLLAMAV3_WHEEL_SHA256}  /tmp/exllamav3-1.7.4+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl" | sha256sum -c - \
-    && python -m pip install --no-deps /tmp/exllamav3-1.7.4+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl \
+# 1.7.4 -> dev 40631551 (built via docker/Dockerfile.exl3-wheel / build-exl3-wheel.yml
+# on Ubuntu 22.04 / glibc 2.35 for SM 7.5 8.0 8.6 8.9 9.0 10.0 12.0+PTX): batched
+# block_ldl / refit_scales_batch, grouped 256-weight integer and shared-memory
+# half-integer quantizer kernels, dynamic work-stealing conversion queues,
+# in-place CPU state reuse, and SoloSpec.
+#
+ARG EXLLAMAV3_REF=406315512ca3af957388de0bc70635b896427806
+ARG EXLLAMAV3_WHEEL=https://github.com/Honkware/blockquant/releases/download/exl3-dev-40631551/exllamav3-1.7.4%2Bcu128.torch2.8.0.g40631551-cp312-cp312-linux_x86_64.whl
+ARG EXLLAMAV3_WHEEL_SHA256=1e6c7efa63522ff73ec9f0d8b87c6608c709fc9a28df8b8a6229b2f54451694b
+RUN wget -q -O /tmp/exllamav3-1.7.4+cu128.torch2.8.0.g40631551-cp312-cp312-linux_x86_64.whl "${EXLLAMAV3_WHEEL}" \
+    && echo "${EXLLAMAV3_WHEEL_SHA256}  /tmp/exllamav3-1.7.4+cu128.torch2.8.0.g40631551-cp312-cp312-linux_x86_64.whl" | sha256sum -c - \
+    && python -m pip install --no-deps /tmp/exllamav3-1.7.4+cu128.torch2.8.0.g40631551-cp312-cp312-linux_x86_64.whl \
     && rm /tmp/exllamav3-*.whl \
     && mkdir -p /opt/blockquant && echo "${EXLLAMAV3_REF}" > /opt/blockquant/exllamav3_ref
 

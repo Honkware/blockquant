@@ -274,6 +274,7 @@ class ColabRuntimeBase(ComputeBackend):
         min_exl = list(runtime_pins.MIN_EXLLAMAV3)
         cal_files = list(runtime_pins.STANDARD_CAL_DATA_FILES)
         ref = runtime_pins.EXLLAMAV3_REF
+        dev_tag = f".g{ref[:8]}" if f".g{ref[:8]}" in runtime_pins.EXLLAMAV3_WHEEL_FILENAME else ""
 
         probe_script = (
             "import importlib.metadata as m, importlib.util as u, json, os, sys\n"
@@ -293,9 +294,12 @@ class ColabRuntimeBase(ComputeBackend):
             "    for mod in ('exllamav3', 'exllamav3_ext', 'fla', 'hf_transfer', 'datasets'):\n"
             "        if u.find_spec(mod) is None:\n"
             "            raise RuntimeError('missing_' + mod)\n"
-            "    exl_ver = tuple(int(x) for x in m.version('exllamav3').split('+')[0].split('.')[:3])\n"
+            "    exl_ver_str = m.version('exllamav3')\n"
+            "    exl_ver = tuple(int(x) for x in exl_ver_str.split('+')[0].split('.')[:3])\n"
             f"    if exl_ver < tuple({min_exl!r}):\n"
             "        raise RuntimeError('exl_version')\n"
+            f"    if {dev_tag!r} and {dev_tag!r} not in exl_ver_str:\n"
+            "        raise RuntimeError('exl_ref')\n"
             "    spec = u.find_spec('exllamav3')\n"
             "    cal_dir = os.path.join(os.path.dirname(spec.origin), 'conversion', 'standard_cal_data')\n"
             f"    for fname in {cal_files!r}:\n"

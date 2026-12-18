@@ -500,6 +500,10 @@ def test_bootstrap_host_reuse_uv_venv_and_sha256_fail_closed():
         assert "--no-deps" in joined
         assert "flash-linear-attention>=0.5.0" in joined
         assert runtime_pins.EXLLAMAV3_REF in joined
+        dev_tag = f".g{runtime_pins.EXLLAMAV3_REF[:8]}"
+        if dev_tag in runtime_pins.EXLLAMAV3_WHEEL_FILENAME:
+            assert dev_tag in cmds_venv[0]
+            assert "exl_ref" in cmds_venv[0]
 
         # Case 3: SHA-256 mismatch FAILS CLOSED, deletes wheel, and never installs it.
         cmds_bad: list[str] = []
