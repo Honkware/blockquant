@@ -44,7 +44,10 @@ def test_sm120_blackwell_is_a_candidate(gid):
 def test_the_image_still_ships_what_that_assumes():
     df = (ROOT.parent / "docker/Dockerfile.runpod").read_text()
     url = df.split("EXLLAMAV3_WHEEL=")[1].split("\n")[0]
-    assert url.startswith("https://github.com/turboderp-org/exllamav3/releases/download/")
+    assert url.startswith((
+        "https://github.com/turboderp-org/exllamav3/releases/download/",
+        "https://github.com/Honkware/blockquant/releases/download/",
+    ))
     assert "cu128" in url and "cp312" in url
 
 

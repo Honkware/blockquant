@@ -5,16 +5,16 @@ backend/src/blockquant/selfcal/VENDOR_MANIFEST.json (enforced by pytest).
 """
 from __future__ import annotations
 
-EXLLAMAV3_REF = "813d9d3f13379770e260b9178a465fcb75ddf6fc"
+EXLLAMAV3_REF = "406315512ca3af957388de0bc70635b896427806"
 EXLLAMAV3_VERSION = "1.7.4"
 MIN_EXLLAMAV3: tuple[int, int, int] = (1, 7, 4)
 
 EXLLAMAV3_WHEEL = (
-    "https://github.com/turboderp-org/exllamav3/releases/download/v1.7.4/"
-    "exllamav3-1.7.4%2Bcu128.torch2.8.0-cp312-cp312-linux_x86_64.whl"
+    "https://github.com/Honkware/blockquant/releases/download/exl3-dev-40631551/"
+    "exllamav3-1.7.4%2Bcu128.torch2.8.0.g40631551-cp312-cp312-linux_x86_64.whl"
 )
-EXLLAMAV3_WHEEL_FILENAME = "exllamav3-1.7.4+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl"
-EXLLAMAV3_WHEEL_SHA256 = "3fc1ada02dad447eaa4d52ca44d1313f02cbc715728f665c50d57210a696b9b8"
+EXLLAMAV3_WHEEL_FILENAME = "exllamav3-1.7.4+cu128.torch2.8.0.g40631551-cp312-cp312-linux_x86_64.whl"
+EXLLAMAV3_WHEEL_SHA256 = "1e6c7efa63522ff73ec9f0d8b87c6608c709fc9a28df8b8a6229b2f54451694b"
 
 PYTHON_VERSION = "3.12"
 PYTHON_ABI_TAG = "cp312"
