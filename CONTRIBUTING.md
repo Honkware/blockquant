@@ -51,4 +51,4 @@ See `backend/src/blockquant/providers/colab/backend.py` and `backend/src/blockqu
 
 - Inspect job state and run history via `bq jobs get <job_id>` or `GET /api/v1/jobs/<job_id>`.
 - Replay structured runner events via `bq jobs events <job_id>` or `GET /api/v1/jobs/<job_id>/events` (supports `Last-Event-ID`).
-- For RunPod pods left running after a hard crash, use `backend/scripts/pod_watchdog.py` and `backend/scripts/rescue_upload.py`.
+- For RunPod pods left running after a hard crash, use `backend/scripts/cleanup_pods.py` and `backend/scripts/rescue_upload.py`.

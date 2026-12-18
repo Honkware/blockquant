@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from api.events import EventBus
 from api.executor import JobExecutor
 from api.routes_admin import API_VERSION, router as admin_router
+from api.routes_catbench import router as catbench_router
 from api.routes_colab import DEFAULT_OAUTH_STATE_TTL_S, router as colab_router
 from api.routes_jobs import router as jobs_router
 from blockquant.db import Database
@@ -229,6 +230,7 @@ def create_app(
     fastapi_app.include_router(admin_router)
     fastapi_app.include_router(colab_router)
     fastapi_app.include_router(jobs_router)
+    fastapi_app.include_router(catbench_router)
     return fastapi_app
 
 

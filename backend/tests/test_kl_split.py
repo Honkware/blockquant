@@ -11,9 +11,11 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from blockquant import planner, preflight  # noqa: E402
 from blockquant.runner import cli as runner_cli  # noqa: E402
 from blockquant.runner import eval_kl  # noqa: E402
 from blockquant.runner import hub as runner_hub  # noqa: E402
+from blockquant.runner import kl_backfill  # noqa: E402
 
 TABLE = json.loads((ROOT / "gpu_table.json").read_text())
 
@@ -23,129 +25,35 @@ GPUS = [{"id": f"NVIDIA {n}", "memoryInGb": m} for n, m in (
     ("RTX PRO 6000 Blackwell Server Edition", 96))]
 
 
-@pytest.fixture(scope="module")
-def rj():
-    sys.argv = ["run_runpod_job.py"]
-    spec = importlib.util.spec_from_file_location("rj", ROOT / "scripts/run_runpod_job.py")
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
+def _saving(gb, moe):
+    return planner.kl_split_saving(GPUS, gb, planner.kl_min_vram(gb, 24), 24, moe)
 
 
-def _saving(rj, gb, moe):
-    return rj._kl_split_saving(GPUS, gb, rj._kl_min_vram(gb, 24), 24, moe)
-
-
-def test_the_big_moe_converts_on_the_cheapest_card(rj):
-    assert rj._kl_min_vram(70.2, 24) == 81
-    assert rj._rank_cards(GPUS, 81)[0] == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
-    assert rj._rank_cards(GPUS, 24)[0] == "NVIDIA GeForce RTX 4090"
-    assert _saving(rj, 70.2, moe=True) > 1.5
+def test_the_big_moe_converts_on_the_cheapest_card():
+    assert planner.kl_min_vram(70.2, 24) == 81
+    assert planner.rank_cards(GPUS, 81)[0]["id"] == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    assert planner.rank_cards(GPUS, 24)[0]["id"] == "NVIDIA GeForce RTX 4090"
+    assert _saving(70.2, moe=True) > 1.5
 
 
 @pytest.mark.parametrize("gb", [55.6, 66.0])
-def test_a_dense_27b_or_33b_keeps_one_pod(rj, gb):
-    assert _saving(rj, gb, moe=False) < TABLE["kl_split_min_saving"]
+def test_a_dense_27b_or_33b_keeps_one_pod(gb):
+    assert _saving(gb, moe=False) < TABLE["kl_split_min_saving"]
 
 
-def test_nothing_to_split_when_the_cheapest_card_holds_the_fp16(rj):
-    assert rj._kl_min_vram(16.4, 24) == 24
-    assert _saving(rj, 16.4, moe=False) == 0.0
+def test_nothing_to_split_when_the_cheapest_card_holds_the_fp16():
+    assert planner.kl_min_vram(16.4, 24) == 24
+    assert _saving(16.4, moe=False) == 0.0
 
 
-def test_moe_is_read_off_the_config(rj, monkeypatch, tmp_path):
-    import huggingface_hub
-
-    def config(cfg):
-        def fake(*a, **k):
-            if cfg is None:
-                raise OSError("gated")
-            p = tmp_path / "config.json"
-            p.write_text(json.dumps(cfg))
-            return str(p)
-        monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake)
-
-    config({"num_experts": 256})
-    assert rj._is_moe("m", "") is True and rj._default_codebook("m", "") == "mcg"
-    config({"text_config": {"num_experts": 256}})
-    assert rj._is_moe("m", "") is True
-    config({"hidden_size": 5120})
-    assert rj._is_moe("m", "") is False and rj._default_codebook("m", "") == "mul1"
-    config(None)
-    assert rj._is_moe("m", "") is None and rj._default_codebook("m", "") == "mcg"
-
-
-def test_the_kl_pod_gets_its_keys_from_the_environment(rj, monkeypatch, capsys):
-    seen = {}
-
-    class Popen:
-        def __init__(self, cmd, env):
-            seen.update(cmd=cmd, env=env)
-
-        def wait(self):
-            return 1
-
-        def terminate(self):
-            pass
-
-    monkeypatch.setattr(rj.subprocess, "Popen", Popen)
-    args = types.SimpleNamespace(model="b/M", hf_org="o", subfolder="", job_id="j1", image="img",
-                                 head_bits=None, cal_rows=None, codebook="mcg",
-                                 hf_token="hf_secret", runpod_api_key="rpa_secret")
-    result = {"outputs": [{"variant": "4.0", "hf_repo_id": "o/M-exl3-4.0bpw"}],
-              "drafter_repo": "o/D-exl3-4.0bpw"}
-    assert rj._run_kl_pod(args, result, 81) == 1
-    cmd = seen["cmd"]
-    assert cmd[cmd.index("--kl-only") + 1] == "o/M-exl3-4.0bpw"
-    assert cmd[cmd.index("--variants") + 1] == "4.0"
-    assert cmd[cmd.index("--min-vram") + 1] == "81"
-    assert cmd[cmd.index("--drafter-repo") + 1] == "o/D-exl3-4.0bpw"
-    assert "--head-bits" not in cmd
-    assert not any("secret" in c for c in cmd)
-    assert seen["env"]["HF_TOKEN"] == "hf_secret"
-    assert seen["env"]["RUNPOD_API_KEY"] == "rpa_secret"
-    assert "published without a KL number" in capsys.readouterr().out
-
-
-def test_the_kl_pod_forwards_cloud_price_and_quant_flags(rj, monkeypatch):
-    seen = {}
-
-    class Popen:
-        def __init__(self, cmd, env):
-            seen["cmd"] = cmd
-
-        def wait(self):
-            return 0
-
-        def terminate(self):
-            pass
-
-    monkeypatch.setattr(rj.subprocess, "Popen", Popen)
-    args = types.SimpleNamespace(
-        model="b/M", hf_org="o", subfolder="BF16", job_id="j1", image="img",
-        head_bits=6, cal_rows=128, codebook="mul1", cloud="SECURE",
-        _cli_passed_cloud=True, max_price=2.5, keep_pod=True,
-        vision_bits=6, mtp_bits=4.5, ngram_bits=4, hq=2,
-        hf_token="hf_secret", runpod_api_key="rpa_secret",
-    )
-    result = {"outputs": [{"variant": "4.0", "hf_repo_id": "o/M-exl3-4.0bpw"}]}
-    assert rj._run_kl_pod(args, result, 81) == 0
-    cmd = seen["cmd"]
-    assert cmd[cmd.index("--cloud") + 1] == "SECURE"
-    assert cmd[cmd.index("--max-price") + 1] == "2.5"
-    assert "--keep-pod" in cmd
-    assert cmd[cmd.index("--vision-bits") + 1] == "6"
-    assert cmd[cmd.index("--mtp-bits") + 1] == "4.5"
-    assert cmd[cmd.index("--ngram-bits") + 1] == "4"
-    assert cmd[cmd.index("--hq") + 1] == "2"
-
-
-def test_the_launcher_turns_kl_off_only_for_a_split_job():
-    src = (ROOT / "scripts/run_runpod_job.py").read_text()
-    assert "kl_eval=False if split_kl else None" in src
-    main = src[src.index("def main():"):src.index("def _run_kl_pod(")]
-    assert main.rindex("_run_kl_pod(args, result, split_kl)") > main.rindex("finally:")
-    assert main.index("holds the fp16; measuring KL on this pod") < main.index("provider.run_pipeline(")
+def test_moe_is_read_off_the_config():
+    facts = preflight.model_facts({"num_experts": 256})
+    assert facts["is_moe"] is True and preflight.default_codebook_for_model(facts["is_moe"]) == "mcg"
+    facts_nested = preflight.model_facts({"text_config": {"num_experts": 256}})
+    assert facts_nested["is_moe"] is True
+    facts_dense = preflight.model_facts({"hidden_size": 5120})
+    assert facts_dense["is_moe"] is False and preflight.default_codebook_for_model(facts_dense["is_moe"]) == "mul1"
+    assert preflight.default_codebook_for_model(None) == "mcg"
 
 
 PROV = {"schema": 1, "job_id": "j1", "quant": {"repo_id": "o/M-exl3-4.0bpw", "bits": 4.0,
@@ -194,27 +102,27 @@ def pod(monkeypatch, tmp_path):
         return state["stats"], "qbench · wiki2 · 40×2048"
 
     monkeypatch.setattr(
-        eval_kl,
+        kl_backfill,
         "_written_quant_config",
         lambda d: {"head_bits": 6, "codebook": "mcg", "calibration": {"rows": 250}},
     )
-    monkeypatch.setattr(eval_kl, "_dir_size_gb", lambda d: 18.7)
-    monkeypatch.setattr(eval_kl, "_kl_div_eval", kl_eval)
+    monkeypatch.setattr(kl_backfill, "_dir_size_gb", lambda d: 18.7)
+    monkeypatch.setattr(kl_backfill, "_kl_div_eval", kl_eval)
     monkeypatch.setattr(
-        eval_kl,
+        kl_backfill,
         "_finalize_cards",
         lambda outputs, *a, drafter_repo=None, **k: calls.append(
             ("cards", [o.get("kl_div") for o in outputs], drafter_repo)
         ),
     )
     monkeypatch.setattr(
-        eval_kl,
+        kl_backfill,
         "_pin_heads",
         lambda api, outputs: calls.append(("pin", [o["hf_repo_id"] for o in outputs])),
     )
 
     def run():
-        return eval_kl._kl_only(
+        return kl_backfill._kl_only(
             ["o/M-exl3-4.0bpw"], ["4.0"], model_dir=tmp_path / "model", scratch=tmp_path,
             model_id="b/M", model_name="M", owner="o", hf_token="t", head_bits=None,
             cal_rows=None, codebook="mcg", kl_rows=40, drafter_repo="o/D",
@@ -325,16 +233,16 @@ def test_kl_only_preserves_sc_metadata_and_restores_trace(monkeypatch, tmp_path)
         seen["donor_repo"] = donor_repo
 
     monkeypatch.setattr(
-        eval_kl,
+        kl_backfill,
         "_written_quant_config",
         lambda d: {"head_bits": 6, "vision_bits": 6, "codebook": "mul1"},
     )
-    monkeypatch.setattr(eval_kl, "_dir_size_gb", lambda d: 18.0)
-    monkeypatch.setattr(eval_kl, "_kl_div_eval", kl_eval)
-    monkeypatch.setattr(eval_kl, "_finalize_cards", finalize)
-    monkeypatch.setattr(eval_kl, "_pin_heads", lambda api, outputs: None)
+    monkeypatch.setattr(kl_backfill, "_dir_size_gb", lambda d: 18.0)
+    monkeypatch.setattr(kl_backfill, "_kl_div_eval", kl_eval)
+    monkeypatch.setattr(kl_backfill, "_finalize_cards", finalize)
+    monkeypatch.setattr(kl_backfill, "_pin_heads", lambda api, outputs: None)
 
-    eval_kl._kl_only(
+    kl_backfill._kl_only(
         ["o/M-exl3-4.0bpw-H6-SC"], ["4.0"], model_dir=tmp_path / "model", scratch=tmp_path,
         model_id="b/M", model_name="M", owner="o", hf_token="t", head_bits=None,
         cal_rows=None, codebook="mul1", kl_rows=40,

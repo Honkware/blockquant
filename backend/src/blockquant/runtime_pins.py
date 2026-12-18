@@ -5,16 +5,16 @@ backend/src/blockquant/selfcal/VENDOR_MANIFEST.json (enforced by pytest).
 """
 from __future__ import annotations
 
-EXLLAMAV3_REF = "56e52987512477e61531ea52b9faaf2b885b0f8f"
-EXLLAMAV3_VERSION = "1.7.0"
-MIN_EXLLAMAV3: tuple[int, int, int] = (1, 7, 0)
+EXLLAMAV3_REF = "813d9d3f13379770e260b9178a465fcb75ddf6fc"
+EXLLAMAV3_VERSION = "1.7.4"
+MIN_EXLLAMAV3: tuple[int, int, int] = (1, 7, 4)
 
 EXLLAMAV3_WHEEL = (
-    "https://github.com/turboderp-org/exllamav3/releases/download/v1.7.0/"
-    "exllamav3-1.7.0%2Bcu128.torch2.8.0-cp312-cp312-linux_x86_64.whl"
+    "https://github.com/turboderp-org/exllamav3/releases/download/v1.7.4/"
+    "exllamav3-1.7.4%2Bcu128.torch2.8.0-cp312-cp312-linux_x86_64.whl"
 )
-EXLLAMAV3_WHEEL_FILENAME = "exllamav3-1.7.0+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl"
-EXLLAMAV3_WHEEL_SHA256 = "44b72dc1711b4dc6ac3fe6359bfd68fb28f9a562fb0661475a50f13c826f0362"
+EXLLAMAV3_WHEEL_FILENAME = "exllamav3-1.7.4+cu128.torch2.8.0-cp312-cp312-linux_x86_64.whl"
+EXLLAMAV3_WHEEL_SHA256 = "3fc1ada02dad447eaa4d52ca44d1313f02cbc715728f665c50d57210a696b9b8"
 
 PYTHON_VERSION = "3.12"
 PYTHON_ABI_TAG = "cp312"

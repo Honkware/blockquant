@@ -1,4 +1,4 @@
-"""Provider and ComputeBackend registries."""
+"""ComputeBackend registry."""
 from __future__ import annotations
 
 from blockquant.providers.base import (
@@ -14,30 +14,9 @@ from blockquant.providers.base import (
     InstanceHandle,
     LogChunk,
     PreemptedRun,
-    Provider,
     QuotaExhaustedError,
     QuotaStatus,
 )
-from blockquant.providers.local import LocalProvider
-
-PROVIDERS = {
-    "local": LocalProvider,
-}
-
-
-def get_provider(name: str, **kwargs) -> Provider:
-    """Instantiate a legacy provider by name."""
-    cls = PROVIDERS.get(name)
-    if cls:
-        return cls(**kwargs)
-    if name == "runpod":
-        from blockquant.providers.runpod import RunPodProvider
-
-        return RunPodProvider(**kwargs)
-    raise ValueError(
-        f"Unknown provider: {name!r}. "
-        f"Available: {', '.join(list(PROVIDERS.keys()) + ['runpod'])}"
-    )
 
 
 def get_backend(name: str, **kwargs) -> ComputeBackend:
@@ -58,7 +37,6 @@ def get_backend(name: str, **kwargs) -> ComputeBackend:
     raise ValueError(f"Unknown compute backend: {name!r}. Available: runpod, colab, colab_cli")
 
 
-
 __all__ = [
     "BackendCapabilities",
     "BackendError",
@@ -70,13 +48,9 @@ __all__ = [
     "ComputeSpec",
     "ExecResult",
     "InstanceHandle",
-    "LocalProvider",
     "LogChunk",
-    "PROVIDERS",
     "PreemptedRun",
-    "Provider",
     "QuotaExhaustedError",
     "QuotaStatus",
     "get_backend",
-    "get_provider",
 ]

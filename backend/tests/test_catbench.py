@@ -1,10 +1,7 @@
 """CatBench: what we pull out of a model reply, and what the sandbox lets run.
 
 remote/catbench.py is stdlib-only at module scope, so it imports directly.
-size_check lives in scripts/run_catbench_job.py, which pulls the provider stack
-at import time, so it is AST-loaded the way test_drain_failure does it.
 """
-import ast
 import importlib.util
 import json
 import sys
@@ -19,31 +16,6 @@ from blockquant.orchestrator import _diagnose_failure  # noqa: E402
 from blockquant.planner import quote_catbench  # noqa: E402
 from blockquant.runner import catbench as cb  # noqa: E402
 from blockquant.runner.config import RunnerPaths  # noqa: E402
-
-QUANT_JOB = "scripts/run_runpod_job.py"
-
-
-def _load(src, want, ns):
-    """Exec just the named top-level defs/assigns of a script into ns."""
-    body = [n for n in ast.parse(open(src).read()).body
-            if (isinstance(n, ast.FunctionDef) and n.name in want)
-            or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in want)]
-    future = ast.ImportFrom(module="__future__",
-                            names=[ast.alias(name="annotations", asname=None)], level=0)
-    mod = ast.fix_missing_locations(ast.Module(body=[future] + body, type_ignores=[]))
-    exec(compile(mod, src, "exec"), ns)
-    return ns
-
-
-@pytest.fixture(scope="module")
-def job():
-    """Shared helpers for legacy image check tests."""
-    import json
-    import re
-    from pathlib import Path
-    ns = {"json": json, "Path": Path, "re": re}
-    _load(QUANT_JOB, ("_FRAME", "_last_exception", "_GHCR_ACCEPT", "_image_missing"), ns)
-    return ns
 
 
 @pytest.fixture
@@ -569,50 +541,6 @@ def test_a_crash_with_no_traceback_falls_back_to_the_pods_own_error():
 
 def test_an_empty_log_still_reports_a_reason():
     assert _diagnose_failure([])
-
-
-# A pin that was never pushed, caught before the first card
-
-def _ghcr(monkeypatch, manifest):
-    """Fake GHCR: the token call always works, the manifest call is `manifest`."""
-    import io
-    import urllib.request
-    seen = []
-
-    def fake(req, timeout=None):
-        url = req if isinstance(req, str) else req.full_url
-        seen.append(url)
-        if "/token?" in url:
-            return io.BytesIO(b'{"token": "t"}')
-        if isinstance(manifest, Exception):
-            raise manifest
-        return io.BytesIO(b"")
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake)
-    return seen
-
-
-def test_a_tag_that_was_never_pushed_is_missing(job, monkeypatch):
-    import urllib.error
-    _ghcr(monkeypatch, urllib.error.HTTPError("u", 404, "Not Found", {}, None))
-    assert job["_image_missing"]("ghcr.io/honkware/blockquant:sha-deadbeef") is True
-
-
-def test_a_tag_that_resolves_is_not_missing(job, monkeypatch):
-    _ghcr(monkeypatch, None)
-    assert job["_image_missing"]("ghcr.io/honkware/blockquant:latest") is False
-
-
-def test_an_unreachable_registry_never_blocks_a_launch(job, monkeypatch):
-    _ghcr(monkeypatch, OSError("dns"))
-    assert job["_image_missing"]("ghcr.io/honkware/blockquant:latest") is False
-
-
-def test_a_registry_we_cannot_check_is_left_alone(job, monkeypatch):
-    seen = _ghcr(monkeypatch, None)
-    assert job["_image_missing"]("runpod/pytorch:1.0.3-cu1290-torch280-ubuntu2204") is False
-    assert job["_image_missing"]("ghcr.io/honkware/blockquant") is False
-    assert seen == []
 
 
 def test_prose_that_mentions_matplotlib_is_not_code():
