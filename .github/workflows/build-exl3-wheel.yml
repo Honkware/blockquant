@@ -1,0 +1,272 @@
+name: build-exl3-wheel
+
+# Builds a precompiled ExLlamaV3 Linux wheel on Ubuntu 22.04 (glibc 2.35) so
+# the resulting CUDA extension loads on both Colab (Ubuntu 22.04) and RunPod
+# (Ubuntu 24.04), verifies ABI and symbols, and optionally publishes the wheel
+# to a GitHub prerelease on this repository.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "ExLlamaV3 commit SHA to build"
+        required: true
+        type: string
+        default: "406315512ca3af957388de0bc70635b896427806"
+      torch_version:
+        description: "PyTorch version"
+        required: false
+        type: string
+        default: "2.8.0"
+      cuda_version:
+        description: "CUDA toolkit version"
+        required: false
+        type: string
+        default: "12.8.1"
+      cuda_arch_list:
+        description: "TORCH_CUDA_ARCH_LIST value"
+        required: false
+        type: string
+        default: "7.5 8.0 8.6 8.9 9.0 10.0 12.0+PTX"
+      publish:
+        description: "Publish wheel to GitHub prerelease exl3-dev-<shortsha>"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-wheel:
+    name: build exllamav3 wheel (${{ inputs.cuda_version }} / torch ${{ inputs.torch_version }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create Python 3.12 venv
+        run: |
+          uv venv --python 3.12 /tmp/exl3-venv
+          echo "/tmp/exl3-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Set up ccache and binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache binutils
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+          dir="${{ runner.temp }}/ccache"
+          mkdir -p "$dir"
+          {
+            echo "CCACHE_DIR=$dir"
+            echo "CCACHE_BASEDIR=/tmp/exl3-src"
+            echo "CCACHE_NOHASHDIR=1"
+            echo "CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale"
+            echo "CCACHE_COMPRESS=1"
+            echo "CCACHE_COMPRESSLEVEL=10"
+            echo "CCACHE_MAXSIZE=5G"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        id: compiler_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: exl3-ccache-ubuntu22-cu128-torch${{ inputs.torch_version }}-${{ inputs.ref }}-${{ github.run_attempt }}
+          restore-keys: |
+            exl3-ccache-ubuntu22-cu128-torch${{ inputs.torch_version }}-
+
+      - name: Install CUDA toolkit
+        id: cuda-toolkit
+        uses: Jimver/cuda-toolkit@v0.2.35
+        timeout-minutes: 30
+        with:
+          cuda: "${{ inputs.cuda_version }}"
+          linux-local-args: '["--toolkit"]'
+          method: "network"
+
+      - name: Install PyTorch and wheel build dependencies
+        id: deps
+        env:
+          CUDA_VERSION: ${{ inputs.cuda_version }}
+          TORCH_VERSION: ${{ inputs.torch_version }}
+        run: |
+          CUDA_TAG="cu$(echo "$CUDA_VERSION" | awk -F. '{print $1$2}')"
+          echo "cuda_tag=$CUDA_TAG" >> "$GITHUB_OUTPUT"
+          uv pip install --python /tmp/exl3-venv/bin/python \
+            "torch==${TORCH_VERSION}" \
+            --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"
+          uv pip install --python /tmp/exl3-venv/bin/python \
+            build "setuptools==84.0.0" wheel packaging ninja safetensors tokenizers numpy
+
+      - name: Fetch ExLlamaV3 source and patch torch pin
+        env:
+          REF: ${{ inputs.ref }}
+          TORCH_VERSION: ${{ inputs.torch_version }}
+        run: |
+          rm -rf /tmp/exl3-src
+          mkdir -p /tmp/exl3-src
+          git -C /tmp/exl3-src init -q
+          git -C /tmp/exl3-src remote add origin https://github.com/turboderp-org/exllamav3.git
+          git -C /tmp/exl3-src fetch --depth 1 origin "$REF"
+          git -C /tmp/exl3-src checkout -q FETCH_HEAD
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          p = Path("/tmp/exl3-src/pyproject.toml")
+          text = p.read_text(encoding="utf-8")
+          torch_ver = os.environ["TORCH_VERSION"]
+          text, count = re.subn(r'"torch>=2\.6\.0"', f'"torch=={torch_ver}"', text, count=1)
+          if count != 1:
+              raise SystemExit(f"Expected 1 torch>=2.6.0 requirement in pyproject.toml, replaced {count}")
+          p.write_text(text, encoding="utf-8")
+          print(f"Pinned pyproject.toml torch=={torch_ver}")
+          PY
+
+      - name: Build CUDA wheel
+        env:
+          REF: ${{ inputs.ref }}
+          CUDA_TAG: ${{ steps.deps.outputs.cuda_tag }}
+          TORCH_VERSION: ${{ inputs.torch_version }}
+          CUDA_HOME: ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}
+          TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
+        run: |
+          SHORT_REF="${REF:0:8}"
+          export PYTORCH_NVCC="ccache ${CUDA_HOME}/bin/nvcc"
+          export TORCH_EXTENSION_SKIP_NVCC_GEN_DEPENDENCIES=1
+          export BUILD_TARGET=cuda
+          export EXLLAMA_EXT_COMPRESS=require
+          export MAX_JOBS=4
+          BUILDTAG="+${CUDA_TAG}-torch${TORCH_VERSION}-g${SHORT_REF}"
+          echo "Building wheel with tag ${BUILDTAG} for ${TORCH_CUDA_ARCH_LIST}"
+          cd /tmp/exl3-src
+          python -m build -n --wheel \
+            -C--build-option=egg_info \
+            "-C--build-option=--tag-build=${BUILDTAG}"
+
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache -s -v || true
+
+      - name: Save compiler cache
+        if: always() && steps.compiler_cache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: exl3-ccache-ubuntu22-cu128-torch${{ inputs.torch_version }}-${{ inputs.ref }}-${{ github.run_attempt }}
+
+      - name: Verify wheel ABI, kernels, and import
+        id: verify
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          SHORT_REF="${REF:0:8}"
+          WHL=$(ls /tmp/exl3-src/dist/*.whl)
+          WHL_NAME=$(basename "$WHL")
+          WHL_SHA256=$(sha256sum "$WHL" | awk '{print $1}')
+
+          python - "$WHL" <<'PY'
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          whl = Path(sys.argv[1])
+          with ZipFile(whl) as zf:
+              exts = [
+                  info for info in zf.infolist()
+                  if Path(info.filename).name.startswith("exllamav3_ext") and info.filename.endswith(".so")
+              ]
+              assert len(exts) == 1, f"Expected single exllamav3_ext .so, found {[e.filename for e in exts]}"
+              size = exts[0].file_size
+              assert size < 1024 ** 3, f"Extension too large ({size} bytes)"
+              print(f"Verified {exts[0].filename}: {size / (1024 ** 2):.1f} MiB")
+
+              quant_src = zf.read("exllamav3/modules/quant/exl3_lib/quantize.py").decode("utf-8")
+              if "block_ldl" in quant_src and "refit_scales_batch" in quant_src:
+                  print("Verified dev quantization kernels present (block_ldl, refit_scales_batch)")
+              else:
+                  print("NOTE: block_ldl/refit_scales_batch not found in quantize.py (older ref)")
+
+              with tempfile.TemporaryDirectory() as td:
+                  so_path = Path(zf.extract(exts[0].filename, td))
+                  sym_out = subprocess.check_output(["objdump", "-T", str(so_path)], text=True)
+                  versions = sorted({(int(maj), int(min_)) for maj, min_ in re.findall(r"GLIBC_(\d+)\.(\d+)", sym_out)})
+                  print("Max GLIBC symbol:", versions[-1] if versions else "none")
+                  too_new = [v for v in versions if v > (2, 35)]
+                  assert not too_new, f"Compiled against GLIBC > 2.35: {too_new}"
+          PY
+
+          uv pip install --python /tmp/exl3-venv/bin/python --no-deps "$WHL"
+          uv pip install --python /tmp/exl3-venv/bin/python \
+            rich typing_extensions pillow pyyaml marisa-trie pydantic
+          (cd /tmp && python -c "import importlib.metadata as m, importlib.util as u; assert u.find_spec('exllamav3_ext'); import exllamav3, exllamav3_ext; print('IMPORT OK:', m.version('exllamav3'))")
+
+          {
+            echo "whl_path=$WHL"
+            echo "whl_name=$WHL_NAME"
+            echo "whl_sha256=$WHL_SHA256"
+            echo "short_ref=$SHORT_REF"
+            echo "release_tag=exl3-dev-${SHORT_REF}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exllamav3-wheel-${{ steps.verify.outputs.short_ref }}
+          path: ${{ steps.verify.outputs.whl_path }}
+          retention-days: 14
+
+      - name: Publish prerelease
+        if: inputs.publish == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+          SHORT_REF: ${{ steps.verify.outputs.short_ref }}
+          RELEASE_TAG: ${{ steps.verify.outputs.release_tag }}
+          WHL_PATH: ${{ steps.verify.outputs.whl_path }}
+          WHL_NAME: ${{ steps.verify.outputs.whl_name }}
+          WHL_SHA256: ${{ steps.verify.outputs.whl_sha256 }}
+          CUDA_VERSION: ${{ inputs.cuda_version }}
+          TORCH_VERSION: ${{ inputs.torch_version }}
+          ARCH_LIST: ${{ inputs.cuda_arch_list }}
+        run: |
+          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$WHL_PATH" -R "$REPO" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$WHL_PATH" \
+              -R "$REPO" \
+              --prerelease \
+              --title "ExLlamaV3 dev wheel (${SHORT_REF})" \
+              --notes "Precompiled Linux wheel from \`turboderp-org/exllamav3@${REF}\` (Python 3.12, CUDA ${CUDA_VERSION}, PyTorch ${TORCH_VERSION}, Ubuntu 22.04 / glibc 2.35, SM \`${ARCH_LIST}\`).
+
+          File: \`${WHL_NAME}\`
+          SHA-256: \`${WHL_SHA256}\`"
+          fi
+          URL=$(gh api "repos/${REPO}/releases/tags/${RELEASE_TAG}" --jq '.assets[0].browser_download_url')
+          echo "Published URL: $URL"
+          {
+            echo "## ExLlamaV3 wheel published"
+            echo ""
+            echo "- Tag: \`${RELEASE_TAG}\`"
+            echo "- File: \`${WHL_NAME}\`"
+            echo "- URL: ${URL}"
+            echo "- SHA-256: \`${WHL_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
