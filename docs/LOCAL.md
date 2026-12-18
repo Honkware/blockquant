@@ -1,10 +1,8 @@
-# Local Development and Deployment
+# Local Development
 
-## Running locally without Docker
+## Control plane
 
-### 1. Start the FastAPI control plane
-
-```bash
+```sh
 cd backend
 uv venv .venv
 uv pip install --python .venv/bin/python -r requirements-test.txt
@@ -18,17 +16,13 @@ export BLOCKQUANT_SECRET_KEY=$(.venv/bin/python -c "from cryptography.fernet imp
 .venv/bin/uvicorn api.main:app --host 127.0.0.1 --port 8000 --app-dir src
 ```
 
-Verify liveness:
+Check liveness with `curl -s http://127.0.0.1:8000/api/v1/health`.
 
-```bash
-curl -s http://127.0.0.1:8000/api/v1/health
-```
+## Discord bot
 
-### 2. Start the thin Discord bot
+In a second terminal at the repo root:
 
-In a second terminal from the repository root:
-
-```bash
+```sh
 npm ci
 export BLOCKQUANT_API_URL=http://127.0.0.1:8000
 export BLOCKQUANT_API_TOKEN=dev-api-token
@@ -36,47 +30,34 @@ export BLOCKQUANT_ADMIN_TOKEN=dev-admin-token
 npm run dev
 ```
 
-On startup, the bot registers guild slash commands, queries `GET /api/v1/jobs?status=queued,running,interrupted&kind=quant` to re-attach SSE progress streams to any active Discord threads, and starts the hourly stale-approval reminder sweep. Restarting the bot does not interrupt running compute jobs; the control plane owns job execution and replays missed SSE events via `Last-Event-ID`.
+On boot the bot registers guild slash commands, re-attaches SSE streams to active quant jobs, and starts the hourly stale-approval sweep. Restarting the bot does not interrupt running jobs; missed events replay via `Last-Event-ID`. Use `npm run status` (`scripts/status.mjs`) to check active jobs (exits `1` if any are in flight).
 
-### 3. Check in-flight jobs
+## Direct CUDA runner
 
-```bash
-npm run status
-```
+With a local CUDA GPU and `exllamav3` installed (`backend/pyproject.toml` `[ml]`):
 
-`scripts/status.mjs` queries `GET /api/v1/jobs?status=queued,running,interrupted` on the control plane and exits 1 if any jobs are active.
-
-## Running the portable runner directly on a local CUDA GPU
-
-If you have a local CUDA GPU with `exllamav3` installed (see `backend/pyproject.toml` `[project.optional-dependencies].ml`), you can invoke the same `blockquant.runner` package directly without Discord or the FastAPI server:
-
-```bash
+```sh
 python -m blockquant \
-  --model Qwen/Qwen3-8B \
-  --variants 4.0 \
-  --hf-org Honkware \
-  --provider local \
+  --model Qwen/Qwen3-8B --variants 4.0 \
+  --hf-org Honkware --provider local \
   --work-root /tmp/blockquant-work
 ```
 
-## Running the test suites
+## Tests
 
-```bash
-# Python tests (660+ offline tests)
+```sh
+# Offline Python tests
 cd backend && .venv/bin/pytest tests -v --tb=short
-
-# Node lint and Vitest tests
 npm run check
 ```
 
-## Production Docker Compose deploy
+## Docker Compose
 
-```bash
+```sh
 cp .env.example .env
-# Edit .env with tokens, Discord IDs, HF credentials, Colab OAuth / RunPod keys, and CADDY_DOMAIN
 docker compose config --no-interpolate
 docker compose up -d --build
 docker compose ps
 ```
 
-`docker-compose.yml` isolates `api` on the internal bridge network (no published host ports), persists SQLite WAL state on `blockquant-data:/data`, starts `bot` only after `api` passes its `/api/v1/health` healthcheck, and exposes only `/api/*` and `/auth/colab/*` through `caddy` on ports 80 and 443.
+`docker-compose.yml` keeps `api` internal-only, persists SQLite WAL on `blockquant-data:/data`, waits for `/api/v1/health` before starting `bot`, and exposes only `/api/*` and `/auth/colab/*` through `caddy` on 80/443. See [ORACLE.md](ORACLE.md) for a full VM walkthrough.

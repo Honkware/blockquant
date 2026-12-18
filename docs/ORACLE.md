@@ -1,56 +1,45 @@
 # Deploying on an Oracle Cloud VM
 
-The Compose stack runs unchanged on an OCI instance, x86 or Ampere (arm64): every image it builds or pulls is multi-arch, and the GPU work happens on Colab or RunPod, never on the VM. 1 OCPU and 6 GB RAM is plenty.
+The Compose stack runs unchanged on x86 or Ampere (arm64) OCI instances (1 OCPU / 6 GB RAM is enough). Images are multi-arch and GPU work runs on Colab or RunPod.
 
-## 1. Host prerequisites
+## Host setup
 
 On Ubuntu 22.04/24.04:
 
-```bash
+```sh
 sudo apt-get update && sudo apt-get install -y ca-certificates curl git
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"   # log out and back in
 ```
 
-Open 80 and 443 in two places, or Caddy cannot get a certificate:
+Allow inbound TCP `80` and `443` in both the OCI security list/NSG (`0.0.0.0/0`) and the instance firewall (Oracle images reject non-SSH traffic by default):
 
-1. In the OCI console, the subnet's security list (or the instance's NSG): ingress TCP 80 and 443 from `0.0.0.0/0`.
-2. On the instance itself. Oracle's Ubuntu images ship iptables rules that reject everything but SSH:
-
-```bash
+```sh
 sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT
 sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT
 sudo netfilter-persistent save
 ```
 
-Point a DNS A record (for example `bq.example.com`) at the instance's public IP.
+Point a DNS A record (for example `bq.example.com`) at the instance IP.
 
-## 2. Configure and start
+## Configure and start
 
-```bash
+```sh
 git clone https://github.com/Honkware/blockquant && cd blockquant
 cp .env.example .env
 ```
 
-In `.env`, set at least `BLOCKQUANT_API_TOKEN`, `BLOCKQUANT_ADMIN_TOKEN`, `HF_TOKEN`, `HF_ORG`, `BLOCKQUANT_CHECKPOINT_REPO`, `CADDY_DOMAIN`, the Discord values, and:
+Set `BLOCKQUANT_API_TOKEN`, `BLOCKQUANT_ADMIN_TOKEN` (e.g. `openssl rand -hex 32`), `HF_TOKEN`, `HF_ORG`, `BLOCKQUANT_CHECKPOINT_REPO`, `CADDY_DOMAIN`, the Discord vars, and `BLOCKQUANT_COLAB_TRANSPORT=cli`. Then start and sign in to Colab once:
 
-```bash
-BLOCKQUANT_COLAB_TRANSPORT=cli
-```
-
-Tokens can be any long random string (`openssl rand -hex 32`). Then:
-
-```bash
+```sh
 docker compose up -d --build
-docker compose exec -it api colab --auth oauth2 usage   # one-time Colab sign-in
+docker compose exec -it api colab --auth oauth2 usage
 curl -s https://$CADDY_DOMAIN/api/v1/health
 ```
 
-## 3. First job
+## First job and updates
 
-From any machine with the `bq` CLI (`pip install -e ./backend`):
-
-```bash
+```sh
 export BLOCKQUANT_API_URL=https://bq.example.com
 export BLOCKQUANT_API_TOKEN=... BLOCKQUANT_ADMIN_TOKEN=...
 bq quote Qwen/Qwen3-8B --variants 4.0 --provider colab
@@ -58,12 +47,10 @@ bq jobs create Qwen/Qwen3-8B --variants 4.0 --provider colab --auto-start
 bq jobs events <job_id>
 ```
 
-Afterwards, `docker compose exec api colab usage` should report `Active assignments: 0`.
+Verify `docker compose exec api colab usage` prints `Active assignments: 0`. Update with:
 
-## Updating
-
-```bash
+```sh
 git pull && docker compose up -d --build
 ```
 
-The SQLite database, Caddy certificates and the Colab sign-in live in named volumes and survive rebuilds.
+SQLite state, Caddy certificates, and the Colab sign-in live in named volumes and persist across rebuilds.

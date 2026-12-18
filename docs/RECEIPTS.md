@@ -1,36 +1,31 @@
 # Receipts and Provenance
 
-BlockQuant records structured provenance both in published Hugging Face repositories and in optional local job receipts.
+## Published provenance
 
-## Published repository provenance
+Each EXL3 publish writes two JSON files alongside `README.md` and `config.json` in one atomic Hub commit (`create_commit`):
 
-Every EXL3 quant published by `blockquant.runner` writes two JSON files alongside `README.md` and `config.json` in a single atomic Hub commit (`create_commit`):
-
-| File | Written by | Purpose |
+| File | Source | Contents |
 | --- | --- | --- |
-| `blockquant.json` | `backend/src/blockquant/runner/provenance.py` | Base model repo and commit SHA, ExLlamaV3 commit SHA, codebook, head/vision/MTP/n-gram bitrates, SC/SCT mode, donor repo, and variant metadata |
-| `bq_quality.json` | `backend/src/blockquant/runner/cli.py` | Median and mean `KL(fp16||quant)` scores, calibration row count, and KL evaluation method |
+| `blockquant.json` | `backend/src/blockquant/runner/provenance.py` | Base model/SHA, ExLlamaV3 SHA, codebook, head/vision/MTP/n-gram bitrates, SC/SCT mode, donor, variant metadata |
+| `bq_quality.json` | `backend/src/blockquant/runner/cli.py` | Median/mean `KL(fp16||quant)`, calibration row count, KL eval method |
 
-Control plane runs persist full job configuration, per-attempt compute runs, structured JSONL runner events, and terminal results in SQLite (`jobs`, `job_runs`, `run_events`).
+Control plane runs persist config, attempts, JSONL events, and results in SQLite (`jobs`, `job_runs`, `run_events`). Secrets (`HF_TOKEN`, `RUNPOD_API_KEY`, OAuth credentials) are never recorded.
 
-## Local job receipts (`receipts.py`)
+## Local job receipts
 
-`backend/src/blockquant/receipts.py` provides an atomic JSON job receipt writer (`blockquant-job.json`) for local workflows and structured audit trails.
+`backend/src/blockquant/receipts.py` writes `blockquant-job.json` atomically for local audit trails:
 
-A receipt tracks:
 - `job_id`, `model_id`, `provider`, `format`, `variants`, `status`, `created_at`, `updated_at`
-- `stages`: map of stage names to `pending`, `running`, `success`, `failed`, or `skipped`
+- `stages`: stage name -> `pending`, `running`, `success`, `failed`, or `skipped`
 - `remote`: optional compute instance metadata
-- `outputs`: list of serialized `QuantOutput` records (`variant`, `format`, `output_path`, `verified`, `verification`, `hf_repo_id`, `hf_revision`, `hf_url`, `quality`)
-- `recipe`: reproducible base model, quantization settings, and runtime parameters
+- `outputs`: serialized `QuantOutput` entries (`variant`, `format`, `output_path`, `verified`, `verification`, `hf_repo_id`, `hf_revision`, `hf_url`, `quality`)
+- `recipe`: base model, quant settings, and runtime parameters
 
-Secrets such as `HF_TOKEN`, `RUNPOD_API_KEY`, and OAuth credentials are never persisted in receipts or published provenance files.
-
-## Verification status values
+## Verification statuses
 
 | Status | Meaning |
 | --- | --- |
-| `pending` | Verification has not run yet |
+| `pending` | Verification not yet run |
 | `passed` | Output directory and artifact checks succeeded |
-| `failed` | Output was missing or failed verification |
-| `skipped` | Verifier skipped due to an optional dependency |
+| `failed` | Output missing or failed verification |
+| `skipped` | Optional verifier dependency unavailable |
